@@ -13,6 +13,11 @@ option('build_app',
        value: true,
        description: 'Build a graphical client app')
 
+option('build_extension',
+       type: 'boolean',
+       value: true,
+       description: 'Install the GNOME Shell extension')
+
 option('systemd_resolved',
        type: 'boolean',
        value: false,

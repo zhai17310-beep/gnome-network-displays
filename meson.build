@@ -33,11 +33,16 @@ add_project_arguments([
 enable_firewalld_zone = get_option('firewalld_zone')
 build_daemon = get_option('build_daemon')
 build_app = get_option('build_app')
+build_extension = get_option('build_extension')
 
 subdir('data')
 subdir('src')
 if build_app
   subdir('po')
+endif
+
+if build_extension
+  subdir('network-displays@gnome.org')
 endif
 
 gnome.post_install(

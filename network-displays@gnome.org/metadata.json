@@ -1,0 +1,8 @@
+{
+  "uuid": "network-displays@gnome.org",
+  "name": "Network Displays",
+  "description": "Quick access to network displays - list available displays, start/stop screencasting, and open the settings client.",
+  "shell-version": ["50", "51"],
+  "gettext-domain": "gnome-network-displays",
+  "url": "https://gitlab.gnome.org/GNOME/gnome-network-displays"
+}

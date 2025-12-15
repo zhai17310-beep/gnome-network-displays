@@ -2,6 +2,7 @@
 
 #include <gio/gio.h>
 #include <glib-object.h>
+#include <glib/gi18n.h>
 
 #include "gnome-network-displays-config.h"
 #include "nd-manager.h"
@@ -414,6 +415,63 @@ find_live_sink (NdSink *sink)
   return NULL;
 }
 
+/* Labels for the Displays entries, so frontends need not mirror the sink state
+ * machine or the label tables. */
+static const gchar *
+display_protocol_name (guint protocol)
+{
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_META:
+      return _("Meta (Internal)");
+
+    case ND_SINK_PROTOCOL_DUMMY_WFD_P2P:
+      return _("Dummy Miracast (Internal)");
+
+    case ND_SINK_PROTOCOL_DUMMY_CC:
+      return _("Dummy Chromecast (Internal)");
+
+    case ND_SINK_PROTOCOL_WFD_P2P:
+      return _("Miracast (Wi‑Fi Direct)");
+
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      return _("Miracast (mDNS)");
+
+    case ND_SINK_PROTOCOL_CC:
+      return _("Chromecast");
+
+    default:
+      return _("Unknown");
+    }
+}
+
+static const gchar *
+display_state_name (NdSinkState state)
+{
+  if (state == ND_SINK_STATE_DISCONNECTED)
+    return _("Available");
+
+  if (state & ND_SINK_STATE_ERROR)
+    return _("Error");
+
+  if (state & ND_SINK_STATE_STREAMING)
+    return _("Streaming");
+
+  if (state & ND_SINK_STATE_WAIT_STREAMING)
+    return _("Starting stream…");
+
+  if (state & ND_SINK_STATE_WAIT_SOCKET)
+    return _("Connecting…");
+
+  if (state & ND_SINK_STATE_WAIT_P2P)
+    return _("Establishing P2P…");
+
+  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
+    return _("Checking firewall…");
+
+  return _("Unknown");
+}
+
 static void
 nd_manager_update_displays_property (NdManager *manager)
 {
@@ -464,6 +522,17 @@ nd_manager_update_displays_property (NdManager *manager)
                              g_variant_new_uint32 ((guint32) state));
       g_variant_builder_add (&dict_builder, "{sv}", "protocol",
                              g_variant_new_uint32 (protocol));
+
+      g_variant_builder_add (&dict_builder, "{sv}", "state-name",
+                             g_variant_new_string (display_state_name (state)));
+      g_variant_builder_add (&dict_builder, "{sv}", "protocol-name",
+                             g_variant_new_string (display_protocol_name (protocol)));
+      g_variant_builder_add (&dict_builder, "{sv}", "streaming",
+                             g_variant_new_boolean ((state & ND_SINK_STATE_STREAMING) != 0));
+      g_variant_builder_add (&dict_builder, "{sv}", "connecting",
+                             g_variant_new_boolean (state != ND_SINK_STATE_DISCONNECTED &&
+                                                    !(state & (ND_SINK_STATE_STREAMING |
+                                                               ND_SINK_STATE_ERROR))));
 
       /* Include stream-unit-name for live sinks so clients can stop them.
        * The sink may be wrapped in an NdMetaSink, so we need to look inside. */
