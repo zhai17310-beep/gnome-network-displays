@@ -161,7 +161,7 @@ gnome_nd_app_sources = [
 
 gnome_nd_app_sources += gnome.compile_resources(
   'gnome-nd-app-resources',
-  'gnome-network-displays.gresource.xml',
+  'app/gnome-network-displays.gresource.xml',
   extra_args: ['--sourcedir', meson.current_source_dir() / 'app'],
   c_name: 'gnome_screencast'
 )

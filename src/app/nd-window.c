@@ -1,6 +1,7 @@
-/* gnome-nd-window.c
+/* nd-window.c
  *
  * Copyright 2018 Benjamin Berg <bberg@redhat.com>
+ * Copyright 2025 GNOME Network Displays contributors
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,13 +22,11 @@
 #include <gst/gst.h>
 #include <libportal-gtk4/portal-gtk4.h>
 #include "gnome-network-displays-config.h"
-#include "nd-codec-install.h"
 #include "nd-dummy-provider.h"
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
 #include "nd-pulseaudio.h"
-#include "nd-sink-list-model.h"
-#include "nd-sink-row.h"
+#include "nd-sink.h"
 #include "nd-window.h"
 
 #ifdef HAVE_AVAHI
@@ -37,64 +36,371 @@
 #include "nd-wfd-mice-provider.h"
 #endif
 
+/* ------------------------------------------------------------
+ * NdSinkEntry: UI row + sink reference
+ * ------------------------------------------------------------ */
+typedef struct
+{
+  AdwActionRow        *row;
+  NdSink              *sink;           /* The actual sink */
+  NdSink              *stream_sink;    /* Streaming sink (may differ) */
+  AdwPreferencesGroup *group;
+
+  /* Suffix widgets */
+  GtkStack      *suffix_stack;         /* "idle" / "streaming" */
+  GtkMenuButton *resolution_button;
+  GtkButton     *stop_button;
+
+  /* Selected resolution (0 = auto) */
+  guint   width;
+  guint   height;
+  gdouble frequency;
+
+  /* Signal handler IDs */
+  gulong state_handler_id;
+  gulong notify_handler_id;
+} NdSinkEntry;
+
+static void
+nd_sink_entry_free (gpointer data)
+{
+  NdSinkEntry *entry = data;
+
+  if (!entry)
+    return;
+
+  if (entry->stream_sink && entry->state_handler_id)
+    g_signal_handler_disconnect (entry->stream_sink, entry->state_handler_id);
+
+  if (entry->sink && entry->notify_handler_id)
+    g_signal_handler_disconnect (entry->sink, entry->notify_handler_id);
+
+  g_clear_object (&entry->stream_sink);
+  g_clear_object (&entry->sink);
+  g_free (entry);
+}
+
+/* ------------------------------------------------------------
+ * NdWindow object
+ * ------------------------------------------------------------ */
 struct _NdWindow
 {
   AdwApplicationWindow parent_instance;
 
 #ifdef HAVE_AVAHI
-  GaClient              *avahi_client;
+  GaClient           *avahi_client;
+  NdCCProvider       *cc_provider;
+  NdWFDMiceProvider  *mice_provider;
 #endif
-  NdMetaProvider        *meta_provider;
-  NdNMDeviceRegistry    *nm_device_registry;
+  NdMetaProvider     *meta_provider;
+  NdNMDeviceRegistry *nm_device_registry;
+  gboolean            dummy_mode;
 
+  /* Screencast */
   XdpPortal             *portal;
   XdpSession            *session;
   NdScreenCastSourceType screencast_type;
   gboolean               use_x11;
 
-  NdPulseaudio          *pulse;
+  /* Audio */
+  NdPulseaudio *pulse;
 
-  GCancellable          *cancellable;
+  GCancellable *cancellable;
 
-  NdSink                *stream_sink;
+  /* Hash table of sink entries: uuid → NdSinkEntry* */
+  GHashTable *sink_entries;
 
-  GPtrArray             *sink_property_bindings;
+  /* Currently streaming entry (if any) */
+  NdSinkEntry *streaming_entry;
+
+  /* Protocol enabled state */
+  gboolean cc_enabled;
+  gboolean wfd_p2p_enabled;
+  gboolean wfd_mice_enabled;
 
   /* Template widgets */
-  GtkStack        *has_providers_stack;
-  GtkStack        *step_stack;
+  AdwViewStack        *main_stack;
+  AdwSpinner          *find_spinner;
 
-  GtkListBox      *find_sink_list;
-  NdSinkListModel *find_sink_list_model;
+  AdwPreferencesPage  *preferences_page;
+  AdwPreferencesGroup *displays_group;
+  AdwActionRow        *placeholder_row;
 
-  GtkListBox      *connect_sink_list;
-  GListStore      *connect_sink_list_model;
-
-  GtkLabel        *connect_state_label;
-  GtkButton       *connect_cancel;
-
-  GtkListBox      *stream_sink_list;
-  GListStore      *stream_sink_list_model;
-
-  GtkLabel        *stream_state_label;
-  GtkButton       *stream_cancel;
-
-  NdCodecInstall  *codec_install_video;
-  NdCodecInstall  *codec_install_audio;
-
-  GtkListBox      *error_sink_list;
-  GListStore      *error_sink_list_model;
-  GtkBox          *error_firewall_zone;
-  GtkButton       *error_return;
+  GtkSwitch           *cc_enabled_switch;
+  GtkSwitch           *wfd_p2p_enabled_switch;
+  GtkSwitch           *wfd_mice_enabled_switch;
 };
 
 G_DEFINE_TYPE (NdWindow, gnome_nd_window, ADW_TYPE_APPLICATION_WINDOW)
 
+/* Forward declarations */
+static void update_visible_page (NdWindow *self);
+static void update_sink_row (NdWindow    *self,
+                             NdSinkEntry *entry);
+static void on_sink_added (NdMetaProvider *provider,
+                           NdSink         *sink,
+                           NdWindow       *self);
+static void on_sink_removed (NdMetaProvider *provider,
+                             NdSink         *sink,
+                             NdWindow       *self);
+
+/* ------------------------------------------------------------
+ * Resolution options (same as nd-client)
+ * ------------------------------------------------------------ */
+static const struct
+{
+  guint       width;
+  guint       height;
+  gdouble     frequency;
+  gboolean    interlaced;
+  const char *label;
+} resolution_options[] = {
+  /* Auto */
+  {    0,    0,  0.0, FALSE, "Auto" },
+
+  /* CEA resolutions */
+  { 3840, 2160, 60.0, FALSE, "3840 × 2160 @ 60Hz" },
+  { 3840, 2160, 30.0, FALSE, "3840 × 2160 @ 30Hz" },
+  { 1920, 1080, 60.0, FALSE, "1920 × 1080 @ 60Hz" },
+  { 1920, 1080, 30.0, FALSE, "1920 × 1080 @ 30Hz" },
+  { 1280,  720, 60.0, FALSE, "1280 × 720 @ 60Hz" },
+  { 1280,  720, 30.0, FALSE, "1280 × 720 @ 30Hz" },
+  {  720,  576, 50.0, FALSE, "720 × 576 @ 50Hz" },
+  {  720,  480, 60.0, FALSE, "720 × 480 @ 60Hz" },
+  {  640,  480, 60.0, FALSE, "640 × 480 @ 60Hz" },
+
+  /* VESA resolutions */
+  { 1920, 1200, 60.0, FALSE, "1920 × 1200 @ 60Hz" },
+  { 1680, 1050, 60.0, FALSE, "1680 × 1050 @ 60Hz" },
+  { 1600, 1200, 60.0, FALSE, "1600 × 1200 @ 60Hz" },
+  { 1600,  900, 60.0, FALSE, "1600 × 900 @ 60Hz" },
+  { 1440,  900, 60.0, FALSE, "1440 × 900 @ 60Hz" },
+  { 1366,  768, 60.0, FALSE, "1366 × 768 @ 60Hz" },
+  { 1280, 1024, 60.0, FALSE, "1280 × 1024 @ 60Hz" },
+  { 1280,  800, 60.0, FALSE, "1280 × 800 @ 60Hz" },
+  { 1024,  768, 60.0, FALSE, "1024 × 768 @ 60Hz" },
+  {  800,  600, 60.0, FALSE, "800 × 600 @ 60Hz" },
+};
+
+static void update_resolution_menu (NdWindow    *self,
+                                    NdSinkEntry *entry);
+
+/* ------------------------------------------------------------
+ * Pretty print helpers
+ * ------------------------------------------------------------ */
+static const char *
+pretty_protocol_name (NdSinkProtocol protocol)
+{
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_P2P:
+      return "Miracast (Wi‑Fi Direct)";
+
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      return "Miracast (mDNS)";
+
+    case ND_SINK_PROTOCOL_CC:
+      return "Chromecast";
+
+    default:
+      return "Unknown";
+    }
+}
+
+static const char *
+pretty_state_name (NdSinkState state)
+{
+  if (state == ND_SINK_STATE_DISCONNECTED)
+    return _("Available");
+
+  if (state & ND_SINK_STATE_ERROR)
+    return _("Error");
+
+  if (state & ND_SINK_STATE_STREAMING)
+    return _("Streaming");
+
+  if (state & ND_SINK_STATE_WAIT_STREAMING)
+    return _("Starting stream…");
+
+  if (state & ND_SINK_STATE_WAIT_SOCKET)
+    return _("Connecting…");
+
+  if (state & ND_SINK_STATE_WAIT_P2P)
+    return _("Establishing P2P…");
+
+  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
+    return _("Checking firewall…");
+
+  return _("Unknown");
+}
+
+/* ------------------------------------------------------------
+ * Update visible page based on state
+ * ------------------------------------------------------------ */
+static void
+update_visible_page (NdWindow *self)
+{
+  if (!self->main_stack || !self->meta_provider)
+    return;
+
+  /* Check if we have network adapters */
+  gboolean has_adapters = FALSE;
+  if (self->nm_device_registry)
+    g_object_get (self->nm_device_registry, "has-adapters", &has_adapters, NULL);
+
+  if (!self->dummy_mode && !has_adapters)
+    {
+      adw_view_stack_set_visible_child_name (self->main_stack, "no-adapter");
+      gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
+      return;
+    }
+
+  /* Check if any protocol is enabled */
+  if (!self->dummy_mode &&
+      !self->cc_enabled && !self->wfd_p2p_enabled && !self->wfd_mice_enabled)
+    {
+      adw_view_stack_set_visible_child_name (self->main_stack, "no-protocols");
+      gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
+      return;
+    }
+
+  /* Show displays page */
+  adw_view_stack_set_visible_child_name (self->main_stack, "displays");
+
+  /* Show placeholder if no sinks */
+  guint num_sinks = g_hash_table_size (self->sink_entries);
+  gtk_widget_set_visible (GTK_WIDGET (self->placeholder_row), num_sinks == 0);
+
+  /* Show spinner only when P2P discovery is active */
+  gboolean p2p_discovering = FALSE;
+  if (self->nm_device_registry)
+    g_object_get (self->nm_device_registry, "wfd-p2p-discovering", &p2p_discovering, NULL);
+  gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), p2p_discovering);
+}
+
+/* ------------------------------------------------------------
+ * Protocol switch handlers
+ * ------------------------------------------------------------ */
+#ifdef HAVE_AVAHI
+static void
+on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->cc_enabled = enabled;
+
+  if (enabled && self->cc_provider == NULL && self->avahi_client != NULL)
+    {
+      g_autoptr(GError) error = NULL;
+      self->cc_provider = nd_cc_provider_new (self->avahi_client);
+      if (!nd_cc_provider_browse (self->cc_provider, &error))
+        {
+          g_warning ("NdWindow: CC provider failed to browse: %s",
+                     error ? error->message : "unknown error");
+          g_clear_object (&self->cc_provider);
+          return;
+        }
+      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
+      g_debug ("NdWindow: Enabled Chromecast provider");
+    }
+  else if (!enabled && self->cc_provider != NULL)
+    {
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
+      g_clear_object (&self->cc_provider);
+      g_debug ("NdWindow: Disabled Chromecast provider");
+    }
+
+  update_visible_page (self);
+}
+
+static void
+on_mice_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->wfd_mice_enabled = enabled;
+
+  if (enabled && self->mice_provider == NULL && self->avahi_client != NULL)
+    {
+      g_autoptr(GError) error = NULL;
+      self->mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
+      if (!nd_wfd_mice_provider_browse (self->mice_provider, &error))
+        {
+          g_warning ("NdWindow: WFD MICE provider failed to browse: %s",
+                     error ? error->message : "unknown error");
+          g_clear_object (&self->mice_provider);
+          return;
+        }
+      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
+      g_debug ("NdWindow: Enabled WFD MICE (Avahi) provider");
+    }
+  else if (!enabled && self->mice_provider != NULL)
+    {
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
+      g_clear_object (&self->mice_provider);
+      g_debug ("NdWindow: Disabled WFD MICE (Avahi) provider");
+    }
+
+  update_visible_page (self);
+}
+#endif
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+static void
+on_cc_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->cc_enabled = enabled;
+
+  if (self->nm_device_registry != NULL)
+    nd_nm_device_registry_set_cc_enabled (self->nm_device_registry, enabled);
+
+  g_debug ("NdWindow: %s Chromecast (systemd-resolved) provider",
+           enabled ? "Enabled" : "Disabled");
+
+  update_visible_page (self);
+}
+
+static void
+on_mice_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->wfd_mice_enabled = enabled;
+
+  if (self->nm_device_registry != NULL)
+    nd_nm_device_registry_set_wfd_mice_enabled (self->nm_device_registry, enabled);
+
+  g_debug ("NdWindow: %s WFD MICE (systemd-resolved) provider",
+           enabled ? "Enabled" : "Disabled");
+
+  update_visible_page (self);
+}
+#endif
+
+static void
+on_wfd_p2p_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->wfd_p2p_enabled = enabled;
+
+  if (self->nm_device_registry != NULL)
+    nd_nm_device_registry_set_wfd_p2p_enabled (self->nm_device_registry, enabled);
+
+  g_debug ("NdWindow: %s WFD P2P provider", enabled ? "Enabled" : "Disabled");
+
+  update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * Screencast / video source
+ * ------------------------------------------------------------ */
 static GstElement *
-nd_window_screencast_get_source (NdWindow * self)
+nd_window_screencast_get_source (NdWindow *self)
 {
   g_autoptr(GVariant) stream_properties = NULL;
-  g_autoptr(GError) error = NULL;
   GstElement *src = NULL;
   GVariant *streams = NULL;
   GVariantIter iter;
@@ -102,11 +408,17 @@ nd_window_screencast_get_source (NdWindow * self)
   guint32 screencast_type;
 
   if (!self->session)
-    g_error ("XDP session not found!");
+    {
+      g_error ("XDP session not found!");
+      return NULL;
+    }
 
   streams = xdp_session_get_streams (self->session);
   if (streams == NULL)
-    g_error ("XDP session streams not found!");
+    {
+      g_error ("XDP session streams not found!");
+      return NULL;
+    }
 
   g_variant_iter_init (&iter, streams);
   g_variant_iter_loop (&iter, "(u@a{sv})", &node_id, &stream_properties);
@@ -129,7 +441,10 @@ nd_window_screencast_get_source (NdWindow * self)
 
   src = gst_element_factory_make ("pipewiresrc", "portal-pipewire-source");
   if (src == NULL)
-    g_error ("GStreamer element \"pipewiresrc\" could not be created!");
+    {
+      g_error ("GStreamer element \"pipewiresrc\" could not be created!");
+      return NULL;
+    }
 
   g_autofree gchar *path_str = g_strdup_printf ("%u", node_id);
   g_object_set (src,
@@ -144,7 +459,7 @@ nd_window_screencast_get_source (NdWindow * self)
 }
 
 static GstElement *
-sink_create_source_cb (NdWindow * self, NdSink * sink)
+sink_create_source_cb (NdWindow *self, NdSink *sink)
 {
   g_autoptr(GstCaps) caps = NULL;
   GstBin *bin;
@@ -158,13 +473,19 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
     src = nd_window_screencast_get_source (self);
 
   if (!src)
-    g_error ("Error creating video source element, likely a missing dependency!");
+    {
+      g_error ("Error creating video source element, likely a missing dependency!");
+      return NULL;
+    }
 
   gst_bin_add (bin, src);
 
   dst = gst_element_factory_make ("intervideosink", "inter video sink");
   if (!dst)
-    g_error ("Error creating intervideosink, missing dependency!");
+    {
+      g_error ("Error creating intervideosink, missing dependency!");
+      return NULL;
+    }
   g_object_set (dst,
                 "channel", "nd-inter-video",
                 "max-lateness", (gint64) - 1,
@@ -182,9 +503,7 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
                                   NULL);
       filter = gst_element_factory_make ("capsfilter", "srcfilter");
       gst_bin_add (bin, filter);
-      g_object_set (filter,
-                    "caps", caps,
-                    NULL);
+      g_object_set (filter, "caps", caps, NULL);
       g_clear_pointer (&caps, gst_caps_unref);
 
       gst_element_link_many (src, filter, dst, NULL);
@@ -201,17 +520,18 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
 
   gst_bin_add (bin, res);
 
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (res,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (res, "src");
+
+    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", src_pad));
+  }
 
   g_object_ref_sink (bin);
   return GST_ELEMENT (bin);
 }
 
 static GstElement *
-sink_create_audio_source_cb (NdWindow * self, NdSink * sink)
+sink_create_audio_source_cb (NdWindow *self, NdSink *sink)
 {
   GstElement *res;
 
@@ -223,92 +543,56 @@ sink_create_audio_source_cb (NdWindow * self, NdSink * sink)
   return g_object_ref_sink (res);
 }
 
+/* ------------------------------------------------------------
+ * Sink state change handler
+ * ------------------------------------------------------------ */
 static void
-sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
+on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
 {
   NdSinkState state;
 
   g_object_get (sink, "state", &state, NULL);
-  g_debug ("Got state change notification from streaming sink to state %s",
+
+  g_debug ("NdWindow: Stream sink state changed to %s",
            g_enum_to_string (ND_TYPE_SINK_STATE, state));
 
-  switch (state)
+  /* Find the entry for this sink */
+  NdSinkEntry *entry = self->streaming_entry;
+  if (!entry || entry->stream_sink != sink)
+    return;
+
+  /* Update the row */
+  update_sink_row (self, entry);
+
+  /* Handle disconnection or error - clean up streaming state */
+  if (state == ND_SINK_STATE_DISCONNECTED || (state & ND_SINK_STATE_ERROR))
     {
-    case ND_SINK_STATE_ENSURE_FIREWALL:
-      gtk_label_set_text (self->connect_state_label,
-                          _("Checking and installing required firewall zones."));
+      g_debug ("NdWindow: Stream ended (state=%s), cleaning up",
+               state == ND_SINK_STATE_DISCONNECTED ? "disconnected" : "error");
 
-      gtk_stack_set_visible_child_name (self->step_stack, "connect");
-      break;
+      if (entry->state_handler_id)
+        {
+          g_signal_handler_disconnect (entry->stream_sink, entry->state_handler_id);
+          entry->state_handler_id = 0;
+        }
 
-    case ND_SINK_STATE_WAIT_P2P:
-      gtk_label_set_text (self->connect_state_label,
-                          _("Making P2P connection"));
+      /* Only call stop_stream on error to reset state - disconnected means already stopped */
+      if ((state & ND_SINK_STATE_ERROR) && entry->stream_sink)
+        nd_sink_stop_stream (entry->stream_sink);
 
-      gtk_stack_set_visible_child_name (self->step_stack, "connect");
-      break;
+      g_clear_object (&entry->stream_sink);
+      self->streaming_entry = NULL;
 
-    case ND_SINK_STATE_WAIT_SOCKET:
-      gtk_label_set_text (self->connect_state_label,
-                          _("Establishing connection to sink"));
-
-      gtk_stack_set_visible_child_name (self->step_stack, "connect");
-      break;
-
-    case ND_SINK_STATE_WAIT_STREAMING:
-      gtk_label_set_text (self->connect_state_label,
-                          _("Starting to stream"));
-
-      gtk_stack_set_visible_child_name (self->step_stack, "connect");
-      break;
-
-    case ND_SINK_STATE_STREAMING:
-      g_list_store_remove_all (self->connect_sink_list_model);
-      g_list_store_remove_all (self->stream_sink_list_model);
-      g_list_store_remove_all (self->error_sink_list_model);
-
-      g_list_store_append (self->stream_sink_list_model, self->stream_sink);
-
-      gtk_stack_set_visible_child_name (self->step_stack, "stream");
-      break;
-
-    case ND_SINK_STATE_ERROR:
-      g_list_store_remove_all (self->connect_sink_list_model);
-      g_list_store_remove_all (self->stream_sink_list_model);
-      g_list_store_remove_all (self->error_sink_list_model);
-
-      g_list_store_append (self->error_sink_list_model, self->stream_sink);
-
-      gtk_stack_set_visible_child_name (self->step_stack, "error");
-      break;
-
-    case ND_SINK_STATE_DISCONNECTED:
-      g_list_store_remove_all (self->connect_sink_list_model);
-      g_list_store_remove_all (self->stream_sink_list_model);
-      g_list_store_remove_all (self->error_sink_list_model);
-
-      gtk_stack_set_visible_child_name (self->step_stack, "find");
+      /* Re-enable discovery */
       g_object_set (self->meta_provider, "discover", TRUE, NULL);
-
-      g_ptr_array_set_size (self->sink_property_bindings, 0);
-
-      g_signal_handlers_disconnect_by_data (self->stream_sink, self);
-      g_clear_object (&self->stream_sink);
-      break;
+      update_visible_page (self);
+      update_sink_row (self, entry);
     }
 }
 
-gboolean
-transform_str_is_set_to_bool (GBinding     *binding,
-                              const GValue *from_value,
-                              GValue       *to_value,
-                              gpointer      user_data)
-{
-  g_value_set_boolean (to_value, g_value_get_string (from_value) != NULL);
-
-  return TRUE;
-}
-
+/* ------------------------------------------------------------
+ * Screencast portal callbacks
+ * ------------------------------------------------------------ */
 static void
 nd_screencast_started_cb (GObject      *source_object,
                           GAsyncResult *result,
@@ -316,36 +600,32 @@ nd_screencast_started_cb (GObject      *source_object,
 {
   g_autoptr(GError) error = NULL;
   XdpSession *session = XDP_SESSION (source_object);
-  NdWindow *window = ND_WINDOW (user_data);
+  NdWindow *self = ND_WINDOW (user_data);
 
   if (!xdp_session_start_finish (session, result, &error))
     {
       if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         {
-          g_warning ("Error initializing screencast portal: %s", error->message);
+          g_warning ("Error starting screencast session: %s", error->message);
 
-          /* Unknown method means the portal does not exist, give a slightly
-           * more specific warning then.
-           */
           if (g_error_matches (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
-            g_warning ("Screencasting portal is unavailable! It is required to select the monitor to stream!");
+            g_warning ("Screencasting portal is unavailable!");
 
-          g_warning ("Falling back to X11! You need to fix your setup to avoid issues (XDG Portals and/or mutter screencasting support)!");
-          window->use_x11 = TRUE;
+          g_warning ("Falling back to X11!");
+          self->use_x11 = TRUE;
         }
-
-      g_warning ("Failed to start screencast session: %s", error->message);
       return;
     }
-  g_debug ("Created screencast session");
+  g_debug ("NdWindow: Screencast session started");
 }
 
 static void
 session_closed_cb (NdWindow *self)
 {
-  g_debug ("Session closed");
-  if (self->stream_sink)
-    nd_sink_stop_stream (self->stream_sink);
+  g_debug ("NdWindow: Session closed");
+
+  if (self->streaming_entry && self->streaming_entry->stream_sink)
+    nd_sink_stop_stream (self->streaming_entry->stream_sink);
 
   g_clear_object (&self->session);
 }
@@ -357,37 +637,213 @@ nd_screencast_init_cb (GObject      *source_object,
 {
   g_autoptr(GError) error = NULL;
   XdpPortal *portal = XDP_PORTAL (source_object);
-  NdWindow *window = ND_WINDOW (user_data);
+  NdWindow *self = ND_WINDOW (user_data);
   XdpParent *parent = NULL;
 
-  window->portal = portal;
-  window->session = xdp_portal_create_screencast_session_finish (window->portal, result, &error);
-  if (window->session == NULL)
+  self->portal = portal;
+  self->session = xdp_portal_create_screencast_session_finish (self->portal, result, &error);
+  if (self->session == NULL)
     {
       g_warning ("Failed to create screencast session: %s", error->message);
-      window->use_x11 = TRUE;
+      self->use_x11 = TRUE;
       return;
     }
 
-  g_signal_connect_object (window->session,
+  g_signal_connect_object (self->session,
                            "closed",
                            (GCallback) session_closed_cb,
-                           window,
+                           self,
                            G_CONNECT_SWAPPED);
 
-  parent = xdp_parent_new_gtk (GTK_WINDOW (window));
-  xdp_session_start (window->session, parent, NULL, nd_screencast_started_cb, window);
+  parent = xdp_parent_new_gtk (GTK_WINDOW (self));
+  xdp_session_start (self->session, parent, NULL, nd_screencast_started_cb, self);
   xdp_parent_free (parent);
 }
 
+/* ------------------------------------------------------------
+ * Update sink row display
+ * ------------------------------------------------------------ */
 static void
-find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sink_list)
+update_sink_row (NdWindow *self, NdSinkEntry *entry)
 {
-  NdSink *sink;
+  if (!entry || !entry->row || !entry->sink)
+    return;
 
+  /* Get sink properties */
+  g_autofree gchar *display_name = NULL;
+  NdSinkState state = ND_SINK_STATE_DISCONNECTED;
+  NdSinkProtocol protocol = ND_SINK_PROTOCOL_WFD_P2P;
+
+  g_object_get (entry->sink,
+                "display-name", &display_name,
+                "state", &state,
+                "protocol", &protocol,
+                NULL);
+
+  /* If we have a stream_sink, use its state instead */
+  if (entry->stream_sink)
+    g_object_get (entry->stream_sink, "state", &state, NULL);
+
+  /* Set title */
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (entry->row),
+                                 display_name ? display_name : "Unknown Display");
+
+  /* Set subtitle with state and protocol */
+  const char *state_str = pretty_state_name (state);
+  const char *proto_str = pretty_protocol_name (protocol);
+  g_autofree gchar *subtitle = g_strdup_printf ("%s • %s", state_str, proto_str);
+  adw_action_row_set_subtitle (entry->row, subtitle);
+
+  /* Update suffix stack - show stop button when streaming or connecting */
+  if (entry->suffix_stack)
+    {
+      gboolean is_streaming = (state == ND_SINK_STATE_STREAMING ||
+                               state == ND_SINK_STATE_WAIT_STREAMING ||
+                               state == ND_SINK_STATE_WAIT_SOCKET ||
+                               state == ND_SINK_STATE_WAIT_P2P ||
+                               state == ND_SINK_STATE_ENSURE_FIREWALL);
+      gtk_stack_set_visible_child_name (entry->suffix_stack,
+                                        is_streaming ? "streaming" : "idle");
+    }
+
+  /* Disable row activation while streaming */
+  gboolean is_busy = (state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR));
+  gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), !is_busy);
+}
+
+/* ------------------------------------------------------------
+ * Stop button handler
+ * ------------------------------------------------------------ */
+static void
+on_stop_button_clicked (GtkButton *button, gpointer user_data)
+{
+  G_GNUC_UNUSED NdWindow *self = ND_WINDOW (user_data);
+  NdSinkEntry *entry = g_object_get_data (G_OBJECT (button), "nd-entry");
+
+  if (!entry || !entry->stream_sink)
+    return;
+
+  g_debug ("NdWindow: Stop button clicked for sink");
+  nd_sink_stop_stream (entry->stream_sink);
+}
+
+/* ------------------------------------------------------------
+ * Resolution menu
+ * ------------------------------------------------------------ */
+static void
+on_resolution_action_activated (GSimpleAction *action,
+                                GVariant      *parameter,
+                                gpointer       user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+
+  if (!parameter)
+    return;
+
+  const gchar *sink_uuid = NULL;
+  guint width = 0, height = 0;
+  gdouble frequency = 0.0;
+
+  g_variant_get (parameter, "(&suud)", &sink_uuid, &width, &height, &frequency);
+
+  if (!sink_uuid || !*sink_uuid)
+    return;
+
+  NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, sink_uuid);
+  if (!entry)
+    return;
+
+  entry->width = width;
+  entry->height = height;
+  entry->frequency = frequency;
+
+  g_debug ("NdWindow: Set resolution for sink → %ux%u@%.0f", width, height, frequency);
+
+  update_resolution_menu (self, entry);
+}
+
+static void
+update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
+{
+  if (!entry || !entry->resolution_button || !entry->sink)
+    return;
+
+  g_autofree gchar *uuid = NULL;
+  g_object_get (entry->sink, "uuid", &uuid, NULL);
+  if (!uuid)
+    return;
+
+  GMenu *res_menu = g_menu_new ();
+  for (gsize i = 0; i < G_N_ELEMENTS (resolution_options); i++)
+    {
+      gboolean is_selected = (entry->width == resolution_options[i].width &&
+                              entry->height == resolution_options[i].height &&
+                              (int) entry->frequency == (int) resolution_options[i].frequency);
+
+      g_autofree gchar *label = NULL;
+      if (is_selected)
+        label = g_strdup_printf ("%s ✓", resolution_options[i].label);
+      else
+        label = g_strdup (resolution_options[i].label);
+
+      GVariant *target = g_variant_new ("(suud)",
+                                        uuid,
+                                        resolution_options[i].width,
+                                        resolution_options[i].height,
+                                        resolution_options[i].frequency);
+      g_autoptr(GMenuItem) item = g_menu_item_new (label, NULL);
+      g_menu_item_set_action_and_target_value (item, "win.set-resolution", target);
+      g_menu_append_item (res_menu, item);
+    }
+  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
+  g_object_unref (res_menu);
+
+  /* Make popover scrollable */
+  GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
+  if (popover)
+    {
+      GtkWidget *child = gtk_popover_get_child (popover);
+      if (child && !GTK_IS_SCROLLED_WINDOW (child))
+        {
+          g_object_ref (child);
+          gtk_popover_set_child (popover, NULL);
+
+          GtkWidget *scrolled = gtk_scrolled_window_new ();
+          gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scrolled),
+                                          GTK_POLICY_NEVER,
+                                          GTK_POLICY_AUTOMATIC);
+          gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scrolled), 400);
+          gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scrolled), TRUE);
+          gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scrolled), child);
+          g_object_unref (child);
+
+          gtk_popover_set_child (popover, scrolled);
+        }
+    }
+}
+
+/* ------------------------------------------------------------
+ * Row activation - start streaming
+ * ------------------------------------------------------------ */
+static void
+on_row_activated (AdwActionRow *row, gpointer user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  NdSinkEntry *entry = g_object_get_data (G_OBJECT (row), "nd-entry");
+
+  if (!entry || !entry->sink)
+    return;
+
+  /* One active stream at a time: the row list stays visible while streaming, so
+   * a second activation would clobber streaming_entry and orphan the first
+   * stream. streaming_entry stays set for the whole connecting+streaming life. */
+  if (self->streaming_entry)
+    return;
+
+  /* Check if we need to create a portal session */
   if (!self->use_x11 && !self->portal)
     {
-      g_warning ("Cannot start streaming right now as we don't have a portal!");
+      g_warning ("Cannot start streaming - no portal!");
       return;
     }
 
@@ -402,71 +858,302 @@ find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sin
                                             self->cancellable,
                                             nd_screencast_init_cb,
                                             self);
-      g_debug ("NdWindow: Re-creating portal session!");
+      g_debug ("NdWindow: Re-creating portal session");
       return;
     }
 
-  g_assert (ND_IS_SINK_ROW (row));
+  g_debug ("NdWindow: Starting stream to sink");
 
-  sink = nd_sink_row_get_sink (row);
-  self->stream_sink = nd_sink_start_stream (sink);
+  /* Set streaming entry before starting so state handler can find it */
+  self->streaming_entry = entry;
 
-  if (!self->stream_sink)
+  /* Start streaming */
+  entry->stream_sink = nd_sink_start_stream (entry->sink);
+  if (!entry->stream_sink)
     {
-      g_warning ("NdWindow: Could not start streaming!");
+      g_warning ("NdWindow: Failed to start stream!");
+      self->streaming_entry = NULL;
       return;
     }
 
-  g_signal_connect_object (self->stream_sink,
+  /* Connect state handler immediately to catch all state changes */
+  entry->state_handler_id = g_signal_connect (entry->stream_sink,
+                                              "notify::state",
+                                              G_CALLBACK (on_stream_sink_state_changed),
+                                              self);
+
+  /* Check if state already changed to error during start_stream */
+  {
+    NdSinkState current_state;
+    g_object_get (entry->stream_sink, "state", &current_state, NULL);
+    if (current_state & ND_SINK_STATE_ERROR)
+      {
+        g_debug ("NdWindow: Stream already in error state, cleaning up");
+        if (entry->state_handler_id)
+          {
+            g_signal_handler_disconnect (entry->stream_sink, entry->state_handler_id);
+            entry->state_handler_id = 0;
+          }
+        /* Call stop_stream on the streaming sink to reset its state */
+        nd_sink_stop_stream (entry->stream_sink);
+        g_clear_object (&entry->stream_sink);
+        self->streaming_entry = NULL;
+        update_sink_row (self, entry);
+        return;
+      }
+  }
+
+  /* Connect other signals */
+  g_signal_connect_object (entry->stream_sink,
                            "create-source",
                            (GCallback) sink_create_source_cb,
                            self,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (self->stream_sink,
+  g_signal_connect_object (entry->stream_sink,
                            "create-audio-source",
                            (GCallback) sink_create_audio_source_cb,
                            self,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (self->stream_sink,
-                           "notify::state",
-                           (GCallback) sink_notify_state_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  /* We might have moved into the error state in the meantime. */
-  sink_notify_state_cb (self, NULL, self->stream_sink);
-
-  g_ptr_array_add (self->sink_property_bindings,
-                   g_object_ref (g_object_bind_property (self->stream_sink,
-                                                         "missing-video-codec",
-                                                         self->codec_install_video,
-                                                         "codecs",
-                                                         G_BINDING_SYNC_CREATE)));
-
-  g_ptr_array_add (self->sink_property_bindings,
-                   g_object_ref (g_object_bind_property (self->stream_sink,
-                                                         "missing-audio-codec",
-                                                         self->codec_install_audio,
-                                                         "codecs",
-                                                         G_BINDING_SYNC_CREATE)));
-
-  g_ptr_array_add (self->sink_property_bindings,
-                   g_object_ref (g_object_bind_property_full (self->stream_sink,
-                                                              "missing-firewall-zone",
-                                                              self->error_firewall_zone,
-                                                              "reveal-child",
-                                                              G_BINDING_SYNC_CREATE,
-                                                              transform_str_is_set_to_bool,
-                                                              NULL,
-                                                              NULL,
-                                                              NULL)));
-
+  /* Disable discovery while streaming */
   g_object_set (self->meta_provider, "discover", FALSE, NULL);
-  g_list_store_append (self->connect_sink_list_model, self->stream_sink);
+
+  /* Update UI */
+  update_sink_row (self, entry);
+  update_visible_page (self);
 }
 
+/* ------------------------------------------------------------
+ * Sink display-name changed handler
+ * ------------------------------------------------------------ */
+static void
+on_sink_display_name_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
+{
+  g_autofree gchar *uuid = NULL;
+
+  g_object_get (sink, "uuid", &uuid, NULL);
+
+  if (!uuid)
+    return;
+
+  NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, uuid);
+  if (entry)
+    {
+      g_debug ("NdWindow: Sink display-name changed, updating row for %s", uuid);
+      update_sink_row (self, entry);
+    }
+}
+
+/* ------------------------------------------------------------
+ * Create sink entry with UI
+ * ------------------------------------------------------------ */
+static NdSinkEntry *
+create_sink_entry (NdWindow *self, NdSink *sink)
+{
+  NdSinkEntry *entry = g_new0 (NdSinkEntry, 1);
+
+  entry->sink = g_object_ref (sink);
+  entry->group = self->displays_group;
+
+  /* Create row */
+  entry->row = ADW_ACTION_ROW (adw_action_row_new ());
+  adw_preferences_group_add (self->displays_group, GTK_WIDGET (entry->row));
+
+  gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), TRUE);
+
+  /* Store entry on row */
+  g_object_set_data (G_OBJECT (entry->row), "nd-entry", entry);
+
+  /* Connect activation */
+  g_signal_connect (entry->row, "activated", G_CALLBACK (on_row_activated), self);
+
+  /* Resolution menu button */
+  entry->resolution_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  gtk_menu_button_set_icon_name (entry->resolution_button, "video-display-symbolic");
+  gtk_widget_add_css_class (GTK_WIDGET (entry->resolution_button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (entry->resolution_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Select resolution"));
+  update_resolution_menu (self, entry);
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->resolution_button));
+
+  /* Suffix stack for play/stop */
+  entry->suffix_stack = GTK_STACK (gtk_stack_new ());
+  gtk_stack_set_transition_type (entry->suffix_stack, GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+
+  /* Play button (non-interactive, row handles activation) */
+  GtkWidget *play_button = gtk_button_new_from_icon_name ("media-playback-start-symbolic");
+  gtk_widget_add_css_class (play_button, "suggested-action");
+  gtk_widget_add_css_class (play_button, "circular");
+  gtk_widget_set_valign (play_button, GTK_ALIGN_CENTER);
+  gtk_widget_set_can_focus (play_button, FALSE);
+  gtk_widget_set_sensitive (play_button, FALSE);
+  gtk_widget_set_tooltip_text (play_button, _("Click row to start streaming"));
+  gtk_stack_add_named (entry->suffix_stack, play_button, "idle");
+
+  /* Stop button */
+  entry->stop_button = GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-stop-symbolic"));
+  gtk_widget_add_css_class (GTK_WIDGET (entry->stop_button), "destructive-action");
+  gtk_widget_add_css_class (GTK_WIDGET (entry->stop_button), "circular");
+  gtk_widget_set_valign (GTK_WIDGET (entry->stop_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->stop_button), _("Stop streaming"));
+  gtk_stack_add_named (entry->suffix_stack, GTK_WIDGET (entry->stop_button), "streaming");
+
+  g_object_set_data (G_OBJECT (entry->stop_button), "nd-entry", entry);
+  g_signal_connect (entry->stop_button, "clicked", G_CALLBACK (on_stop_button_clicked), self);
+
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->suffix_stack));
+
+  /* Connect to display-name changes (meta_sink priority changes) */
+  entry->notify_handler_id = g_signal_connect (sink,
+                                               "notify::display-name",
+                                               G_CALLBACK (on_sink_display_name_changed),
+                                               self);
+
+  /* Update display */
+  update_sink_row (self, entry);
+
+  return entry;
+}
+
+/* ------------------------------------------------------------
+ * Resync sinks from provider (like daemon approach)
+ * ------------------------------------------------------------ */
+static void
+nd_window_resync_sinks (NdWindow *self)
+{
+  if (!self->meta_provider || !self->displays_group)
+    {
+      g_debug ("NdWindow: resync_sinks early return - meta_provider=%p displays_group=%p",
+               (void *) self->meta_provider, (void *) self->displays_group);
+      return;
+    }
+
+  g_debug ("NdWindow: Resyncing sinks from provider");
+
+  /* Get current sinks from provider */
+  g_autoptr(GList) current_sinks = nd_provider_get_sinks (ND_PROVIDER (self->meta_provider));
+  g_debug ("NdWindow: Got %u sinks from provider", g_list_length (current_sinks));
+
+  /* Build a set of current UUIDs */
+  g_autoptr(GHashTable) current_uuids = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  for (GList *l = current_sinks; l != NULL; l = l->next)
+    {
+      NdSink *sink = ND_SINK (l->data);
+      g_autofree gchar *uuid = NULL;
+      g_object_get (sink, "uuid", &uuid, NULL);
+      if (uuid)
+        g_hash_table_add (current_uuids, g_strdup (uuid));
+    }
+
+  /* Remove entries that are no longer in provider */
+  GHashTableIter iter;
+  gpointer key, value;
+  GList *to_remove = NULL;
+
+  g_hash_table_iter_init (&iter, self->sink_entries);
+  while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+      const gchar *uuid = key;
+      if (!g_hash_table_contains (current_uuids, uuid))
+        to_remove = g_list_prepend (to_remove, g_strdup (uuid));
+    }
+
+  for (GList *l = to_remove; l != NULL; l = l->next)
+    {
+      const gchar *uuid = l->data;
+      NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, uuid);
+
+      /* Never drop the actively streaming entry: starting a stream turns
+       * discovery off, which makes P2P sinks vanish from the provider.
+       * Freeing it here would leave self->streaming_entry dangling and
+       * remove the stop control mid-stream; it is cleaned up when the
+       * stream ends and the next resync runs. */
+      if (entry && entry == self->streaming_entry)
+        {
+          g_debug ("NdWindow: Keeping streaming sink %s despite removal", uuid);
+          continue;
+        }
+
+      if (entry && entry->row)
+        adw_preferences_group_remove (self->displays_group, GTK_WIDGET (entry->row));
+      g_hash_table_remove (self->sink_entries, uuid);
+      g_debug ("NdWindow: Removed stale sink: %s", uuid);
+    }
+  g_list_free_full (to_remove, g_free);
+
+  /* Add new sinks */
+  for (GList *l = current_sinks; l != NULL; l = l->next)
+    {
+      NdSink *sink = ND_SINK (l->data);
+      g_autofree gchar *uuid = NULL;
+      g_object_get (sink, "uuid", &uuid, NULL);
+
+      if (!uuid)
+        continue;
+
+      if (!g_hash_table_contains (self->sink_entries, uuid))
+        {
+          g_debug ("NdWindow: Adding new sink: %s", uuid);
+          NdSinkEntry *entry = create_sink_entry (self, sink);
+          g_hash_table_insert (self->sink_entries, g_strdup (uuid), entry);
+        }
+    }
+
+  update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * Sink added/removed handlers - just trigger resync
+ * ------------------------------------------------------------ */
+static void
+on_sink_added (NdMetaProvider *provider, NdSink *sink, NdWindow *self)
+{
+  g_debug ("NdWindow: on_sink_added signal received, sink=%p", (void *) sink);
+  nd_window_resync_sinks (self);
+}
+
+static void
+on_sink_removed (NdMetaProvider *provider, NdSink *sink, NdWindow *self)
+{
+  nd_window_resync_sinks (self);
+}
+
+/* ------------------------------------------------------------
+ * Provider changed handler
+ * ------------------------------------------------------------ */
+static void
+on_has_providers_changed (NdWindow *self, GParamSpec *pspec, NdMetaProvider *provider)
+{
+  update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * PulseAudio init callback
+ * ------------------------------------------------------------ */
+static void
+nd_pulseaudio_init_async_cb (GObject      *source_object,
+                             GAsyncResult *res,
+                             gpointer      user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+
+  g_autoptr(GError) error = NULL;
+
+  if (!g_async_initable_init_finish (G_ASYNC_INITABLE (source_object), res, &error))
+    {
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("Error initializing PulseAudio: %s", error->message);
+      g_object_unref (source_object);
+      return;
+    }
+
+  self->pulse = ND_PULSEAUDIO (source_object);
+}
+
+/* ------------------------------------------------------------
+ * GObject lifecycle
+ * ------------------------------------------------------------ */
 static void
 gnome_nd_window_constructed (GObject *obj)
 {
@@ -474,51 +1161,40 @@ gnome_nd_window_constructed (GObject *obj)
 
   NdWindow *self = ND_WINDOW (obj);
 
-  self->cancellable = g_cancellable_new ();
-
-  if (g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0)
+  /* Add dummy provider if requested */
+  if (self->dummy_mode)
     {
       g_autoptr(NdDummyProvider) dummy_provider = NULL;
-
       g_debug ("Adding dummy provider");
       dummy_provider = nd_dummy_provider_new ();
       nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (dummy_provider));
     }
 
 #ifdef HAVE_AVAHI
-  /* --- Avahi providers --- */
+  /* Initialize Avahi providers */
   {
     g_autoptr(GError) error = NULL;
-    g_autoptr(NdWFDMiceProvider) mice_provider = NULL;
-    g_autoptr(NdCCProvider) cc_provider = NULL;
 
     self->avahi_client = ga_client_new (GA_CLIENT_FLAG_NO_FLAGS);
     if (!ga_client_start (self->avahi_client, &error))
       {
-        g_warning ("NdWindow: Failed to start Avahi Client");
-        if (error != NULL)
-          g_warning ("NdWindow: Error: %s", error->message);
+        g_warning ("NdWindow: Failed to start Avahi Client: %s",
+                   error ? error->message : "unknown error");
         return;
       }
 
-    g_debug ("NdWindow: Got avahi client");
+    g_debug ("NdWindow: Avahi client started");
 
-    mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
-    cc_provider = nd_cc_provider_new (self->avahi_client);
+    /* Create providers based on initial switch states */
+    if (gtk_switch_get_active (self->cc_enabled_switch))
+      on_cc_enabled_switch_toggled (self, NULL, self->cc_enabled_switch);
 
-    if (!nd_wfd_mice_provider_browse (mice_provider, &error) || !nd_cc_provider_browse (cc_provider, &error))
-      {
-        g_warning ("NdWindow: Avahi client failed to browse: %s", error->message);
-        return;
-      }
-
-    g_debug ("NdWindow: Got avahi browser");
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (mice_provider));
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (cc_provider));
-
-    g_debug ("NdWindow: Added avahi providers");
+    if (gtk_switch_get_active (self->wfd_mice_enabled_switch))
+      on_mice_enabled_switch_toggled (self, NULL, self->wfd_mice_enabled_switch);
   }
 #endif
+
+  update_visible_page (self);
 }
 
 static void
@@ -528,25 +1204,25 @@ gnome_nd_window_finalize (GObject *obj)
 
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
-  nd_pulseaudio_unload (self->pulse);
-  g_clear_object (&self->portal);
-  g_clear_object (&self->pulse);
 
-  g_clear_object (&self->stream_sink);
+  nd_pulseaudio_unload (self->pulse);
+  g_clear_object (&self->pulse);
+  g_clear_object (&self->portal);
+
+  g_clear_pointer (&self->sink_entries, g_hash_table_unref);
 
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
+
 #ifdef HAVE_AVAHI
+  g_clear_object (&self->cc_provider);
+  g_clear_object (&self->mice_provider);
   g_clear_object (&self->avahi_client);
 #endif
 
-  g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
-
   if (self->session)
     xdp_session_close (self->session);
-
-  if (self->session)
-    g_clear_object (&self->session);
+  g_clear_object (&self->session);
 
   G_OBJECT_CLASS (gnome_nd_window_parent_class)->finalize (obj);
 }
@@ -557,7 +1233,8 @@ gnome_nd_window_dispose (GObject *obj)
   G_GNUC_UNUSED NdWindow *self = ND_WINDOW (obj);
 
 #ifdef HAVE_AVAHI
-  g_object_run_dispose (G_OBJECT (self->avahi_client));
+  if (self->avahi_client)
+    g_object_run_dispose (G_OBJECT (self->avahi_client));
 #endif
 
   G_OBJECT_CLASS (gnome_nd_window_parent_class)->dispose (obj);
@@ -573,66 +1250,16 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   object_class->finalize = gnome_nd_window_finalize;
   object_class->dispose = gnome_nd_window_dispose;
 
-  ND_TYPE_CODEC_INSTALL;
-
-  gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/NetworkDisplays/nd-window.ui");
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, has_providers_stack);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, step_stack);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, find_sink_list);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_sink_list);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_state_label);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_cancel);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_sink_list);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_state_label);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, codec_install_audio);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, codec_install_video);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_cancel);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, error_sink_list);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, error_firewall_zone);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, error_return);
-}
-
-static void
-nd_pulseaudio_init_async_cb (GObject      *source_object,
-                             GAsyncResult *res,
-                             gpointer      user_data)
-{
-  NdWindow *window;
-
-  g_autoptr(GError) error = NULL;
-
-  if (!g_async_initable_init_finish (G_ASYNC_INITABLE (source_object), res, &error))
-    {
-      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        g_warning ("Error initializing pulse audio sink: %s", error->message);
-
-      g_object_unref (source_object);
-      return;
-    }
-
-  window = ND_WINDOW (user_data);
-  window->pulse = ND_PULSEAUDIO (source_object);
-}
-
-static void
-stream_stop_clicked_cb (NdWindow *self)
-{
-  if (!self->stream_sink)
-    return;
-
-  nd_sink_stop_stream (self->stream_sink);
-}
-
-static void
-on_meta_provider_has_provider_changed_cb (NdWindow *self, GParamSpec *pspec, NdMetaProvider *provider)
-{
-  gboolean has_providers;
-
-  g_object_get (self->meta_provider,
-                "has-providers", &has_providers,
-                NULL);
-  gtk_stack_set_visible_child_name (self->has_providers_stack,
-                                    has_providers ? "has-providers" : "no-providers");
+  gtk_widget_class_set_template_from_resource (widget_class,
+                                               "/org/gnome/NetworkDisplays/nd-app.ui");
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, main_stack);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, find_spinner);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, preferences_page);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, displays_group);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, placeholder_row);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, cc_enabled_switch);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_p2p_enabled_switch);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_mice_enabled_switch);
 }
 
 static void
@@ -641,73 +1268,105 @@ gnome_nd_window_init (NdWindow *self)
   g_autoptr(GError) error = NULL;
   NdPulseaudio *pulse;
 
-  g_debug ("GNOME Network Displays v%s started", PACKAGE_VERSION);
+  self->dummy_mode = g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0;
 
-  gtk_widget_init_template (GTK_WIDGET (self));
-
-  self->meta_provider = nd_meta_provider_new ();
-  g_signal_connect_object (self->meta_provider,
-                           "notify::has-providers",
-                           (GCallback) on_meta_provider_has_provider_changed_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
-
-  self->connect_sink_list_model = g_list_store_new (ND_TYPE_SINK);
-  self->stream_sink_list_model = g_list_store_new (ND_TYPE_SINK);
-  self->error_sink_list_model = g_list_store_new (ND_TYPE_SINK);
-  self->find_sink_list_model = nd_sink_list_model_new (ND_PROVIDER (self->meta_provider));
-
-  gtk_list_box_bind_model (self->connect_sink_list,
-                           G_LIST_MODEL (self->connect_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
-                           NULL);
-  gtk_list_box_bind_model (self->stream_sink_list,
-                           G_LIST_MODEL (self->stream_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
-                           NULL);
-  gtk_list_box_bind_model (self->error_sink_list,
-                           G_LIST_MODEL (self->error_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
-                           NULL);
-  gtk_list_box_bind_model (self->find_sink_list,
-                           G_LIST_MODEL (self->find_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
-                           NULL);
-
-  g_signal_connect_object (self->find_sink_list,
-                           "row-activated",
-                           (GCallback) find_sink_list_row_activated_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
+  g_debug ("NdWindow: Initializing (v%s)", PACKAGE_VERSION);
 
   self->cancellable = g_cancellable_new ();
 
-  /* All of these buttons just stop the stream, which will return us
-   * to the DISCONNECTED state and the selection page. */
-  g_signal_connect_object (self->connect_cancel,
-                           "clicked",
-                           (GCallback) stream_stop_clicked_cb,
+  gtk_widget_init_template (GTK_WIDGET (self));
+
+  /* Initialize sink entries hash table */
+  self->sink_entries = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                              g_free, nd_sink_entry_free);
+
+  /* Set initial protocol states from switches */
+  self->cc_enabled = gtk_switch_get_active (self->cc_enabled_switch);
+  self->wfd_p2p_enabled = gtk_switch_get_active (self->wfd_p2p_enabled_switch);
+  self->wfd_mice_enabled = gtk_switch_get_active (self->wfd_mice_enabled_switch);
+
+  /* Create meta provider */
+  self->meta_provider = nd_meta_provider_new ();
+  g_signal_connect_object (self->meta_provider,
+                           "notify::has-providers",
+                           (GCallback) on_has_providers_changed,
                            self,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (self->stream_cancel,
-                           "clicked",
-                           (GCallback) stream_stop_clicked_cb,
+  g_signal_connect_object (self->meta_provider,
+                           "sink-added",
+                           (GCallback) on_sink_added,
+                           self,
+                           0);
+
+  g_signal_connect_object (self->meta_provider,
+                           "sink-removed",
+                           (GCallback) on_sink_removed,
+                           self,
+                           0);
+
+  /* Create NM device registry (handles WFD P2P and systemd-resolved providers) */
+  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
+
+  /* Update page when adapter availability changes */
+  g_signal_connect_object (self->nm_device_registry,
+                           "notify::has-adapters",
+                           (GCallback) on_has_providers_changed,
                            self,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (self->error_return,
-                           "clicked",
-                           (GCallback) stream_stop_clicked_cb,
+  /* Update spinner when P2P discovery state changes */
+  g_signal_connect_object (self->nm_device_registry,
+                           "notify::wfd-p2p-discovering",
+                           (GCallback) on_has_providers_changed,
                            self,
                            G_CONNECT_SWAPPED);
 
+  /* Style the displays group */
+  gtk_widget_add_css_class (GTK_WIDGET (self->displays_group), "boxed-list");
+
+  /* Add resolution action */
+  GSimpleAction *res_action = g_simple_action_new ("set-resolution", G_VARIANT_TYPE ("(suud)"));
+  g_signal_connect (res_action, "activate", G_CALLBACK (on_resolution_action_activated), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (res_action));
+  g_object_unref (res_action);
+
+  /* Connect protocol switch handlers */
+#ifdef HAVE_AVAHI
+  g_signal_connect_object (self->cc_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_cc_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->wfd_mice_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_mice_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+#endif
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+  g_signal_connect_object (self->cc_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_cc_sd_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->wfd_mice_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_mice_sd_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+#endif
+
+  g_signal_connect_object (self->wfd_p2p_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_wfd_p2p_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  /* Initialize portal */
   self->portal = xdp_portal_initable_new (&error);
   if (error)
     {
@@ -727,9 +1386,10 @@ gnome_nd_window_init (NdWindow *self)
                                             self->cancellable,
                                             nd_screencast_init_cb,
                                             self);
-      g_debug ("NdWindow: Creating portal session!");
+      g_debug ("NdWindow: Creating portal session");
     }
 
+  /* Initialize PulseAudio */
   pulse = nd_pulseaudio_new ("GNOME Network Displays", "gnome-network-displays");
   g_async_initable_init_async (G_ASYNC_INITABLE (pulse),
                                G_PRIORITY_LOW,
@@ -737,5 +1397,8 @@ gnome_nd_window_init (NdWindow *self)
                                nd_pulseaudio_init_async_cb,
                                self);
 
-  self->sink_property_bindings = g_ptr_array_new_full (0, (GDestroyNotify) g_binding_unbind);
+  /* Enable discovery */
+  g_object_set (self->meta_provider, "discover", TRUE, NULL);
+
+  update_visible_page (self);
 }
