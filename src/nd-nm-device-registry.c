@@ -36,12 +36,19 @@ struct _NdNMDeviceRegistry
 
   GCancellable   *cancellable;
   NMClient       *nm_client;
+
+  gboolean        wfd_p2p_enabled;
+  gboolean        wfd_mice_enabled;
+  gboolean        cc_enabled;
+
+  gboolean        has_adapters;
   gboolean        wfd_p2p_discover;    /* Enable P2P discovery */
   gboolean        wfd_p2p_discovering; /* Is P2P discovery currently searching - used for spinner indication */
 };
 
 enum {
   PROP_META_PROVIDER = 1,
+  PROP_HAS_ADAPTERS,
   PROP_WFD_P2P_DISCOVERING,
   PROP_LAST,
 };
@@ -50,6 +57,7 @@ G_DEFINE_TYPE (NdNMDeviceRegistry, nd_nm_device_registry, G_TYPE_OBJECT)
 
 static GParamSpec * props[PROP_LAST] = { NULL, };
 
+static void nd_nm_device_registry_update_has_adapters (NdNMDeviceRegistry *registry);
 static void nd_nm_device_registry_update_wfd_p2p_discovering (NdNMDeviceRegistry *registry);
 static void on_wfd_p2p_provider_discovering_changed (NdNMDeviceRegistry *registry,
                                                      GParamSpec         *pspec,
@@ -58,6 +66,10 @@ static void on_wfd_p2p_provider_discovering_changed (NdNMDeviceRegistry *registr
 static void
 add_p2p_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 {
+  /* Check if P2P is enabled */
+  if (!registry->wfd_p2p_enabled)
+    return;
+
   /* Check if we already have a provider for this device */
   for (gint i = 0; i < registry->providers->len; i++)
     {
@@ -168,12 +180,36 @@ p2p_device_state_changed_cb (NdNMDeviceRegistry *registry,
     add_p2p_provider (registry, device);
   else
     remove_p2p_provider (registry, device);
+
+  /* Update has_adapters since P2P device state changed */
+  nd_nm_device_registry_update_has_adapters (registry);
 }
+
+#ifndef HAVE_SYSTEMD_RESOLVED
+static void
+wifi_ethernet_device_state_changed_cb (NdNMDeviceRegistry *registry,
+                                       NMDeviceState       new_state,
+                                       NMDeviceState       old_state,
+                                       NMDeviceStateReason reason,
+                                       NMDevice           *device)
+{
+  const char *device_type = NM_IS_DEVICE_WIFI (device) ? "Wi-Fi" : "Ethernet";
+
+  g_debug ("NdNMDeviceRegistry: %s device state changed: %s (%d -> %d, reason: %d)",
+           device_type, nm_device_get_iface (device), old_state, new_state, reason);
+
+  nd_nm_device_registry_update_has_adapters (registry);
+}
+#endif
 
 #ifdef HAVE_SYSTEMD_RESOLVED
 static void
 add_sd_wfd_mice_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 {
+  /* Check if WFD MICE is enabled */
+  if (!registry->wfd_mice_enabled)
+    return;
+
   const char *device_type = NM_IS_DEVICE_WIFI (device) ? "Wi-Fi" : "Ethernet";
 
   /* Check if we already have a provider for this device */
@@ -249,6 +285,10 @@ remove_sd_wfd_mice_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 static void
 add_sd_cc_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 {
+  /* Check if CC is enabled */
+  if (!registry->cc_enabled)
+    return;
+
   const char *device_type = NM_IS_DEVICE_WIFI (device) ? "Wi-Fi" : "Ethernet";
 
   /* Check if we already have a provider for this device */
@@ -378,7 +418,6 @@ device_added_cb (NdNMDeviceRegistry *registry, NMDevice *device, NMClient *clien
         g_debug ("NdNMDeviceRegistry: Wi-Fi P2P device not yet available (state=%d), waiting...", state);
     }
 
-#ifdef HAVE_SYSTEMD_RESOLVED
   if (NM_IS_DEVICE_WIFI (device) || NM_IS_DEVICE_ETHERNET (device))
     {
       NMDeviceState state = nm_device_get_state (device);
@@ -392,6 +431,7 @@ device_added_cb (NdNMDeviceRegistry *registry, NMDevice *device, NMClient *clien
                nm_device_get_udi (device),
                state);
 
+#ifdef HAVE_SYSTEMD_RESOLVED
       /* Connect to state changes to add/remove provider based on availability */
       g_signal_connect_object (device,
                                "state-changed",
@@ -408,8 +448,18 @@ device_added_cb (NdNMDeviceRegistry *registry, NMDevice *device, NMClient *clien
       else
         g_debug ("NdNMDeviceRegistry: %s device not yet available (state=%d), waiting...",
                  device_type, state);
-    }
+#else
+      /* Connect to state changes to update has_adapters property */
+      g_signal_connect_object (device,
+                               "state-changed",
+                               (GCallback) wifi_ethernet_device_state_changed_cb,
+                               registry,
+                               G_CONNECT_SWAPPED);
 #endif
+    }
+
+  /* Update has_adapters when a new device is added */
+  nd_nm_device_registry_update_has_adapters (registry);
 }
 
 static void
@@ -428,7 +478,6 @@ device_removed_cb (NdNMDeviceRegistry *registry, NMDevice *device, NMClient *cli
       remove_p2p_provider (registry, device);
     }
 
-#ifdef HAVE_SYSTEMD_RESOLVED
   if (NM_IS_DEVICE_WIFI (device) || NM_IS_DEVICE_ETHERNET (device))
     {
       const char *device_type = NM_IS_DEVICE_WIFI (device) ? "Wi-Fi" : "Ethernet";
@@ -438,13 +487,20 @@ device_removed_cb (NdNMDeviceRegistry *registry, NMDevice *device, NMClient *cli
                nm_device_get_driver (device),
                nm_device_get_udi (device));
 
+#ifdef HAVE_SYSTEMD_RESOLVED
       /* Disconnect state change handler */
       g_signal_handlers_disconnect_by_func (device, mdns_device_state_changed_cb, registry);
 
       remove_sd_wfd_mice_provider (registry, device);
       remove_sd_cc_provider (registry, device);
-    }
+#else
+      /* Disconnect state change handler */
+      g_signal_handlers_disconnect_by_func (device, wifi_ethernet_device_state_changed_cb, registry);
 #endif
+    }
+
+  /* Update has_adapters when a device is removed */
+  nd_nm_device_registry_update_has_adapters (registry);
 }
 
 static void
@@ -459,6 +515,10 @@ nd_nm_device_registry_get_property (GObject    *object,
     {
     case PROP_META_PROVIDER:
       g_value_set_object (value, registry->meta_provider);
+      break;
+
+    case PROP_HAS_ADAPTERS:
+      g_value_set_boolean (value, registry->has_adapters);
       break;
 
     case PROP_WFD_P2P_DISCOVERING:
@@ -517,7 +577,9 @@ client_init_async_finished (GObject *source, GAsyncResult *res, gpointer user_da
   registry = ND_NM_DEVICE_REGISTRY (user_data);
 
   /* Everything good, we already connected and possibly received
-   * the device-added/device-removed signals. */
+   * the device-added/device-removed signals. Update has_adapters
+   * now that we have a fully initialized NMClient. */
+  nd_nm_device_registry_update_has_adapters (registry);
 }
 
 static void
@@ -584,6 +646,12 @@ nd_nm_device_registry_class_init (NdNMDeviceRegistryClass *klass)
                          ND_TYPE_META_PROVIDER,
                          G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+  props[PROP_HAS_ADAPTERS] =
+    g_param_spec_boolean ("has-adapters", "HasAdapters",
+                          "Whether any suitable network adapters are available.",
+                          FALSE,
+                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+
   props[PROP_WFD_P2P_DISCOVERING] =
     g_param_spec_boolean ("wfd-p2p-discovering", "WfdP2pDiscovering",
                           "Whether any WFD P2P provider is currently discovering.",
@@ -598,6 +666,13 @@ nd_nm_device_registry_init (NdNMDeviceRegistry *registry)
 {
   registry->providers = g_ptr_array_new_with_free_func (g_object_unref);
 
+  /* All protocols enabled by default */
+  registry->wfd_p2p_enabled = TRUE;
+  registry->wfd_mice_enabled = TRUE;
+  registry->cc_enabled = TRUE;
+
+  registry->has_adapters = FALSE;
+
   registry->wfd_p2p_discover = FALSE; /* Discovery disabled by default - client enables */
 }
 
@@ -607,4 +682,247 @@ nd_nm_device_registry_new (NdMetaProvider *meta_provider)
   return g_object_new (ND_TYPE_NM_DEVICE_REGISTRY,
                        "meta-provider", meta_provider,
                        NULL);
+}
+
+void
+nd_nm_device_registry_set_wfd_p2p_enabled (NdNMDeviceRegistry *registry, gboolean enabled)
+{
+  g_return_if_fail (ND_IS_NM_DEVICE_REGISTRY (registry));
+
+  if (registry->wfd_p2p_enabled == enabled)
+    return;
+
+  registry->wfd_p2p_enabled = enabled;
+
+  if (enabled)
+    {
+      /* Re-add providers for existing devices */
+      if (registry->nm_client)
+        {
+          const GPtrArray *devices = nm_client_get_devices (registry->nm_client);
+          for (guint i = 0; i < devices->len; i++)
+            {
+              NMDevice *device = g_ptr_array_index (devices, i);
+              if (NM_IS_DEVICE_WIFI_P2P (device))
+                {
+                  NMDeviceState state = nm_device_get_state (device);
+                  if (state > NM_DEVICE_STATE_UNAVAILABLE)
+                    add_p2p_provider (registry, device);
+                }
+            }
+        }
+    }
+  else
+    {
+      /* Remove all P2P providers */
+      for (gint i = registry->providers->len - 1; i >= 0; i--)
+        {
+          NdProvider *provider = g_ptr_array_index (registry->providers, i);
+          if (ND_IS_WFD_P2P_PROVIDER (provider))
+            {
+              nd_meta_provider_remove_provider (registry->meta_provider, provider);
+              g_ptr_array_remove_index (registry->providers, i);
+            }
+        }
+    }
+}
+
+void
+nd_nm_device_registry_set_wfd_p2p_discover (NdNMDeviceRegistry *registry, gboolean discover)
+{
+  g_return_if_fail (ND_IS_NM_DEVICE_REGISTRY (registry));
+
+  /* Store for new providers */
+  registry->wfd_p2p_discover = discover;
+
+  /* Set the discover property on all WFD P2P providers */
+  for (guint i = 0; i < registry->providers->len; i++)
+    {
+      NdProvider *provider = g_ptr_array_index (registry->providers, i);
+      if (ND_IS_WFD_P2P_PROVIDER (provider))
+        g_object_set (provider, "discover", discover, NULL);
+    }
+}
+
+void
+nd_nm_device_registry_set_wfd_mice_enabled (NdNMDeviceRegistry *registry, gboolean enabled)
+{
+  g_return_if_fail (ND_IS_NM_DEVICE_REGISTRY (registry));
+
+  if (registry->wfd_mice_enabled == enabled)
+    return;
+
+  registry->wfd_mice_enabled = enabled;
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+  if (enabled)
+    {
+      /* Re-add providers for existing devices */
+      if (registry->nm_client)
+        {
+          const GPtrArray *devices = nm_client_get_devices (registry->nm_client);
+          for (guint i = 0; i < devices->len; i++)
+            {
+              NMDevice *device = g_ptr_array_index (devices, i);
+              if (NM_IS_DEVICE_WIFI (device) || NM_IS_DEVICE_ETHERNET (device))
+                {
+                  NMDeviceState state = nm_device_get_state (device);
+                  /* WiFi/Ethernet devices need to be connected (state > DISCONNECTED) for mDNS to work */
+                  if (state > NM_DEVICE_STATE_DISCONNECTED)
+                    add_sd_wfd_mice_provider (registry, device);
+                }
+            }
+        }
+    }
+  else
+    {
+      /* Remove all MICE providers */
+      for (gint i = registry->providers->len - 1; i >= 0; i--)
+        {
+          NdProvider *provider = g_ptr_array_index (registry->providers, i);
+          if (ND_IS_SD_WFD_MICE_PROVIDER (provider))
+            {
+              nd_meta_provider_remove_provider (registry->meta_provider, provider);
+              g_ptr_array_remove_index (registry->providers, i);
+            }
+        }
+    }
+#endif
+}
+
+void
+nd_nm_device_registry_set_cc_enabled (NdNMDeviceRegistry *registry, gboolean enabled)
+{
+  g_return_if_fail (ND_IS_NM_DEVICE_REGISTRY (registry));
+
+  if (registry->cc_enabled == enabled)
+    return;
+
+  registry->cc_enabled = enabled;
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+  if (enabled)
+    {
+      /* Re-add providers for existing devices */
+      if (registry->nm_client)
+        {
+          const GPtrArray *devices = nm_client_get_devices (registry->nm_client);
+          for (guint i = 0; i < devices->len; i++)
+            {
+              NMDevice *device = g_ptr_array_index (devices, i);
+              if (NM_IS_DEVICE_WIFI (device) || NM_IS_DEVICE_ETHERNET (device))
+                {
+                  NMDeviceState state = nm_device_get_state (device);
+                  /* WiFi/Ethernet devices need to be connected (state > DISCONNECTED) for mDNS to work */
+                  if (state > NM_DEVICE_STATE_DISCONNECTED)
+                    add_sd_cc_provider (registry, device);
+                }
+            }
+        }
+    }
+  else
+    {
+      /* Remove all CC providers */
+      for (gint i = registry->providers->len - 1; i >= 0; i--)
+        {
+          NdProvider *provider = g_ptr_array_index (registry->providers, i);
+          if (ND_IS_SD_CC_PROVIDER (provider))
+            {
+              nd_meta_provider_remove_provider (registry->meta_provider, provider);
+              g_ptr_array_remove_index (registry->providers, i);
+            }
+        }
+    }
+#endif
+}
+
+/**
+ * nd_nm_device_registry_update_has_adapters:
+ * @registry: a #NdNMDeviceRegistry
+ *
+ * Checks NetworkManager for available adapters and updates the has-adapters property.
+ * An adapter is considered available if:
+ * - Wi-Fi P2P device with state > NM_DEVICE_STATE_UNAVAILABLE (ready to discover/connect to peers)
+ * - Wi-Fi or Ethernet device with state == NM_DEVICE_STATE_ACTIVATED (connected, required for mDNS)
+ *
+ * This stricter check ensures that wired/wireless adapters only count when they are
+ * actually connected to a network, not just when they exist but are disconnected or
+ * in transitional states (e.g., when cycling adapters on/off).
+ */
+static void
+nd_nm_device_registry_update_has_adapters (NdNMDeviceRegistry *registry)
+{
+  gboolean has_adapters = FALSE;
+
+  if (!registry->nm_client)
+    {
+      if (registry->has_adapters != has_adapters)
+        {
+          registry->has_adapters = has_adapters;
+          g_object_notify_by_pspec (G_OBJECT (registry), props[PROP_HAS_ADAPTERS]);
+        }
+      return;
+    }
+
+  const GPtrArray *devices = nm_client_get_devices (registry->nm_client);
+  if (!devices)
+    {
+      if (registry->has_adapters != has_adapters)
+        {
+          registry->has_adapters = has_adapters;
+          g_object_notify_by_pspec (G_OBJECT (registry), props[PROP_HAS_ADAPTERS]);
+        }
+      return;
+    }
+
+  for (guint i = 0; i < devices->len; i++)
+    {
+      NMDevice *device = g_ptr_array_index (devices, i);
+      NMDeviceState state = nm_device_get_state (device);
+
+      /* Check for Wi-Fi P2P adapters (need state > UNAVAILABLE, i.e. DISCONNECTED or higher)
+       * P2P devices are "ready to connect" when available - they can discover peers
+       * and initiate connections without being connected to an infrastructure network. */
+      if (NM_IS_DEVICE_WIFI_P2P (device) && state > NM_DEVICE_STATE_UNAVAILABLE)
+        {
+          has_adapters = TRUE;
+          break;
+        }
+
+      /* Check for Wi-Fi or Ethernet adapters - require ACTIVATED state.
+       * mDNS discovery only works when the device is actually connected to a network
+       * (has an IP address and can send/receive multicast traffic).
+       * Transitional states like PREPARE, CONFIG, NEED_AUTH, IP_CONFIG etc. should
+       * not count as "has adapters" since mDNS won't work in those states. */
+      if ((NM_IS_DEVICE_WIFI (device) || NM_IS_DEVICE_ETHERNET (device)) &&
+          state == NM_DEVICE_STATE_ACTIVATED)
+        {
+          has_adapters = TRUE;
+          break;
+        }
+    }
+
+  if (registry->has_adapters != has_adapters)
+    {
+      g_debug ("NdNMDeviceRegistry: has_adapters changed: %d → %d",
+               registry->has_adapters, has_adapters);
+      registry->has_adapters = has_adapters;
+      g_object_notify_by_pspec (G_OBJECT (registry), props[PROP_HAS_ADAPTERS]);
+    }
+}
+
+/**
+ * nd_nm_device_registry_has_adapters:
+ * @registry: a #NdNMDeviceRegistry
+ *
+ * Returns whether any suitable network adapters are available.
+ *
+ * Returns: %TRUE if adapters are available, %FALSE otherwise.
+ */
+gboolean
+nd_nm_device_registry_has_adapters (NdNMDeviceRegistry *registry)
+{
+  g_return_val_if_fail (ND_IS_NM_DEVICE_REGISTRY (registry), FALSE);
+
+  return registry->has_adapters;
 }

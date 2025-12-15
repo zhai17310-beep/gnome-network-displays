@@ -554,7 +554,7 @@ gnome_nd_window_finalize (GObject *obj)
 static void
 gnome_nd_window_dispose (GObject *obj)
 {
-  NdWindow *self = ND_WINDOW (obj);
+  G_GNUC_UNUSED NdWindow *self = ND_WINDOW (obj);
 
 #ifdef HAVE_AVAHI
   g_object_run_dispose (G_OBJECT (self->avahi_client));

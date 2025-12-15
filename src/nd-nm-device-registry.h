@@ -26,8 +26,17 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdNMDeviceRegistry, nd_nm_device_registry, ND, NM_DEVICE_REGISTRY, GObject)
 
 NdNMDeviceRegistry * nd_nm_device_registry_new (NdMetaProvider * meta_provider);
+
+void nd_nm_device_registry_set_wfd_p2p_enabled (NdNMDeviceRegistry *registry,
+                                                gboolean            enabled);
+void nd_nm_device_registry_set_wfd_mice_enabled (NdNMDeviceRegistry *registry,
+                                                 gboolean            enabled);
+void nd_nm_device_registry_set_cc_enabled (NdNMDeviceRegistry *registry,
+                                           gboolean            enabled);
+
 void nd_nm_device_registry_set_wfd_p2p_discover (NdNMDeviceRegistry *registry,
                                                  gboolean            discover);
 
+gboolean nd_nm_device_registry_has_adapters (NdNMDeviceRegistry *registry);
 
 G_END_DECLS
