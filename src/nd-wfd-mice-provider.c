@@ -27,14 +27,17 @@
 
 struct _NdWFDMiceProvider
 {
-  GObject         parent_instance;
+  GObject           parent_instance;
 
-  GPtrArray      *sinks;
-  GaClient       *avahi_client;
+  GPtrArray        *sinks;
+  GaClient         *avahi_client;
+  GaServiceBrowser *browser;
+  GSocketService   *signalling_server;
 
-  GSocketService *signalling_server;
+  gboolean          discover;
 
-  gboolean        discover;
+  /* Sinks pending removal (key: sink, value: signal handler id as GUINT_TO_POINTER) */
+  GHashTable *pending_removal;
 };
 
 enum {
@@ -111,8 +114,24 @@ nd_wfd_mice_provider_finalize (GObject *object)
 {
   NdWFDMiceProvider *provider = ND_WFD_MICE_PROVIDER (object);
 
+  /* Disconnect any pending state change handlers before freeing */
+  if (provider->pending_removal)
+    {
+      GHashTableIter iter;
+      gpointer key, value;
+      g_hash_table_iter_init (&iter, provider->pending_removal);
+      while (g_hash_table_iter_next (&iter, &key, &value))
+        {
+          NdWFDMiceSink *sink = ND_WFD_MICE_SINK (key);
+          gulong handler_id = GPOINTER_TO_UINT (value);
+          g_signal_handler_disconnect (sink, handler_id);
+        }
+      g_hash_table_destroy (provider->pending_removal);
+    }
+
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
   g_clear_object (&provider->avahi_client);
+  g_clear_object (&provider->browser);
   g_clear_object (&provider->signalling_server);
 
   G_OBJECT_CLASS (nd_wfd_mice_provider_parent_class)->finalize (object);
@@ -200,9 +219,23 @@ resolver_found_cb (GaServiceResolver  *resolver,
     }
 
   sink = nd_wfd_mice_sink_new (name, ip, p2p_mac, interface);
+  guint existing_idx;
   if (g_ptr_array_find_with_equal_func (provider->sinks, sink,
-                                        (GEqualFunc) compare_sinks, NULL))
+                                        (GEqualFunc) compare_sinks, &existing_idx))
     {
+      gpointer existing = g_ptr_array_index (provider->sinks, existing_idx);
+      gpointer handler = g_hash_table_lookup (provider->pending_removal, existing);
+
+      /* The service re-announced while the sink was pending deferred removal
+       * (mDNS withdraw during streaming): keep the sink alive. */
+      if (handler)
+        {
+          g_signal_handler_disconnect (existing, GPOINTER_TO_UINT (handler));
+          g_hash_table_remove (provider->pending_removal, existing);
+          g_debug ("NdWFDMiceProvider: Cancelled pending removal of \"%s\" (%s) after re-announcement",
+                   name, ip);
+        }
+
       g_debug ("NdWFDMiceProvider: Duplicate entry \"%s\" (%s) on interface %i",
                name,
                ip,
@@ -266,6 +299,97 @@ service_added_cb (GaServiceBrowser   *browser,
     }
 }
 
+/* ---------------- Deferred removal for streaming sinks ---------------- */
+
+typedef struct
+{
+  NdWFDMiceProvider *provider;
+  NdWFDMiceSink     *sink;
+} DeferredRemovalData;
+
+static void sink_state_changed_cb (GObject    *object,
+                                   GParamSpec *pspec,
+                                   gpointer    user_data);
+
+static gboolean
+deferred_removal_idle_cb (gpointer user_data)
+{
+  DeferredRemovalData *data = user_data;
+  NdWFDMiceProvider *provider = data->provider;
+  NdWFDMiceSink *sink = data->sink;
+  guint idx;
+
+  g_debug ("NdWFDMiceProvider: deferred_removal_idle_cb for sink %p", (void *) sink);
+
+  /* Perform the actual removal */
+  if (g_ptr_array_find (provider->sinks, sink, &idx))
+    {
+      gchar *sink_name = NULL;
+      g_object_get (sink, "name", &sink_name, NULL);
+
+      g_debug ("NdWFDMiceProvider: Removing sink '%s' in idle callback",
+               sink_name ? sink_name : "(null)");
+
+      g_ptr_array_remove_index (provider->sinks, idx);
+      g_signal_emit_by_name (provider, "sink-removed", sink);
+
+      g_free (sink_name);
+    }
+  else
+    g_debug ("NdWFDMiceProvider: Sink %p not found in sinks array during idle removal",
+             (void *) sink);
+
+  g_object_unref (sink);
+  g_object_unref (provider);
+  g_free (data);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+sink_state_changed_cb (GObject    *object,
+                       GParamSpec *pspec,
+                       gpointer    user_data)
+{
+  NdWFDMiceSink *sink = ND_WFD_MICE_SINK (object);
+  NdWFDMiceProvider *provider = ND_WFD_MICE_PROVIDER (user_data);
+  gint sink_state = 0;
+  gchar *sink_name = NULL;
+
+  g_object_get (sink, "state", &sink_state, "name", &sink_name, NULL);
+
+  g_debug ("NdWFDMiceProvider: sink_state_changed_cb for sink %p '%s', new state=%d (0x%x)",
+           (void *) sink, sink_name ? sink_name : "(null)", sink_state, sink_state);
+
+  /* Only proceed if no longer in streaming states */
+  if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
+    {
+      g_free (sink_name);
+      return;
+    }
+
+  /* Disconnect the signal handler and remove from pending table */
+  gpointer handler_ptr = g_hash_table_lookup (provider->pending_removal, sink);
+  if (handler_ptr)
+    {
+      gulong handler_id = GPOINTER_TO_UINT (handler_ptr);
+      g_signal_handler_disconnect (sink, handler_id);
+      g_hash_table_remove (provider->pending_removal, sink);
+    }
+
+  g_debug ("NdWFDMiceProvider: Scheduling deferred removal of sink '%s' (state=%d)",
+           sink_name ? sink_name : "(null)", sink_state);
+
+  /* Schedule removal in an idle callback to avoid re-entrancy issues.
+   * Use G_PRIORITY_LOW to ensure GTK has finished its frame processing. */
+  DeferredRemovalData *data = g_new0 (DeferredRemovalData, 1);
+  data->provider = g_object_ref (provider);
+  data->sink = g_object_ref (sink);
+  g_idle_add_full (G_PRIORITY_LOW, deferred_removal_idle_cb, data, NULL);
+
+  g_free (sink_name);
+}
+
 static void
 service_removed_cb (GaServiceBrowser   *browser,
                     AvahiIfIndex        iface,
@@ -284,47 +408,127 @@ service_removed_cb (GaServiceBrowser   *browser,
 
       gchar *remote_name = NULL;
       gint interface = 0;
-      g_object_get (sink, "name", &remote_name, NULL);
-      g_object_get (sink, "interface", &interface, NULL);
+      gint sink_state = 0;
+      g_object_get (sink,
+                    "name", &remote_name,
+                    "interface", &interface,
+                    "state", &sink_state,
+                    NULL);
+
       if (g_str_equal (remote_name, name) && (iface == interface))
         {
+          /* Do not remove sinks that are actively trying to stream or streaming.
+           * Instead, mark them for deferred removal when streaming ends. */
+          if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
+            {
+              /* Check if already pending removal */
+              if (g_hash_table_contains (provider->pending_removal, sink))
+                {
+                  g_debug ("NdWFDMiceProvider: Sink '%s' already pending removal",
+                           remote_name ? remote_name : "(null)");
+                  g_free (remote_name);
+                  return;
+                }
+
+              g_debug ("NdWFDMiceProvider: Found sink '%s' in active state (%d); deferring removal",
+                       remote_name ? remote_name : "(null)", sink_state);
+
+              /* Connect to state changes so we can remove when streaming ends */
+              gulong handler_id = g_signal_connect (sink,
+                                                    "notify::state",
+                                                    G_CALLBACK (sink_state_changed_cb),
+                                                    provider);
+              g_hash_table_insert (provider->pending_removal,
+                                   g_object_ref (sink),
+                                   GUINT_TO_POINTER (handler_id));
+
+              g_free (remote_name);
+              return;
+            }
+
           g_debug ("NdWFDMiceProvider: Removing sink \"%s\" from interface %i", remote_name, interface);
           g_ptr_array_remove_index (provider->sinks, i);
           g_signal_emit_by_name (provider, "sink-removed", sink);
+          g_free (remote_name);
           break;
         }
       else
         g_debug ("NdWFDMiceProvider: Keeping sink \"%s\" on interface %i", remote_name, interface);
+
+      g_free (remote_name);
     }
 }
 
-static void
-signalling_incoming_cb (GSocketService     *service,
-                        GSocketConnection * connection,
-                        GObject           * source,
-                        gpointer            user_data)
+typedef struct
 {
-  /*
-   * XXX: we should read the full, variable-length message,
-   * find the respective sink,
-   * and appropriately respond with sink's signalling client.
-   */
+  /* GSocketService drops its reference to the connection as soon as the
+   * ::incoming handler returns; hold our own so the stream stays open
+   * until the sink's message has been read. */
+  GSocketConnection *connection;
+  gchar             *buffer;
+} SignallingReadData;
 
-  /* NdWFDMiceProvider * self = ND_WFD_MICE_PROVIDER (user_data); */
+static void
+signalling_read_data_free (SignallingReadData *data)
+{
+  g_clear_object (&data->connection);
+  g_free (data->buffer);
+  g_free (data);
+}
 
-  gchar buffer[1024];
-  GInputStream * istream;
-  GError * error;
+static void
+signalling_read_cb (GObject      *source_object,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+  SignallingReadData *data = user_data;
+  gchar *buffer = data->buffer;
+
+  g_autoptr(GError) error = NULL;
+  gssize n_read;
+
+  n_read = g_input_stream_read_finish (G_INPUT_STREAM (source_object),
+                                       result,
+                                       &error);
+
+  if (n_read < 0)
+    {
+      g_warning ("NdWFDMiceProvider: Failed to read signalling message: %s",
+                 error->message);
+      signalling_read_data_free (data);
+      return;
+    }
+
+  /* Null‑terminate buffer for debug output */
+  buffer[n_read < 1023 ? n_read : 1023] = '\0';
+
+  g_debug ("NdWFDMiceProvider: Received Message: %s", buffer);
+  signalling_read_data_free (data);
+}
+
+
+static void
+signalling_incoming_cb (GSocketService    *service,
+                        GSocketConnection *connection,
+                        GObject           *source,
+                        gpointer           user_data)
+{
+  GInputStream *istream;
+  SignallingReadData *data;
+
+  data = g_new0 (SignallingReadData, 1);
+  data->connection = g_object_ref (connection);
+  data->buffer = g_malloc0 (1024);
 
   istream = g_io_stream_get_input_stream (G_IO_STREAM (connection));
 
-  g_input_stream_read (istream, buffer, sizeof (buffer), NULL, &error);
-  if (error != NULL)
-    g_warning ("NdWFDMiceProvider: Failed to connect to signalling host: %s", error->message);
-
-  g_debug ("NdWFDMiceProvider: Received Message: %s", buffer);
-
-  return;
+  g_input_stream_read_async (istream,
+                             data->buffer,
+                             1024,
+                             G_PRIORITY_DEFAULT,
+                             NULL, /* cancellable */
+                             signalling_read_cb,
+                             data);
 }
 
 static void
@@ -335,6 +539,10 @@ nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
 
   provider->discover = TRUE;
   provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  provider->pending_removal = g_hash_table_new_full (g_direct_hash,
+                                                     g_direct_equal,
+                                                     g_object_unref,
+                                                     NULL);
   server = g_socket_service_new ();
 
   g_socket_listener_add_inet_port ((GSocketListener *) server,
@@ -404,33 +612,34 @@ nd_wfd_mice_provider_new (GaClient *client)
 }
 
 gboolean
-nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider, GError * error)
+nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider, GError **error)
 {
-  GaServiceBrowser * avahi_browser;
-
-  avahi_browser = ga_service_browser_new ("_display._tcp");
-
   if (provider->avahi_client == NULL)
     {
       g_warning ("NdWFDMiceProvider: No Avahi client found");
       return FALSE;
     }
 
-  g_signal_connect (avahi_browser,
+  provider->browser = ga_service_browser_new ("_display._tcp");
+
+  g_signal_connect (provider->browser,
                     "new-service",
                     (GCallback) service_added_cb,
                     provider);
 
-  g_signal_connect (avahi_browser,
+  g_signal_connect (provider->browser,
                     "removed-service",
                     (GCallback) service_removed_cb,
                     provider);
 
-  if (!ga_service_browser_attach (avahi_browser,
+  if (!ga_service_browser_attach (provider->browser,
                                   provider->avahi_client,
-                                  &error))
+                                  error))
     {
-      g_warning ("NdWFDMiceProvider: Failed to attach Avahi Service Browser: %s", error->message);
+      g_warning ("NdWFDMiceProvider: Failed to attach Avahi Service Browser: %s",
+                 error && *error ? (*error)->message : "unknown error");
+
+      g_clear_object (&provider->browser);
       return FALSE;
     }
 

@@ -506,7 +506,7 @@ gnome_nd_window_constructed (GObject *obj)
     mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
     cc_provider = nd_cc_provider_new (self->avahi_client);
 
-    if (!nd_wfd_mice_provider_browse (mice_provider, error) || !nd_cc_provider_browse (cc_provider, error))
+    if (!nd_wfd_mice_provider_browse (mice_provider, &error) || !nd_cc_provider_browse (cc_provider, &error))
       {
         g_warning ("NdWindow: Avahi client failed to browse: %s", error->message);
         return;

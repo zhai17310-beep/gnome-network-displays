@@ -34,7 +34,7 @@ GaClient * nd_cc_provider_get_client (NdCCProvider *provider);
 
 GSocketClient * nd_cc_provider_get_signalling_client (NdCCProvider *provider);
 
-gboolean nd_cc_provider_browse (NdCCProvider * provider,
-                                GError       * error);
+gboolean nd_cc_provider_browse (NdCCProvider *provider,
+                                GError      **error);
 
 G_END_DECLS
