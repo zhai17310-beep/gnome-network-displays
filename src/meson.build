@@ -97,8 +97,10 @@ gnome_nd_dbus_stream_manager_sources = gnome.gdbus_codegen(
 gnome_nd_daemon_sources = [
   'daemon/main.c',
   'daemon/nd-daemon.c',
-  'nd-manager.c',
-  'nd-systemd-helpers.c',
+  'daemon/nd-live-provider.c',
+  'daemon/nd-live-sink.c',
+  'daemon/nd-manager.c',
+  'daemon/nd-systemd-helpers.c',
 ]
 
 gnome_nd_daemon_sources += gnome_nd_common_sources
@@ -150,18 +152,18 @@ gnome_nd_app_deps = []
 gnome_nd_app_deps += gnome_nd_common_deps
 
 if build_daemon
-  executable('gnome-network-displays-daemon',
+  executable('network-displays-daemon',
     gnome_nd_daemon_sources,
     dependencies: gnome_nd_daemon_deps,
     install: true,
     link_with: [wfd_server, cc_cast_channel],
   )
-  executable('gnome-network-displays-stream',
+  executable('network-displays-stream',
     gnome_nd_stream_sources,
     dependencies: gnome_nd_stream_deps,
     install: true,
     link_with: [wfd_server, cc_cast_channel],
-    install_dir: join_paths(get_option('prefix'), 'libexec')
+    install_dir: get_option('libexecdir')
   )
 endif
 

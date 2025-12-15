@@ -18,11 +18,15 @@ static GVariant *
 build_execstart (const gchar *uuid,
                  const gchar *uri)
 {
-  const gchar *path = STREAM_BINARY_PATH;
+  /* ND_STREAM_BINARY runs a stream binary from a build tree. */
+  const gchar *path = g_getenv ("ND_STREAM_BINARY");
   GVariantBuilder execstart_builder;
   GVariantBuilder command_builder;
 
   GVariant *execstart;
+
+  if (!path || !*path)
+    path = STREAM_BINARY_PATH;
 
   g_variant_builder_init (&execstart_builder, G_VARIANT_TYPE ("a(sasb)"));
 
@@ -62,6 +66,44 @@ make_shortid (const gchar *uuid, gchar out[9])
   out[8] = '\0';
 }
 
+/**
+ * nd_stream_instance_from_unit_name:
+ * @unit_name: a stream transient unit name
+ *
+ * Derives the per-stream D-Bus identity element from the unit name, so
+ * that concurrent/overlapping streams for the same sink get distinct
+ * bus names and object paths:
+ *
+ *   "network-displays-stream-<shortid>-<suffix>.service" → "<shortid>_<suffix>"
+ *   "network-displays-stream-<shortid>.service"          → "<shortid>" (legacy)
+ *
+ * Returns: (transfer full) (nullable): the instance string, or %NULL if
+ * @unit_name does not look like a stream unit.
+ */
+gchar *
+nd_stream_instance_from_unit_name (const gchar *unit_name)
+{
+  const gchar *prefix = "network-displays-stream-";
+  const gchar *p;
+  const gchar *dot;
+  gchar *instance;
+
+  if (!unit_name || !g_str_has_prefix (unit_name, prefix))
+    return NULL;
+
+  p = unit_name + strlen (prefix);
+  dot = strrchr (p, '.');
+  if (!dot || dot <= p)
+    return NULL;
+
+  instance = g_strndup (p, dot - p);
+
+  /* Bus name elements only allow [A-Za-z0-9_] */
+  g_strdelimit (instance, "-", '_');
+
+  return instance;
+}
+
 GVariant *
 build_properties (const gchar *uuid,
                   const gchar *uri,
@@ -69,6 +111,7 @@ build_properties (const gchar *uuid,
                   const gchar *ip_address,
                   const gchar *p2p_mac,
                   guint32      protocol,
+                  const gchar *unit_name,
                   guint        width,
                   guint        height,
                   gdouble      frequency)
@@ -101,7 +144,12 @@ build_properties (const gchar *uuid,
 
   make_shortid (uuid, shortid);
 
-  if (g_log_get_debug_enabled ())
+  /* Propagate debug logging to the stream process if enabled in daemon.
+   * g_log_writer_default_would_drop() returns FALSE when debug messages
+   * would be printed (i.e., G_MESSAGES_DEBUG includes our domain).
+   * We check for G_LOG_LEVEL_DEBUG in "Gnd" domain since that's what the
+   * daemon uses. */
+  if (!g_log_writer_default_would_drop (G_LOG_LEVEL_DEBUG, "Gnd"))
     {
       /* A private directory: the dumps have fixed names. */
       g_autofree gchar *dot_dir = g_build_filename (g_get_user_runtime_dir (),
@@ -116,8 +164,28 @@ build_properties (const gchar *uuid,
                        g_strdup ("G_MESSAGES_DEBUG=all"));
     }
 
+  /* Forward the GND_* tunables (e.g. the A/V latency and skew knobs) into the
+  * stream unit: its environment is built from scratch here, so anything set on
+  * the daemon would otherwise silently not reach the process that streams. */
+  {
+    g_auto(GStrv) daemon_env = g_get_environ ();
+
+    for (guint i = 0; daemon_env && daemon_env[i]; i++)
+      if (g_str_has_prefix (daemon_env[i], "GND_"))
+        g_ptr_array_add (env_array, g_strdup (daemon_env[i]));
+  }
+
   g_ptr_array_add (env_array,
                    g_strdup_printf ("ND_STREAM_ID=%s", shortid));
+
+  /* Per-instance D-Bus identity so re-streams to the same sink don't
+   * collide on the stream process's bus name while the previous unit
+   * is still deactivating. */
+  g_autofree gchar *instance = nd_stream_instance_from_unit_name (unit_name);
+  if (instance)
+    g_ptr_array_add (env_array,
+                     g_strdup_printf ("ND_STREAM_INSTANCE=%s", instance));
+
   g_ptr_array_add (env_array,
                    g_strdup_printf ("ND_DISPLAY_NAME=%s", safe_name));
   g_ptr_array_add (env_array,
@@ -132,8 +200,14 @@ build_properties (const gchar *uuid,
                    g_strdup_printf ("ND_WIDTH=%u", width));
   g_ptr_array_add (env_array,
                    g_strdup_printf ("ND_HEIGHT=%u", height));
-  g_ptr_array_add (env_array,
-                   g_strdup_printf ("ND_FREQUENCY=%.2f", frequency));
+  {
+    gchar num[G_ASCII_DTOSTR_BUF_SIZE];
+
+    /* Parsed with g_ascii_strtod, whatever the daemon's locale. */
+    g_ptr_array_add (env_array,
+                     g_strdup_printf ("ND_FREQUENCY=%s",
+                                      g_ascii_formatd (num, sizeof num, "%.2f", frequency)));
+  }
 
   g_ptr_array_add (env_array, NULL);
 
@@ -168,20 +242,12 @@ build_aux ()
 gchar *
 nd_env_get_value (GStrv envp, const gchar *key)
 {
+  const gchar *val;
+
   if (!envp || !key || !*key)
     return NULL;
 
-  gsize key_len = strlen (key);
+  val = g_environ_getenv (envp, key);
 
-  for (gchar **p = envp; *p; p++)
-    {
-      const gchar *entry = *p;
-      if (g_str_has_prefix (entry, key) && entry[key_len] == '=')
-        {
-          const gchar *val = entry + key_len + 1;
-          return nd_utf8_dup (val);
-        }
-    }
-
-  return NULL;
+  return val ? nd_utf8_dup (val) : NULL;
 }

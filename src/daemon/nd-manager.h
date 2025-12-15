@@ -20,6 +20,14 @@
 
 #include <glib-object.h>
 #include "nd-provider.h"
+#include "nd-meta-provider.h"
+#include "nd-nm-device-registry.h"
+#include "daemon/nd-live-provider.h"
+
+#ifdef HAVE_AVAHI
+#include "nd-cc-provider.h"
+#include "nd-wfd-mice-provider.h"
+#endif
 
 G_BEGIN_DECLS
 
@@ -27,5 +35,20 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdManager, nd_manager, ND, MANAGER, GObject)
 
 NdManager * nd_manager_new (NdProvider * provider);
+
+void nd_manager_set_live_provider (NdManager      *manager,
+                                   NdLiveProvider *live_provider);
+
+void nd_manager_set_meta_provider (NdManager      *manager,
+                                   NdMetaProvider *meta_provider);
+
+void nd_manager_set_nm_device_registry (NdManager          *manager,
+                                        NdNMDeviceRegistry *registry);
+
+#ifdef HAVE_AVAHI
+void nd_manager_set_avahi_providers (NdManager         *manager,
+                                     NdCCProvider      *cc_provider,
+                                     NdWFDMiceProvider *mice_provider);
+#endif
 
 G_END_DECLS

@@ -1,4 +1,4 @@
-/* nd-daemon.c
+/* daemon/main.c
  *
  * Copyright 2023 Pedro Sader Azevedo <pedro.saderazevedo@proton.me>
  *
@@ -55,7 +55,7 @@ main (int   argc,
 
   add_actions (G_APPLICATION (daemon));
 
-  g_set_application_name ("GNOME Network Displays daemon");
+  g_set_application_name ("Network Displays daemon");
 
   return g_application_run (G_APPLICATION (daemon), argc, argv);
 }

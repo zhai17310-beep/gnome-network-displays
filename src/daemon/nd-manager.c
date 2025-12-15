@@ -1,0 +1,1281 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include <gio/gio.h>
+#include <glib-object.h>
+
+#include "gnome-network-displays-config.h"
+#include "nd-manager.h"
+#include "nd-dbus-manager.h"
+#include "nd-dbus-stream.h"
+#include "nd-dbus-stream-manager.h"
+#include "nd-dbus-systemd.h"
+#include "nd-provider.h"
+#include "nd-sink.h"
+#include "nd-meta-sink.h"
+#include "daemon/nd-live-sink.h"
+#include "daemon/nd-live-provider.h"
+
+struct _NdManager
+{
+  GObject             parent_instance;
+
+  NdProvider         *provider;
+  NdLiveProvider     *live_provider;
+  NdMetaProvider     *meta_provider;
+  NdNMDeviceRegistry *nm_device_registry;
+
+#ifdef HAVE_AVAHI
+  NdCCProvider      *cc_provider;
+  NdWFDMiceProvider *mice_provider;
+#endif
+
+  gboolean                             wfd_p2p_enabled;
+  gboolean                             wfd_mice_enabled;
+  gboolean                             cc_enabled;
+  gboolean                             discovering;
+
+  GDBusConnection                     *bus;
+  GDBusObjectManagerServer            *object_manager;
+  NdDBusStreamManager                 *stream_manager_proxy;
+  NdDBusManager                       *manager_proxy;
+  NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy;
+  guint                                systemd_name_watch_id;
+  guint                                bus_name_owner_id;
+};
+
+enum {
+  PROP_PROVIDER = 1,
+  PROP_LAST,
+};
+
+G_DEFINE_TYPE (NdManager, nd_manager, G_TYPE_OBJECT)
+
+static GParamSpec * props[PROP_LAST] = { NULL, };
+
+/* Discovery follows the clients' standing request. Meta-provider insertion
+ * syncs its discover value onto new providers (the Wi-Fi P2P one scans on it),
+ * so keep it in step with the registry, or the radio scans unrequested. */
+static void
+nd_manager_update_discovery (NdManager *manager)
+{
+  if (manager->meta_provider)
+    g_object_set (manager->meta_provider, "discover", manager->discovering, NULL);
+  if (manager->nm_device_registry)
+    nd_nm_device_registry_set_wfd_p2p_discover (manager->nm_device_registry, manager->discovering);
+}
+
+/* Find the NdSink corresponding to a given UUID in the current provider */
+static NdSink *
+nd_manager_find_sink_by_uuid (NdManager   *manager,
+                              const gchar *uuid)
+{
+  g_autoptr(GList) list = NULL;
+
+  if (!manager->provider || !uuid || !*uuid)
+    return NULL;
+
+  list = nd_provider_get_sinks (manager->provider);
+
+  for (GList *item = list; item != NULL; item = item->next)
+    {
+      g_autofree gchar *sink_uuid = NULL;
+      g_object_get (ND_SINK (item->data), "uuid", &sink_uuid, NULL);
+
+      if (sink_uuid && g_strcmp0 (sink_uuid, uuid) == 0)
+        return ND_SINK (item->data);
+    }
+
+  return NULL;
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* StartStream / StopStream handlers                                      */
+/* ---------------------------------------------------------------------- */
+static gboolean
+handle_start_stream_cb (NdDBusManager         *manager_proxy,
+                        GDBusMethodInvocation *invocation,
+                        const gchar           *sink_uuid,
+                        guint                  width,
+                        guint                  height,
+                        gdouble                frequency,
+                        gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  g_debug ("NdManager: StartStream uuid=%s res=%ux%u@%.0f",
+           sink_uuid, width, height, frequency);
+
+  NdSink *sink = nd_manager_find_sink_by_uuid (manager, sink_uuid);
+  if (!sink)
+    {
+      g_warning ("NdManager: StartStream called for unknown sink %s", sink_uuid);
+      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      return TRUE;
+    }
+
+  if (!manager->systemd_proxy)
+    {
+      g_warning ("NdManager: StartStream called but no systemd proxy");
+      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      return TRUE;
+    }
+
+  /* Create a live sink that wraps this sink for streaming */
+  NdLiveSink *live_sink = nd_live_sink_new_for_sink (sink, manager->systemd_proxy,
+                                                     width, height, frequency);
+  if (!live_sink)
+    {
+      g_warning ("NdManager: Failed to create live sink for %s", sink_uuid);
+      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      return TRUE;
+    }
+
+  const gchar *unit_name = nd_live_sink_get_unit_name (live_sink);
+  const gchar *stream_path = nd_live_sink_get_stream_path (live_sink);
+
+  g_debug ("NdManager: Starting stream for %s, unit=%s, path=%s",
+           sink_uuid, unit_name, stream_path);
+
+  /* Add the live sink to the live provider so it's visible in the meta
+   * provider; never start a unit the provider would not track. */
+  if (manager->live_provider &&
+      !nd_live_provider_add_sink (manager->live_provider, live_sink))
+    {
+      g_object_unref (live_sink);
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_BUSY,
+                                                     "A stream for this display is still active");
+      return TRUE;
+    }
+
+  /* Start the stream (this kicks off the transient unit).
+   * nd_sink_start_stream() returns a new reference on the streaming
+   * sink; the live provider already holds ours, so drop it. */
+  g_autoptr(NdSink) stream_sink = nd_sink_start_stream (ND_SINK (live_sink));
+
+  /* Complete the D-Bus call with the unit name */
+  nd_dbus_manager_complete_start_stream (manager_proxy, invocation, unit_name);
+
+  g_object_unref (live_sink);
+
+  return TRUE;
+}
+
+/* Find the NdLiveSink that owns @stream_unit_name in the live provider */
+static NdLiveSink *
+find_live_sink_by_unit_name (NdManager   *manager,
+                             const gchar *stream_unit_name)
+{
+  if (!manager->live_provider)
+    return NULL;
+
+  g_autoptr(GList) sinks = nd_provider_get_sinks (ND_PROVIDER (manager->live_provider));
+
+  for (GList *l = sinks; l != NULL; l = l->next)
+    {
+      NdLiveSink *sink = ND_LIVE_SINK (l->data);
+      const gchar *unit_name = nd_live_sink_get_unit_name (sink);
+
+      if (g_strcmp0 (unit_name, stream_unit_name) == 0)
+        return sink;
+    }
+
+  return NULL;
+}
+
+
+static gboolean
+handle_stop_stream_cb (NdDBusManager         *manager_proxy,
+                       GDBusMethodInvocation *invocation,
+                       const gchar           *stream_unit_name,
+                       gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  if (!stream_unit_name || !*stream_unit_name)
+    {
+      g_dbus_method_invocation_return_error_literal (
+        invocation,
+        G_IO_ERROR,
+        G_IO_ERROR_FAILED,
+        "Invalid stream unit name");
+      return TRUE;
+    }
+
+  g_debug ("NdManager: StopStream unit %s", stream_unit_name);
+
+  NdLiveSink *live_sink = find_live_sink_by_unit_name (manager, stream_unit_name);
+
+  if (live_sink)
+    {
+      nd_sink_stop_stream (ND_SINK (live_sink));
+      nd_live_provider_remove_sink (manager->live_provider, live_sink);
+    }
+  else
+    g_debug ("NdManager: StopStream unit %s → no matching live sink found",
+             stream_unit_name);
+
+  nd_dbus_manager_complete_stop_stream (manager_proxy, invocation);
+  return TRUE;
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* SetStreamResolution handler                                            */
+/* ---------------------------------------------------------------------- */
+
+typedef struct
+{
+  NdDBusManager         *manager_proxy;  /* owned */
+  GDBusMethodInvocation *invocation;     /* owned by GDBus until completed */
+  guint                  width;
+  guint                  height;
+  gdouble                frequency;
+} SetResolutionContext;
+
+static void
+set_resolution_context_free (SetResolutionContext *ctx)
+{
+  g_clear_object (&ctx->manager_proxy);
+  g_free (ctx);
+}
+
+static void
+on_set_stream_resolution_finished (GObject      *source_object,
+                                   GAsyncResult *res,
+                                   gpointer      user_data)
+{
+  SetResolutionContext *ctx = user_data;
+
+  g_autoptr(GError) error = NULL;
+  gboolean success = FALSE;
+
+  if (!nd_dbus_stream_call_set_resolution_finish (ND_DBUS_STREAM (source_object),
+                                                  &success,
+                                                  res,
+                                                  &error))
+    {
+      g_warning ("NdManager: SetStreamResolution call failed: %s", error->message);
+      success = FALSE;
+    }
+
+  nd_dbus_manager_complete_set_stream_resolution (ctx->manager_proxy, ctx->invocation, success);
+
+  /* Release the stream proxy we kept alive for this async call */
+  g_object_unref (source_object);
+  set_resolution_context_free (ctx);
+}
+
+static void
+on_stream_proxy_ready (GObject      *source_object,
+                       GAsyncResult *res,
+                       gpointer      user_data)
+{
+  SetResolutionContext *ctx = user_data;
+
+  g_autoptr(GError) error = NULL;
+
+  NdDBusStream *stream_proxy = nd_dbus_stream_proxy_new_finish (res, &error);
+
+  if (!stream_proxy)
+    {
+      g_warning ("NdManager: Failed to create stream proxy: %s",
+                 error ? error->message : "unknown");
+      nd_dbus_manager_complete_set_stream_resolution (ctx->manager_proxy,
+                                                      ctx->invocation,
+                                                      FALSE);
+      set_resolution_context_free (ctx);
+      return;
+    }
+
+  nd_dbus_stream_call_set_resolution (
+    stream_proxy,
+    ctx->width,
+    ctx->height,
+    ctx->frequency,
+    NULL,
+    on_set_stream_resolution_finished,
+    ctx);
+}
+
+static gboolean
+handle_set_stream_resolution_cb (NdDBusManager         *manager_proxy,
+                                 GDBusMethodInvocation *invocation,
+                                 const gchar           *stream_unit_name,
+                                 guint                  width,
+                                 guint                  height,
+                                 gdouble                frequency,
+                                 gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  if (!stream_unit_name || !*stream_unit_name)
+    {
+      g_warning ("NdManager: SetStreamResolution called with empty stream_unit_name");
+      nd_dbus_manager_complete_set_stream_resolution (manager_proxy, invocation, FALSE);
+      return TRUE;
+    }
+
+  g_debug ("NdManager: SetStreamResolution unit=%s %ux%u@%.2f",
+           stream_unit_name, width, height, frequency);
+
+  NdLiveSink *live_sink = find_live_sink_by_unit_name (manager, stream_unit_name);
+
+  if (!live_sink)
+    {
+      g_warning ("NdManager: SetStreamResolution - no live sink for unit %s", stream_unit_name);
+      nd_dbus_manager_complete_set_stream_resolution (manager_proxy, invocation, FALSE);
+      return TRUE;
+    }
+
+  const gchar *stream_path = nd_live_sink_get_stream_path (live_sink);
+  if (!stream_path || !*stream_path)
+    {
+      g_warning ("NdManager: SetStreamResolution - no stream path for unit %s", stream_unit_name);
+      nd_dbus_manager_complete_set_stream_resolution (manager_proxy, invocation, FALSE);
+      return TRUE;
+    }
+
+  /* Derive the stream's D-Bus bus name from the stream path.
+   * stream_path is like "/org/gnome/NetworkDisplays/stream_XXXXXXXX"
+   * bus_name should be "org.gnome.NetworkDisplays.stream_XXXXXXXX"
+   */
+  const gchar *stream_suffix = strrchr (stream_path, '/');
+  if (!stream_suffix || !stream_suffix[1])
+    {
+      g_warning ("NdManager: SetStreamResolution - invalid stream path %s", stream_path);
+      nd_dbus_manager_complete_set_stream_resolution (manager_proxy, invocation, FALSE);
+      return TRUE;
+    }
+  stream_suffix++; /* skip the '/' */
+  g_autofree gchar *stream_bus_name = g_strdup_printf ("org.gnome.NetworkDisplays.%s", stream_suffix);
+
+  g_debug ("NdManager: Connecting to stream bus_name=%s path=%s", stream_bus_name, stream_path);
+
+  /* Create the stream proxy asynchronously so a slow or dying stream
+   * process can't stall the daemon main loop, then call SetResolution
+   * from the ready callback. */
+  SetResolutionContext *ctx = g_new0 (SetResolutionContext, 1);
+  ctx->manager_proxy = g_object_ref (manager_proxy);
+  ctx->invocation = invocation;
+  ctx->width = width;
+  ctx->height = height;
+  ctx->frequency = frequency;
+
+  nd_dbus_stream_proxy_new (
+    manager->bus,
+    G_DBUS_PROXY_FLAGS_NONE,
+    stream_bus_name,
+    stream_path,
+    NULL,
+    on_stream_proxy_ready,
+    ctx);
+
+  return TRUE;
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* Resync logic                                                            */
+/* ---------------------------------------------------------------------- */
+
+/**
+ * find_live_sink:
+ * @sink: A sink, which may be an NdMetaSink or NdLiveSink
+ *
+ * If @sink is an NdLiveSink, returns it directly.
+ * If @sink is an NdMetaSink, searches its constituent sinks for an NdLiveSink.
+ *
+ * Returns: (transfer none) (nullable): The NdLiveSink, or NULL if not found.
+ */
+static NdLiveSink *
+find_live_sink (NdSink *sink)
+{
+  if (ND_IS_LIVE_SINK (sink))
+    return ND_LIVE_SINK (sink);
+
+  if (ND_IS_META_SINK (sink))
+    {
+      g_autoptr(GPtrArray) sinks = NULL;
+      g_object_get (sink, "sinks", &sinks, NULL);
+
+      if (sinks)
+        {
+          for (guint i = 0; i < sinks->len; i++)
+            {
+              NdSink *inner = g_ptr_array_index (sinks, i);
+              if (ND_IS_LIVE_SINK (inner))
+                return ND_LIVE_SINK (inner);
+            }
+        }
+    }
+
+  return NULL;
+}
+
+static void
+nd_manager_update_displays_property (NdManager *manager)
+{
+  if (!manager->manager_proxy)
+    return;
+
+  GVariantBuilder displays_builder;
+  g_variant_builder_init (&displays_builder, G_VARIANT_TYPE ("aa{sv}"));
+
+  g_autoptr(GList) sinks = nd_provider_get_sinks (manager->provider);
+  for (GList *l = sinks; l != NULL; l = l->next)
+    {
+      NdSink *sink = ND_SINK (l->data);
+      g_autofree gchar *uuid = NULL;
+      g_autofree gchar *display_name = NULL;
+      NdSinkState state = ND_SINK_STATE_DISCONNECTED;
+      guint priority = 0;
+      guint protocol = 0;
+
+      g_object_get (sink,
+                    "uuid", &uuid,
+                    "display-name", &display_name,
+                    "state", &state,
+                    "priority", &priority,
+                    NULL);
+
+      g_debug ("NdManager: building display entry for '%s' (%s): state=%d, priority=%u",
+               display_name ? display_name : "(null)",
+               G_OBJECT_TYPE_NAME (sink), state, priority);
+
+      /* Try to get protocol if the sink has it */
+      if (g_object_class_find_property (G_OBJECT_GET_CLASS (sink), "protocol"))
+        g_object_get (sink, "protocol", &protocol, NULL);
+
+      if (!uuid || !*uuid)
+        continue;
+
+      GVariantBuilder dict_builder;
+      g_variant_builder_init (&dict_builder, G_VARIANT_TYPE ("a{sv}"));
+
+      g_variant_builder_add (&dict_builder, "{sv}", "uuid",
+                             g_variant_new_string (uuid));
+      g_variant_builder_add (&dict_builder, "{sv}", "display-name",
+                             g_variant_new_string (display_name ? display_name : ""));
+      g_variant_builder_add (&dict_builder, "{sv}", "priority",
+                             g_variant_new_uint32 (priority));
+      g_variant_builder_add (&dict_builder, "{sv}", "state",
+                             g_variant_new_uint32 ((guint32) state));
+      g_variant_builder_add (&dict_builder, "{sv}", "protocol",
+                             g_variant_new_uint32 (protocol));
+
+      /* Include stream-unit-name for live sinks so clients can stop them.
+       * The sink may be wrapped in an NdMetaSink, so we need to look inside. */
+      NdLiveSink *live_sink = find_live_sink (sink);
+      if (live_sink)
+        {
+          const gchar *unit_name = nd_live_sink_get_unit_name (live_sink);
+          if (unit_name && *unit_name)
+            g_variant_builder_add (&dict_builder, "{sv}", "stream-unit-name",
+                                   g_variant_new_string (unit_name));
+        }
+
+      g_variant_builder_add (&displays_builder, "a{sv}",
+                             &dict_builder);
+    }
+
+  GVariant *displays = g_variant_builder_end (&displays_builder);
+  nd_dbus_manager_set_displays (manager->manager_proxy, displays);
+}
+
+static void
+nd_manager_resync_displays (NdManager *manager)
+{
+  if (!manager->bus || !manager->provider)
+    return;
+
+  g_debug ("NdManager: resyncing displays");
+
+  /* Update the Manager.Displays property */
+  nd_manager_update_displays_property (manager);
+
+  g_debug ("NdManager: resync complete");
+}
+
+static void
+nd_manager_update_has_providers (NdManager *manager)
+{
+  if (!manager->manager_proxy)
+    return;
+
+  /* Check if there are any suitable network adapters available.
+   * This queries NetworkManager directly, independent of whether
+   * protocols are enabled. This way we can distinguish between:
+   * - No adapters available → show "no-adapter" page
+   * - Adapters available but no protocols enabled → show "no-protocols" page
+   */
+  gboolean has_adapters = FALSE;
+  if (manager->nm_device_registry)
+    has_adapters = nd_nm_device_registry_has_adapters (manager->nm_device_registry);
+
+  /* Also consider live sinks - if we have an active stream, adapters are available */
+  gboolean has_live_sinks = FALSE;
+  if (manager->live_provider)
+    {
+      g_autoptr(GList) sinks = nd_provider_get_sinks (ND_PROVIDER (manager->live_provider));
+      has_live_sinks = (sinks != NULL);
+    }
+
+  gboolean has_providers = has_adapters || has_live_sinks;
+
+  g_debug ("NdManager: update_has_providers: adapters=%d, live_sinks=%d, result=%d",
+           has_adapters, has_live_sinks, has_providers);
+
+  nd_dbus_manager_set_has_providers (manager->manager_proxy, has_providers);
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* Provider callbacks                                                      */
+/* ---------------------------------------------------------------------- */
+
+static void
+sink_state_notify_cb (GObject    *object,
+                      GParamSpec *pspec,
+                      NdManager  *manager)
+{
+  g_debug ("NdManager: sink state changed, resyncing displays");
+  nd_manager_resync_displays (manager);
+}
+
+static void
+sink_added_cb (NdProvider *provider,
+               NdSink     *sink,
+               NdManager  *manager)
+{
+  g_debug ("NdManager: sink-added signal received");
+
+  /* NULL sink means a sink was merged into an existing meta_sink.
+   * Just resync displays - the meta_sink already handles state propagation. */
+  if (!sink)
+    {
+      g_debug ("NdManager: sink-added with NULL sink (merge into existing meta_sink)");
+      nd_manager_resync_displays (manager);
+      return;
+    }
+
+  if (!ND_IS_SINK (sink))
+    {
+      g_warning ("NdManager: sink-added called with invalid sink type");
+      return;
+    }
+
+  /* Connect to sink state changes to update displays when streaming starts/stops */
+  g_signal_connect_object (sink,
+                           "notify::state",
+                           G_CALLBACK (sink_state_notify_cb),
+                           manager,
+                           0);
+
+  nd_manager_resync_displays (manager);
+
+  /* If a live sink was added, update HasProviders */
+  if (ND_IS_LIVE_SINK (sink))
+    nd_manager_update_has_providers (manager);
+}
+
+static void
+sink_removed_cb (NdProvider *provider,
+                 NdSink     *sink,
+                 NdManager  *manager)
+{
+  g_debug ("NdManager: sink-removed signal received");
+
+  /* NULL sink means a sink was removed from a meta_sink.
+   * Just resync displays. */
+  if (!sink)
+    {
+      g_debug ("NdManager: sink-removed with NULL sink");
+      nd_manager_resync_displays (manager);
+      return;
+    }
+
+  if (!ND_IS_SINK (sink))
+    {
+      g_warning ("NdManager: sink-removed called with invalid sink type");
+      return;
+    }
+
+  /* Disconnect the state notify handler */
+  g_signal_handlers_disconnect_by_func (sink,
+                                        G_CALLBACK (sink_state_notify_cb),
+                                        manager);
+
+  nd_manager_resync_displays (manager);
+
+  /* If a live sink was removed, update HasProviders */
+  if (ND_IS_LIVE_SINK (sink))
+    nd_manager_update_has_providers (manager);
+}
+
+/* ---------------------------------------------------------------------- */
+/* GObject properties                                                      */
+/* ---------------------------------------------------------------------- */
+
+static void
+nd_manager_get_property (GObject    *object,
+                         guint       prop_id,
+                         GValue     *value,
+                         GParamSpec *pspec)
+{
+  NdManager *manager = ND_MANAGER (object);
+
+  switch (prop_id)
+    {
+    case PROP_PROVIDER:
+      g_value_set_object (value, manager->provider);
+      break;
+
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+void
+nd_manager_set_provider (NdManager  *manager,
+                         NdProvider *provider)
+{
+  if (manager->provider)
+    {
+      g_signal_handlers_disconnect_by_data (manager->provider, manager);
+      g_clear_object (&manager->provider);
+    }
+
+  if (provider)
+    {
+      manager->provider = g_object_ref (provider);
+
+      g_signal_connect_object (manager->provider,
+                               "sink-added",
+                               G_CALLBACK (sink_added_cb),
+                               manager,
+                               0);
+
+      g_signal_connect_object (manager->provider,
+                               "sink-removed",
+                               G_CALLBACK (sink_removed_cb),
+                               manager,
+                               0);
+
+      if (manager->bus)
+        nd_manager_resync_displays (manager);
+    }
+}
+
+static void
+nd_manager_set_property (GObject      *object,
+                         guint         prop_id,
+                         const GValue *value,
+                         GParamSpec   *pspec)
+{
+  NdManager *manager = ND_MANAGER (object);
+
+  switch (prop_id)
+    {
+    case PROP_PROVIDER:
+      nd_manager_set_provider (manager, g_value_get_object (value));
+      break;
+
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* systemd bus watching                                                    */
+/* ---------------------------------------------------------------------- */
+
+static void
+on_subscribe_finished (GObject      *source,
+                       GAsyncResult *res,
+                       gpointer      user_data)
+{
+  g_autoptr(GError) error = NULL;
+
+  if (!nd_dbus_org_freedesktop_systemd1_manager_call_subscribe_finish (
+        ND_DBUS_ORG_FREEDESKTOP_SYSTEMD1_MANAGER (source), res, &error))
+    g_warning ("NdManager: systemd Subscribe() failed "
+               "(unit state changes will not be detected): %s",
+               error ? error->message : "unknown");
+}
+
+static void
+on_systemd_name_appeared (GDBusConnection *connection,
+                          const char      *name,
+                          const char      *name_owner,
+                          gpointer         user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  g_autoptr(GError) error = NULL;
+
+  manager->systemd_proxy =
+    nd_dbus_org_freedesktop_systemd1_manager_proxy_new_sync (
+      connection,
+      /* Only methods and signals are used, never Manager properties */
+      G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
+      "org.freedesktop.systemd1",
+      "/org/freedesktop/systemd1",
+      NULL,
+      &error);
+
+  if (!manager->systemd_proxy)
+    {
+      g_warning ("NdManager: Failed to acquire systemd1.Manager proxy: %s",
+                 error ? error->message : "none");
+      return;
+    }
+
+  g_info ("NdManager: Acquired systemd1.Manager proxy");
+
+  /* Live sinks created for new streams monitor their unit's ActiveState;
+   * systemd only delivers those PropertiesChanged to subscribed clients. */
+  nd_dbus_org_freedesktop_systemd1_manager_call_subscribe (
+    manager->systemd_proxy, NULL, on_subscribe_finished, NULL);
+
+  /* NdLiveProvider handles discovery of existing streams from systemd.
+   * When it emits sink-added for NdLiveSink instances, the manager will
+   * export them and create stream entries automatically.
+   */
+}
+
+
+static void
+on_systemd_name_vanished (GDBusConnection *connection,
+                          const char      *name,
+                          gpointer         user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  g_clear_object (&manager->systemd_proxy);
+}
+
+static gboolean
+handle_stream_manager_list_streams_cb (NdDBusStreamManager   *iface,
+                                       GDBusMethodInvocation *invocation,
+                                       gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  g_debug ("NdManager: ListStreams() called — dumping active streams:");
+
+  GPtrArray *paths = g_ptr_array_new_with_free_func (g_free);
+
+  g_autoptr(GList) sinks = NULL;
+  if (manager->live_provider)
+    sinks = nd_provider_get_sinks (ND_PROVIDER (manager->live_provider));
+
+  for (GList *l = sinks; l != NULL; l = l->next)
+    {
+      if (!ND_IS_LIVE_SINK (l->data))
+        continue;
+
+      NdLiveSink *live_sink = ND_LIVE_SINK (l->data);
+      const gchar *stream_path = nd_live_sink_get_stream_path (live_sink);
+      const gchar *unit_name = nd_live_sink_get_unit_name (live_sink);
+
+      g_autofree gchar *uuid = NULL;
+      g_object_get (live_sink, "uuid", &uuid, NULL);
+
+      g_debug ("  • %s (uuid=%s, unit=%s)",
+               stream_path ? stream_path : "(null)",
+               uuid ? uuid : "(null)",
+               unit_name ? unit_name : "(none)");
+
+      if (stream_path)
+        g_ptr_array_add (paths, g_strdup (stream_path));
+    }
+
+  g_ptr_array_add (paths, NULL);
+
+  nd_dbus_stream_manager_complete_list_streams (
+    iface,
+    invocation,
+    (const gchar * const *) paths->pdata);
+
+  g_ptr_array_free (paths, TRUE);
+
+  return TRUE;
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* Protocol enable/disable handlers                                        */
+/* ---------------------------------------------------------------------- */
+
+static void
+on_cc_enabled_changed (NdDBusManager *proxy,
+                       GParamSpec    *pspec,
+                       NdManager     *manager)
+{
+  gboolean enabled = nd_dbus_manager_get_cc_enabled (proxy);
+
+  if (manager->cc_enabled == enabled)
+    return;
+
+  manager->cc_enabled = enabled;
+
+#ifdef HAVE_AVAHI
+  if (manager->meta_provider && manager->cc_provider)
+    {
+      if (enabled)
+        {
+          nd_meta_provider_add_provider (manager->meta_provider,
+                                         ND_PROVIDER (manager->cc_provider));
+          g_debug ("NdManager: Enabled Chromecast (Avahi) provider");
+        }
+      else
+        {
+          nd_meta_provider_remove_provider (manager->meta_provider,
+                                            ND_PROVIDER (manager->cc_provider));
+          g_debug ("NdManager: Disabled Chromecast (Avahi) provider");
+        }
+    }
+#endif
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+  if (manager->nm_device_registry)
+    {
+      nd_nm_device_registry_set_cc_enabled (manager->nm_device_registry, enabled);
+      g_debug ("NdManager: %s Chromecast (systemd-resolved) provider", enabled ? "Enabled" : "Disabled");
+    }
+#endif
+
+  nd_manager_resync_displays (manager);
+}
+
+static void
+on_wfd_p2p_enabled_changed (NdDBusManager *proxy,
+                            GParamSpec    *pspec,
+                            NdManager     *manager)
+{
+  gboolean enabled = nd_dbus_manager_get_wfd_p2p_enabled (proxy);
+
+  if (manager->wfd_p2p_enabled == enabled)
+    return;
+
+  manager->wfd_p2p_enabled = enabled;
+
+  if (manager->nm_device_registry)
+    {
+      nd_nm_device_registry_set_wfd_p2p_enabled (manager->nm_device_registry, enabled);
+      g_debug ("NdManager: %s Miracast P2P provider", enabled ? "Enabled" : "Disabled");
+    }
+
+  /* When WFD P2P is disabled, also disable discovering */
+  if (!enabled && manager->discovering)
+    {
+      manager->discovering = FALSE;
+      nd_dbus_manager_set_discovering (proxy, FALSE);
+      nd_manager_update_discovery (manager);
+    }
+
+  nd_manager_resync_displays (manager);
+}
+
+static void
+on_wfd_mice_enabled_changed (NdDBusManager *proxy,
+                             GParamSpec    *pspec,
+                             NdManager     *manager)
+{
+  gboolean enabled = nd_dbus_manager_get_wfd_mice_enabled (proxy);
+
+  /* Handle both Avahi MICE and systemd-resolved MICE */
+
+  if (manager->wfd_mice_enabled != enabled)
+    {
+      manager->wfd_mice_enabled = enabled;
+#ifdef HAVE_AVAHI
+      if (manager->meta_provider && manager->mice_provider)
+        {
+          if (enabled)
+            {
+              nd_meta_provider_add_provider (manager->meta_provider,
+                                             ND_PROVIDER (manager->mice_provider));
+              g_debug ("NdManager: Enabled Miracast MICE (Avahi) provider");
+            }
+          else
+            {
+              nd_meta_provider_remove_provider (manager->meta_provider,
+                                                ND_PROVIDER (manager->mice_provider));
+              g_debug ("NdManager: Disabled Miracast MICE (Avahi) provider");
+            }
+        }
+#endif
+#ifdef HAVE_SYSTEMD_RESOLVED
+      if (manager->nm_device_registry)
+        {
+          nd_nm_device_registry_set_wfd_mice_enabled (manager->nm_device_registry, enabled);
+          g_debug ("NdManager: %s Miracast MICE (systemd-resolved) provider", enabled ? "Enabled" : "Disabled");
+        }
+#endif
+    }
+
+  nd_manager_resync_displays (manager);
+}
+
+/* Discovering is the client's standing request to scan, never a report of
+ * whether the radio happens to be scanning this instant. The Wi-Fi P2P
+ * provider duty-cycles its scan (a few seconds on, twice as long off); echoing
+ * that phase back onto this property would make a client's "stop" arrive while
+ * the property already reads false, and a set to the value it already holds is
+ * dropped before it reaches here — so the scan would run on forever. */
+static void
+on_discovering_changed (NdDBusManager *proxy,
+                        GParamSpec    *pspec,
+                        NdManager     *manager)
+{
+  gboolean discovering = nd_dbus_manager_get_discovering (proxy);
+
+  if (manager->discovering == discovering)
+    return;
+
+  manager->discovering = discovering;
+  g_debug ("NdManager: Discovering set to %s", discovering ? "true" : "false");
+
+  /* Propagate to the providers, including future provider insertion. */
+  nd_manager_update_discovery (manager);
+}
+
+static void
+on_meta_provider_has_providers_changed (NdMetaProvider *meta_provider,
+                                        GParamSpec     *pspec,
+                                        NdManager      *manager)
+{
+  nd_manager_update_has_providers (manager);
+}
+
+static void
+on_registry_has_adapters_changed (NdNMDeviceRegistry *registry,
+                                  GParamSpec         *pspec,
+                                  NdManager          *manager)
+{
+  nd_manager_update_has_providers (manager);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Bus name ownership                                                      */
+/* ---------------------------------------------------------------------- */
+
+static void
+on_bus_acquired (GDBusConnection *connection,
+                 const char      *name,
+                 gpointer         user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  manager->bus = g_object_ref (connection);
+
+  manager->object_manager =
+    g_dbus_object_manager_server_new ("/org/gnome/NetworkDisplays");
+
+  g_dbus_object_manager_server_set_connection (
+    manager->object_manager,
+    manager->bus);
+
+  /* Create and export StreamManager at a fixed path */
+  NdDBusStreamManager *stream_manager_proxy =
+    nd_dbus_stream_manager_skeleton_new ();
+
+  GDBusObjectSkeleton *mgr_obj =
+    g_dbus_object_skeleton_new ("/org/gnome/NetworkDisplays/StreamManager");
+
+  g_dbus_object_skeleton_add_interface (
+    mgr_obj,
+    G_DBUS_INTERFACE_SKELETON (stream_manager_proxy));
+
+  g_dbus_object_manager_server_export (manager->object_manager, mgr_obj);
+  g_object_unref (mgr_obj);
+
+  manager->stream_manager_proxy = stream_manager_proxy;
+
+  g_signal_connect (stream_manager_proxy,
+                    "handle-list-streams",
+                    G_CALLBACK (handle_stream_manager_list_streams_cb),
+                    manager);
+
+  /* Create and export Manager interface (StartStream/StopStream) */
+  NdDBusManager *manager_proxy = nd_dbus_manager_skeleton_new ();
+
+  GDBusObjectSkeleton *manager_obj =
+    g_dbus_object_skeleton_new ("/org/gnome/NetworkDisplays/Manager");
+
+  g_dbus_object_skeleton_add_interface (
+    manager_obj,
+    G_DBUS_INTERFACE_SKELETON (manager_proxy));
+
+  g_dbus_object_manager_server_export (manager->object_manager, manager_obj);
+  g_object_unref (manager_obj);
+
+  manager->manager_proxy = manager_proxy;
+
+  g_signal_connect (manager_proxy,
+                    "handle-start-stream",
+                    G_CALLBACK (handle_start_stream_cb),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "handle-stop-stream",
+                    G_CALLBACK (handle_stop_stream_cb),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "handle-set-stream-resolution",
+                    G_CALLBACK (handle_set_stream_resolution_cb),
+                    manager);
+
+  /* Set initial protocol enabled states and connect change handlers */
+  nd_dbus_manager_set_cc_enabled (manager_proxy, manager->cc_enabled);
+  nd_dbus_manager_set_wfd_mice_enabled (manager_proxy, manager->wfd_mice_enabled);
+  nd_dbus_manager_set_wfd_p2p_enabled (manager_proxy, manager->wfd_p2p_enabled);
+
+  /* Set initial HasProviders state */
+  nd_manager_update_has_providers (manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::cc-enabled",
+                    G_CALLBACK (on_cc_enabled_changed),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::wfd-p2p-enabled",
+                    G_CALLBACK (on_wfd_p2p_enabled_changed),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::wfd-mice-enabled",
+                    G_CALLBACK (on_wfd_mice_enabled_changed),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::discovering",
+                    G_CALLBACK (on_discovering_changed),
+                    manager);
+
+  /* Set initial discovering state (enabled by default) */
+  nd_dbus_manager_set_discovering (manager_proxy, manager->discovering);
+
+  /* Update the Displays property from the current provider */
+  if (manager->provider)
+    nd_manager_resync_displays (manager);
+}
+
+
+static void
+on_name_acquired (GDBusConnection *connection,
+                  const char      *name,
+                  gpointer         user_data)
+{
+  g_info ("NdManager: acquired bus name %s", name);
+}
+
+static void
+on_name_lost (GDBusConnection *connection,
+              const char      *name,
+              gpointer         user_data)
+{
+  g_warning ("NdManager: lost bus name %s", name);
+}
+
+/* ---------------------------------------------------------------------- */
+/* GObject virtual methods                                                 */
+/* ---------------------------------------------------------------------- */
+
+static void
+nd_manager_constructed (GObject *object)
+{
+  G_OBJECT_CLASS (nd_manager_parent_class)->constructed (object);
+
+  NdManager *manager = ND_MANAGER (object);
+
+  manager->bus_name_owner_id =
+    g_bus_own_name (G_BUS_TYPE_SESSION,
+                    "org.gnome.NetworkDisplays.Manager",
+                    G_BUS_NAME_OWNER_FLAGS_NONE,
+                    on_bus_acquired,
+                    on_name_acquired,
+                    on_name_lost,
+                    manager,
+                    NULL);
+
+  manager->systemd_name_watch_id =
+    g_bus_watch_name (G_BUS_TYPE_SESSION,
+                      "org.freedesktop.systemd1",
+                      G_BUS_NAME_WATCHER_FLAGS_NONE,
+                      on_systemd_name_appeared,
+                      on_systemd_name_vanished,
+                      manager,
+                      NULL);
+}
+
+static void
+nd_manager_finalize (GObject *object)
+{
+  NdManager *self = ND_MANAGER (object);
+
+  if (self->bus_name_owner_id)
+    g_bus_unown_name (self->bus_name_owner_id);
+
+  if (self->systemd_name_watch_id)
+    g_bus_unwatch_name (self->systemd_name_watch_id);
+
+  if (self->nm_device_registry)
+    {
+      g_signal_handlers_disconnect_by_data (self->nm_device_registry, self);
+      g_clear_object (&self->nm_device_registry);
+    }
+
+  if (self->meta_provider)
+    g_signal_handlers_disconnect_by_data (self->meta_provider, self);
+
+  g_clear_object (&self->stream_manager_proxy);
+  g_clear_object (&self->manager_proxy);
+  g_clear_object (&self->object_manager);
+  g_clear_object (&self->systemd_proxy);
+  g_clear_object (&self->bus);
+  g_clear_object (&self->live_provider);
+  g_clear_object (&self->meta_provider);
+
+  nd_manager_set_provider (self, NULL);
+
+  G_OBJECT_CLASS (nd_manager_parent_class)->finalize (object);
+}
+
+static void
+nd_manager_class_init (NdManagerClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->get_property = nd_manager_get_property;
+  object_class->set_property = nd_manager_set_property;
+  object_class->constructed  = nd_manager_constructed;
+  object_class->finalize     = nd_manager_finalize;
+
+  props[PROP_PROVIDER] =
+    g_param_spec_object ("provider", "The sink provider",
+                         "The sink provider that finds available sinks.",
+                         ND_TYPE_PROVIDER,
+                         G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+  g_object_class_install_properties (object_class, PROP_LAST, props);
+}
+
+static void
+nd_manager_init (NdManager *manager)
+{
+  /* All protocols enabled by default */
+  manager->wfd_p2p_enabled = TRUE;
+  manager->wfd_mice_enabled = TRUE;
+  manager->cc_enabled = TRUE;
+
+  /* Discovery disabled by default - client enables when opened */
+  manager->discovering = FALSE;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Public API                                                              */
+/* ---------------------------------------------------------------------- */
+
+NdManager *
+nd_manager_new (NdProvider *provider)
+{
+  return g_object_new (ND_TYPE_MANAGER,
+                       "provider", provider,
+                       NULL);
+}
+
+void
+nd_manager_set_live_provider (NdManager      *manager,
+                              NdLiveProvider *live_provider)
+{
+  g_return_if_fail (ND_IS_MANAGER (manager));
+
+  g_clear_object (&manager->live_provider);
+
+  if (live_provider)
+    manager->live_provider = g_object_ref (live_provider);
+}
+
+void
+nd_manager_set_meta_provider (NdManager      *manager,
+                              NdMetaProvider *meta_provider)
+{
+  g_return_if_fail (ND_IS_MANAGER (manager));
+
+  if (manager->meta_provider)
+    g_signal_handlers_disconnect_by_data (manager->meta_provider, manager);
+
+  g_clear_object (&manager->meta_provider);
+
+  if (meta_provider)
+    {
+      manager->meta_provider = g_object_ref (meta_provider);
+
+      g_signal_connect (meta_provider,
+                        "notify::has-providers",
+                        G_CALLBACK (on_meta_provider_has_providers_changed),
+                        manager);
+    }
+  nd_manager_update_discovery (manager);
+}
+
+void
+nd_manager_set_nm_device_registry (NdManager          *manager,
+                                   NdNMDeviceRegistry *registry)
+{
+  g_return_if_fail (ND_IS_MANAGER (manager));
+
+  if (manager->nm_device_registry)
+    {
+      g_signal_handlers_disconnect_by_data (manager->nm_device_registry, manager);
+      g_clear_object (&manager->nm_device_registry);
+    }
+
+  /* Hold a strong reference: the manager's finalize disconnects our
+   * handlers from the registry, so it must not outlive us regardless
+   * of the daemon's teardown order. */
+  if (registry)
+    manager->nm_device_registry = g_object_ref (registry);
+
+  /* Sync enabled states to registry */
+  if (registry)
+    {
+      nd_nm_device_registry_set_wfd_p2p_enabled (registry, manager->wfd_p2p_enabled);
+      nd_manager_update_discovery (manager);
+#ifndef HAVE_AVAHI
+      nd_nm_device_registry_set_wfd_mice_enabled (registry, manager->wfd_mice_enabled);
+      nd_nm_device_registry_set_cc_enabled (registry, manager->cc_enabled);
+#endif
+
+      g_signal_connect (registry,
+                        "notify::has-adapters",
+                        G_CALLBACK (on_registry_has_adapters_changed),
+                        manager);
+
+    }
+}
+
+#ifdef HAVE_AVAHI
+void
+nd_manager_set_avahi_providers (NdManager         *manager,
+                                NdCCProvider      *cc_provider,
+                                NdWFDMiceProvider *mice_provider)
+{
+  g_return_if_fail (ND_IS_MANAGER (manager));
+
+  manager->cc_provider = cc_provider;      /* weak reference */
+  manager->mice_provider = mice_provider;  /* weak reference */
+
+  /* Providers are enabled by default when passed in */
+  manager->cc_enabled = (cc_provider != NULL);
+  manager->wfd_mice_enabled = (mice_provider != NULL);
+}
+#endif

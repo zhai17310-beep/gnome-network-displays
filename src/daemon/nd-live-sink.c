@@ -1,0 +1,780 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "gnome-network-displays-config.h"
+#include "nd-live-sink.h"
+#include "nd-dbus-systemd.h"
+#include "nd-systemd-helpers.h"
+
+/**
+ * NdLiveSink:
+ *
+ * Represents a network-displays-stream systemd transient unit.
+ * This sink can be:
+ * 1. Discovered by NdLiveProvider when enumerating running stream units
+ *    from systemd on daemon startup/restart.
+ * 2. Created when starting a new stream via nd_live_sink_new_for_sink().
+ *
+ * The sink handles starting and stopping the transient systemd unit.
+ */
+
+struct _NdLiveSink
+{
+  GObject                              parent_instance;
+
+  gchar                               *uuid;
+  gchar                               *display_name;
+  gchar                               *ip_address;
+  gchar                               *uri;
+  gchar                               *unit_name;
+  gchar                               *stream_path;
+  gchar                               *p2p_mac;
+
+  GPtrArray                           *matches;
+
+  GDBusProxy                          *unit_proxy;
+  NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy;
+
+  NdSinkState                          state;
+  guint32                              protocol;
+
+  /* Resolution (0 = auto) */
+  guint   width;
+  guint   height;
+  gdouble frequency;
+
+  /* TRUE if this sink was created for a new stream (not discovered) */
+  gboolean pending_start;
+};
+
+enum {
+  PROP_0,
+  PROP_UUID,
+  PROP_DISPLAY_NAME,
+  PROP_MATCHES,
+  PROP_PRIORITY,
+  PROP_STATE,
+  PROP_PROTOCOL,
+  PROP_MISSING_VIDEO_CODEC,
+  PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_FIREWALL_ZONE,
+  PROP_IP,
+  N_PROPS
+};
+
+enum {
+  SIGNAL_CLOSED,
+  N_SIGNALS
+};
+
+static guint signals[N_SIGNALS];
+
+static void nd_live_sink_sink_iface_init (NdSinkIface *iface);
+
+G_DEFINE_TYPE_WITH_CODE (NdLiveSink, nd_live_sink, G_TYPE_OBJECT,
+                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
+                                                nd_live_sink_sink_iface_init))
+
+static void
+make_shortid (const gchar *uuid, gchar out[9])
+{
+  if (!uuid || strlen (uuid) < 8)
+    memcpy (out, "deadbeef", 8);
+  else
+    memcpy (out, uuid, 8);
+  out[8] = '\0';
+}
+
+/* The stream process derives its D-Bus identity from ND_STREAM_INSTANCE
+ * (see build_properties). Build the object path from the same instance
+ * string so the daemon can always reach the right stream process, even
+ * when units for the same sink overlap. A NULL @instance means a stream
+ * started before ND_STREAM_INSTANCE existed → legacy uuid-derived path. */
+static gchar *
+make_stream_path (const gchar *uuid, const gchar *instance)
+{
+  if (instance && *instance)
+    return g_strdup_printf ("/org/gnome/NetworkDisplays/stream_%s", instance);
+
+  /* Legacy fallback: uuid-derived path */
+  gchar shortid[9];
+  make_shortid (uuid, shortid);
+  return g_strdup_printf ("/org/gnome/NetworkDisplays/stream_%s", shortid);
+}
+
+static void
+nd_live_sink_get_property (GObject    *object,
+                           guint       prop_id,
+                           GValue     *value,
+                           GParamSpec *pspec)
+{
+  NdLiveSink *self = ND_LIVE_SINK (object);
+
+  switch (prop_id)
+    {
+    case PROP_UUID:
+      g_value_set_string (value, self->uuid);
+      break;
+
+    case PROP_DISPLAY_NAME:
+      g_value_set_string (value, self->display_name);
+      break;
+
+    case PROP_MATCHES:
+      {
+        g_autoptr(GPtrArray) res = g_ptr_array_new_with_free_func (g_free);
+        /* Return inherited matches if we have them, otherwise just our UUID */
+        if (self->matches && self->matches->len > 0)
+          for (guint i = 0; i < self->matches->len; i++)
+            g_ptr_array_add (res, g_strdup (g_ptr_array_index (self->matches, i)));
+        else if (self->p2p_mac)
+          /* Use P2P MAC as match identifier */
+          g_ptr_array_add (res, g_strdup (self->p2p_mac));
+        else if (self->uuid)
+          g_ptr_array_add (res, g_strdup (self->uuid));
+        g_value_take_boxed (value, g_steal_pointer (&res));
+        break;
+      }
+
+    case PROP_PRIORITY:
+      /* High priority so it appears at the top when streaming */
+      g_value_set_int (value, 999);
+      break;
+
+    case PROP_STATE:
+      g_value_set_enum (value, self->state);
+      break;
+
+    case PROP_PROTOCOL:
+      g_value_set_enum (value, self->protocol);
+      break;
+
+    case PROP_MISSING_VIDEO_CODEC:
+    case PROP_MISSING_AUDIO_CODEC:
+      g_value_set_object (value, NULL);
+      break;
+
+    case PROP_MISSING_FIREWALL_ZONE:
+      g_value_set_static_string (value, NULL);
+      break;
+
+    case PROP_IP:
+      g_value_set_string (value, self->ip_address);
+      break;
+
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
+nd_live_sink_finalize (GObject *object)
+{
+  NdLiveSink *self = ND_LIVE_SINK (object);
+
+  if (self->unit_proxy)
+    {
+      g_signal_handlers_disconnect_by_data (self->unit_proxy, self);
+      g_clear_object (&self->unit_proxy);
+    }
+
+  g_clear_pointer (&self->uuid, g_free);
+  g_clear_pointer (&self->display_name, g_free);
+  g_clear_pointer (&self->ip_address, g_free);
+  g_clear_pointer (&self->uri, g_free);
+  g_clear_pointer (&self->unit_name, g_free);
+  g_clear_pointer (&self->stream_path, g_free);
+  g_clear_pointer (&self->p2p_mac, g_free);
+  g_clear_pointer (&self->matches, g_ptr_array_unref);
+  g_clear_object (&self->systemd_proxy);
+
+  G_OBJECT_CLASS (nd_live_sink_parent_class)->finalize (object);
+}
+
+static void
+nd_live_sink_class_init (NdLiveSinkClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->get_property = nd_live_sink_get_property;
+  object_class->finalize = nd_live_sink_finalize;
+
+  g_object_class_override_property (object_class, PROP_UUID, "uuid");
+  g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
+  g_object_class_override_property (object_class, PROP_MATCHES, "matches");
+  g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_STATE, "state");
+  g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
+  g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
+
+  g_object_class_install_property (object_class,
+                                   PROP_IP,
+                                   g_param_spec_string ("ip", "IP", "IP address",
+                                                        NULL,
+                                                        G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+  /**
+   * NdLiveSink::closed:
+   * @self: The #NdLiveSink that was closed
+   *
+   * Emitted when the underlying systemd unit becomes inactive or failed.
+   * Listeners should remove this sink from any provider lists.
+   */
+  signals[SIGNAL_CLOSED] =
+    g_signal_new ("closed",
+                  G_TYPE_FROM_CLASS (klass),
+                  G_SIGNAL_RUN_LAST,
+                  0,
+                  NULL, NULL,
+                  NULL,
+                  G_TYPE_NONE, 0);
+}
+
+static void
+nd_live_sink_init (NdLiveSink *self)
+{
+  /* Default state is STREAMING for discovered sinks;
+   * will be set to DISCONNECTED for new sinks pending start */
+  self->state = ND_SINK_STATE_STREAMING;
+  self->pending_start = FALSE;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Async start transient unit                                             */
+/* ---------------------------------------------------------------------- */
+
+/* Note: sinks do not watch the systemd bus name themselves. If systemd
+ * vanishes, NdLiveProvider removes all live sinks anyway, so a per-sink
+ * watch (and per-sink Manager proxy) would only duplicate that logic. */
+
+typedef struct
+{
+  NdLiveSink *sink;
+  /* TRUE when monitoring is set up as part of start_stream (the sink
+   * still has to transition to STREAMING); FALSE for discovered sinks
+   * that are already streaming. */
+  gboolean starting;
+} StartUnitContext;
+
+static void
+start_unit_context_free (StartUnitContext *ctx)
+{
+  g_clear_object (&ctx->sink);
+  g_free (ctx);
+}
+
+static void
+on_unit_properties_changed (GDBusProxy *proxy,
+                            GVariant   *changed,
+                            GStrv       invalidated,
+                            gpointer    user_data)
+{
+  NdLiveSink *self = ND_LIVE_SINK (user_data);
+  const gchar *active_state = NULL;
+
+  if (!g_variant_lookup (changed, "ActiveState", "&s", &active_state))
+    return;
+
+  g_debug ("NdLiveSink: Unit %s ActiveState changed → %s (current state=%d)",
+           self->unit_name, active_state, self->state);
+
+  if (g_strcmp0 (active_state, "inactive") == 0 ||
+      g_strcmp0 (active_state, "failed") == 0)
+    {
+      g_debug ("NdLiveSink: Unit %s is dead, emitting 'closed' signal", self->unit_name);
+
+      self->state = ND_SINK_STATE_DISCONNECTED;
+      g_object_notify (G_OBJECT (self), "state");
+
+      g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+    }
+}
+
+static void
+on_unit_proxy_ready (GObject      *source,
+                     GAsyncResult *res,
+                     gpointer      user_data)
+{
+  StartUnitContext *ctx = user_data;
+  NdLiveSink *self = ctx->sink;
+
+  g_autoptr(GError) error = NULL;
+
+  self->unit_proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
+
+  if (!self->unit_proxy)
+    {
+      g_warning ("NdLiveSink: Failed to create unit proxy: %s",
+                 error ? error->message : "unknown");
+      /* Continue anyway - we can still stream, just won't detect unit death */
+    }
+
+  if (ctx->starting)
+    {
+      /* Set state to streaming BEFORE connecting to property changes.
+       * This ensures we're in STREAMING state when we start receiving
+       * ActiveState notifications, so we can properly detect when the
+       * unit becomes inactive. */
+      self->state = ND_SINK_STATE_STREAMING;
+      self->pending_start = FALSE;
+      g_object_notify (G_OBJECT (self), "state");
+
+      g_debug ("NdLiveSink: Stream started for %s", self->uuid);
+    }
+
+  /* Now connect to property changes - any "inactive" notification
+   * received will be from actual unit death, not stale cache. */
+  if (self->unit_proxy)
+    {
+      g_signal_connect (self->unit_proxy,
+                        "g-properties-changed",
+                        G_CALLBACK (on_unit_properties_changed),
+                        self);
+    }
+
+  start_unit_context_free (ctx);
+}
+
+static void
+on_get_unit_finished (GObject      *source,
+                      GAsyncResult *res,
+                      gpointer      user_data)
+{
+  StartUnitContext *ctx = user_data;
+  NdLiveSink *self = ctx->sink;
+
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *object_path = NULL;
+
+  if (!nd_dbus_org_freedesktop_systemd1_manager_call_get_unit_finish (
+        ND_DBUS_ORG_FREEDESKTOP_SYSTEMD1_MANAGER (source),
+        &object_path,
+        res,
+        &error))
+    {
+      g_warning ("NdLiveSink: Failed to get unit object path for %s: %s",
+                 self->unit_name ? self->unit_name : "(null)",
+                 error ? error->message : "no error");
+
+      if (ctx->starting)
+        {
+          self->state = ND_SINK_STATE_ERROR;
+          g_object_notify (G_OBJECT (self), "state");
+        }
+      else
+        {
+          /* Discovered sink whose unit raced away → treat as closed */
+          self->state = ND_SINK_STATE_DISCONNECTED;
+          g_object_notify (G_OBJECT (self), "state");
+          g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+        }
+
+      start_unit_context_free (ctx);
+      return;
+    }
+
+  g_debug ("NdLiveSink: Got unit object path %s for %s",
+           object_path, self->unit_name);
+
+  /* Create unit proxy for monitoring asynchronously.
+   * This avoids caching stale properties from a previous unit instance. */
+  g_dbus_proxy_new_for_bus (
+    G_BUS_TYPE_SESSION,
+    G_DBUS_PROXY_FLAGS_NONE,
+    NULL,
+    "org.freedesktop.systemd1",
+    object_path,
+    "org.freedesktop.systemd1.Unit",
+    NULL,
+    on_unit_proxy_ready,
+    ctx);
+}
+
+static void
+on_start_transient_unit_finished (GObject      *source,
+                                  GAsyncResult *res,
+                                  gpointer      user_data)
+{
+  StartUnitContext *ctx = user_data;
+  NdLiveSink *self = ctx->sink;
+
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *job = NULL;
+
+  if (!nd_dbus_org_freedesktop_systemd1_manager_call_start_transient_unit_finish (
+        ND_DBUS_ORG_FREEDESKTOP_SYSTEMD1_MANAGER (source),
+        &job,
+        res,
+        &error))
+    {
+      g_warning ("NdLiveSink: StartTransientUnit failed for %s: %s",
+                 self->unit_name ? self->unit_name : "(null)",
+                 error ? error->message : "unknown");
+      self->state = ND_SINK_STATE_ERROR;
+      g_object_notify (G_OBJECT (self), "state");
+      start_unit_context_free (ctx);
+      return;
+    }
+
+  g_debug ("NdLiveSink: StartTransientUnit succeeded for %s, job=%s",
+           self->unit_name, job ? job : "(none)");
+
+  /* Now get the unit object path */
+  nd_dbus_org_freedesktop_systemd1_manager_call_get_unit (
+    self->systemd_proxy,
+    self->unit_name,
+    NULL,
+    on_get_unit_finished,
+    ctx);
+}
+
+/* Set up ActiveState monitoring for a unit that is already running
+ * (sink discovered by NdLiveProvider). Emits 'closed' when the unit
+ * goes inactive/failed, same as the start_stream path. */
+static void
+nd_live_sink_monitor_unit (NdLiveSink *self)
+{
+  StartUnitContext *ctx;
+
+  if (!self->systemd_proxy || self->unit_proxy)
+    return;
+
+  ctx = g_new0 (StartUnitContext, 1);
+  ctx->sink = g_object_ref (self);
+  ctx->starting = FALSE;
+
+  nd_dbus_org_freedesktop_systemd1_manager_call_get_unit (
+    self->systemd_proxy,
+    self->unit_name,
+    NULL,
+    on_get_unit_finished,
+    ctx);
+}
+
+/* ---------------------------------------------------------------------- */
+/* NdSink interface                                                       */
+/* ---------------------------------------------------------------------- */
+
+static NdSink *
+nd_live_sink_start_stream (NdSink *sink)
+{
+  NdLiveSink *self = ND_LIVE_SINK (sink);
+
+  /* If already streaming, nothing to do */
+  if (self->state == ND_SINK_STATE_STREAMING)
+    {
+      g_debug ("NdLiveSink: start_stream called but already streaming for %s",
+               self->uuid);
+      return g_object_ref (sink);
+    }
+
+  /* If we don't have a URI, we can't start a new stream */
+  if (!self->uri || !*self->uri)
+    {
+      g_warning ("NdLiveSink: start_stream called but no URI for %s", self->uuid);
+      return g_object_ref (sink);
+    }
+
+  if (!self->systemd_proxy)
+    {
+      g_warning ("NdLiveSink: start_stream called but no systemd proxy for %s",
+                 self->uuid);
+      return g_object_ref (sink);
+    }
+
+  g_debug ("NdLiveSink: Starting transient unit %s for %s",
+           self->unit_name, self->uuid);
+
+  self->state = ND_SINK_STATE_WAIT_STREAMING;
+  g_object_notify (G_OBJECT (self), "state");
+
+  GVariant *properties = build_properties (self->uuid,
+                                           self->uri,
+                                           self->display_name,
+                                           self->ip_address,
+                                           self->p2p_mac,
+                                           self->protocol,
+                                           self->unit_name,
+                                           self->width,
+                                           self->height,
+                                           self->frequency);
+
+  GVariant *aux = build_aux ();
+
+  StartUnitContext *ctx = g_new0 (StartUnitContext, 1);
+  ctx->sink = g_object_ref (self);
+  ctx->starting = TRUE;
+
+  nd_dbus_org_freedesktop_systemd1_manager_call_start_transient_unit (
+    self->systemd_proxy,
+    self->unit_name,
+    "replace",
+    properties,
+    aux,
+    NULL,
+    on_start_transient_unit_finished,
+    ctx);
+
+  return g_object_ref (sink);
+}
+
+static void
+on_stop_unit_finished (GObject      *source,
+                       GAsyncResult *res,
+                       gpointer      user_data)
+{
+  g_autofree gchar *unit_name = user_data;
+
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *job = NULL;
+
+  if (!nd_dbus_org_freedesktop_systemd1_manager_call_stop_unit_finish (
+        ND_DBUS_ORG_FREEDESKTOP_SYSTEMD1_MANAGER (source),
+        &job,
+        res,
+        &error))
+    g_warning ("NdLiveSink: Error stopping unit %s: %s",
+               unit_name, error ? error->message : "unknown error");
+  else
+    g_debug ("NdLiveSink: StopUnit request for %s returned job %s",
+             unit_name, job ? job : "(none)");
+}
+
+static void
+nd_live_sink_stop_stream (NdSink *sink)
+{
+  NdLiveSink *self = ND_LIVE_SINK (sink);
+
+  if (!self->unit_name || !*self->unit_name)
+    {
+      g_warning ("NdLiveSink: stop_stream called but no unit_name");
+      return;
+    }
+
+  if (!self->systemd_proxy)
+    {
+      g_warning ("NdLiveSink: stop_stream called but no systemd proxy for %s",
+                 self->uuid);
+      return;
+    }
+
+  g_debug ("NdLiveSink: stopping unit %s for %s", self->unit_name, self->uuid);
+
+  /* Fire-and-forget: the result is only logged, so don't block the
+   * daemon main loop on the systemd round trip. The callback outlives
+   * the sink safely because it only owns a copy of the unit name. */
+  nd_dbus_org_freedesktop_systemd1_manager_call_stop_unit (
+    self->systemd_proxy,
+    self->unit_name,
+    "replace",
+    NULL,
+    on_stop_unit_finished,
+    g_strdup (self->unit_name));
+}
+
+static gchar *
+nd_live_sink_to_uri (NdSink *sink)
+{
+  /* Live sinks don't support URI serialization */
+  return NULL;
+}
+
+static void
+nd_live_sink_sink_iface_init (NdSinkIface *iface)
+{
+  iface->start_stream = nd_live_sink_start_stream;
+  iface->stop_stream = nd_live_sink_stop_stream;
+  iface->to_uri = nd_live_sink_to_uri;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Public API                                                             */
+/* ---------------------------------------------------------------------- */
+
+/* Create a unique unit name suffix combining sink UUID prefix and current time.
+ * This avoids unit collisions when re-streaming to the same sink before
+ * the previous unit has fully stopped. */
+static gchar *
+make_unique_unit_name (const gchar *uuid)
+{
+  gchar shortid[9];
+  gint64 time_us;
+  guint32 time_suffix;
+
+  make_shortid (uuid, shortid);
+
+  /* Use lower 20 bits of microsecond time for uniqueness within same sink */
+  time_us = g_get_monotonic_time ();
+  time_suffix = (guint32) (time_us & 0xFFFFF);
+
+  return g_strdup_printf ("network-displays-stream-%s-%05x.service",
+                          shortid, time_suffix);
+}
+
+NdLiveSink *
+nd_live_sink_new (const gchar                         *uuid,
+                  const gchar                         *display_name,
+                  const gchar                         *ip_address,
+                  const gchar                         *p2p_mac,
+                  guint32                              protocol,
+                  const gchar                         *unit_name,
+                  const gchar                         *stream_instance,
+                  NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy)
+{
+  NdLiveSink *self;
+
+  g_return_val_if_fail (uuid != NULL && *uuid != '\0', NULL);
+  g_return_val_if_fail (unit_name != NULL && *unit_name != '\0', NULL);
+
+  self = g_object_new (ND_TYPE_LIVE_SINK, NULL);
+
+  self->uuid = g_strdup (uuid);
+  /* Leave it empty rather than inventing a name here: the daemon has no UI
+  * locale, and every client already substitutes its own translated one. */
+  self->display_name = g_strdup (display_name ? display_name : "");
+  self->ip_address = g_strdup (ip_address);
+  self->p2p_mac = g_strdup (p2p_mac);
+  self->protocol = protocol;
+  self->unit_name = g_strdup (unit_name);
+  self->stream_path = make_stream_path (uuid, stream_instance);
+
+  if (systemd_proxy)
+    self->systemd_proxy = g_object_ref (systemd_proxy);
+
+  /* Watch the unit's ActiveState so we emit 'closed' when it dies */
+  nd_live_sink_monitor_unit (self);
+
+  g_debug ("NdLiveSink: created sink for uuid=%s, unit=%s, stream_path=%s, p2p_mac=%s",
+           self->uuid, self->unit_name, self->stream_path,
+           self->p2p_mac ? self->p2p_mac : "(none)");
+
+  return self;
+}
+
+/* Fetch an optional string property that is not part of the NdSink
+ * interface (e.g. "ip", "p2p-mac"); returns NULL when the sink type
+ * doesn't provide it. */
+static gchar *
+get_optional_string_property (NdSink *sink, const gchar *name)
+{
+  gchar *value = NULL;
+
+  if (g_object_class_find_property (G_OBJECT_GET_CLASS (sink), name))
+    g_object_get (sink, name, &value, NULL);
+
+  return value;
+}
+
+/**
+ * nd_live_sink_new_for_sink:
+ * @sink: The source sink to wrap
+ * @systemd_proxy: The systemd1 Manager proxy
+ * @width: Desired width (0 for auto)
+ * @height: Desired height (0 for auto)
+ * @frequency: Desired refresh rate (0 for auto)
+ *
+ * Creates a new NdLiveSink that wraps another sink for streaming.
+ * The sink will be in DISCONNECTED state; call nd_sink_start_stream()
+ * to start the transient systemd unit.
+ *
+ * Returns: (transfer full): A new NdLiveSink
+ */
+NdLiveSink *
+nd_live_sink_new_for_sink (NdSink                              *sink,
+                           NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy,
+                           guint                                width,
+                           guint                                height,
+                           gdouble                              frequency)
+{
+  NdLiveSink *self;
+  g_autofree gchar *uuid = NULL;
+  g_autofree gchar *display_name = NULL;
+  g_autofree gchar *ip_address = NULL;
+  g_autofree gchar *p2p_mac = NULL;
+
+  g_autoptr(GPtrArray) source_matches = NULL;
+  gint protocol = 0;
+
+  g_return_val_if_fail (ND_IS_SINK (sink), NULL);
+  g_return_val_if_fail (systemd_proxy != NULL, NULL);
+
+  /* "uuid", "display-name", "matches" and "protocol" are declared on the
+   * NdSink interface, so every sink implementation has them. */
+  g_object_get (sink,
+                "uuid", &uuid,
+                "display-name", &display_name,
+                "matches", &source_matches,
+                "protocol", &protocol,
+                NULL);
+
+  if (!uuid || !*uuid)
+    {
+      g_warning ("NdLiveSink: Cannot create live sink - source sink has no UUID");
+      return NULL;
+    }
+
+  ip_address = get_optional_string_property (sink, "ip");
+  p2p_mac = get_optional_string_property (sink, "p2p-mac");
+
+  self = g_object_new (ND_TYPE_LIVE_SINK, NULL);
+
+  self->uuid = g_strdup (uuid);
+  /* Leave it empty rather than inventing a name here: the daemon has no UI
+  * locale, and every client already substitutes its own translated one. */
+  self->display_name = g_strdup (display_name ? display_name : "");
+  self->ip_address = g_strdup (ip_address);
+  self->p2p_mac = g_strdup (p2p_mac);
+  self->protocol = protocol;
+  self->uri = nd_sink_to_uri (sink);
+
+  /* Copy source sink's matches so we group with the original protocol sink */
+  if (source_matches && source_matches->len > 0)
+    {
+      self->matches = g_ptr_array_new_with_free_func (g_free);
+      for (guint i = 0; i < source_matches->len; i++)
+        g_ptr_array_add (self->matches, g_strdup (g_ptr_array_index (source_matches, i)));
+
+      g_debug ("NdLiveSink: inherited %u matches from source sink", source_matches->len);
+    }
+
+  self->unit_name = make_unique_unit_name (uuid);
+
+  /* Same derivation as build_properties' ND_STREAM_INSTANCE so the
+   * stream process and this path agree on the D-Bus identity. */
+  g_autofree gchar *instance = nd_stream_instance_from_unit_name (self->unit_name);
+  self->stream_path = make_stream_path (uuid, instance);
+
+  self->systemd_proxy = g_object_ref (systemd_proxy);
+
+  /* Resolution (0 = auto) */
+  self->width = width;
+  self->height = height;
+  self->frequency = frequency;
+
+  /* New sinks start in DISCONNECTED state until start_stream is called */
+  self->state = ND_SINK_STATE_DISCONNECTED;
+  self->pending_start = TRUE;
+
+  g_debug ("NdLiveSink: created new sink for streaming uuid=%s, unit=%s, uri=%s, p2p_mac=%s, res=%ux%u@%.0f",
+           self->uuid, self->unit_name, self->uri ? self->uri : "(null)",
+           self->p2p_mac ? self->p2p_mac : "(none)",
+           self->width, self->height, self->frequency);
+
+  return self;
+}
+
+const gchar *
+nd_live_sink_get_unit_name (NdLiveSink *self)
+{
+  g_return_val_if_fail (ND_IS_LIVE_SINK (self), NULL);
+  return self->unit_name;
+}
+
+const gchar *
+nd_live_sink_get_stream_path (NdLiveSink *self)
+{
+  g_return_val_if_fail (ND_IS_LIVE_SINK (self), NULL);
+  return self->stream_path;
+}

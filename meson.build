@@ -13,7 +13,7 @@ config_h = configuration_data()
 config_h.set_quoted('PACKAGE_VERSION', meson.project_version())
 config_h.set_quoted('GETTEXT_PACKAGE', 'gnome-network-displays')
 config_h.set_quoted('LOCALEDIR', join_paths(get_option('prefix'), get_option('localedir')))
-config_h.set_quoted('STREAM_BINARY_PATH', join_paths(get_option('prefix'), 'libexec', 'gnome-network-displays-stream'))
+config_h.set_quoted('STREAM_BINARY_PATH', join_paths(get_option('prefix'), get_option('libexecdir'), 'network-displays-stream'))
 
 if get_option('systemd_resolved')
   config_h.set('HAVE_SYSTEMD_RESOLVED', 1)

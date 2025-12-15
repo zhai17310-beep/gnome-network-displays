@@ -4,7 +4,6 @@
 #include "nd-sd-cc-provider.h"
 #include "nd-cc-sink.h"
 #include "nd-sink.h"
-#include "nd-systemd-helpers.h"
 #include <systemd/sd-varlink.h>
 #include <systemd/sd-json.h>
 #include <arpa/inet.h>

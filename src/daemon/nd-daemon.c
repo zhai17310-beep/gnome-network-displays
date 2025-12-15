@@ -25,6 +25,7 @@
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
 #include "nd-dummy-provider.h"
+#include "nd-live-provider.h"
 
 #ifdef HAVE_AVAHI
 #include <avahi-gobject/ga-client.h>
@@ -39,6 +40,8 @@ struct _NdDaemon
 
 #ifdef HAVE_AVAHI
   GaClient           *avahi_client;
+  NdCCProvider       *cc_provider;
+  NdWFDMiceProvider  *mice_provider;
 #endif
   NdNMDeviceRegistry *nm_device_registry;
   NdMetaProvider     *meta_provider;
@@ -53,21 +56,30 @@ nd_daemon_constructed (GObject *obj)
   NdDaemon *self = ND_DAEMON (obj);
 
   g_autoptr(NdDummyProvider) dummy_provider = NULL;
+  g_autoptr(NdLiveProvider) live_provider = NULL;
+
+  G_OBJECT_CLASS (nd_daemon_parent_class)->constructed (obj);
+
+  live_provider = nd_live_provider_new ();
+  nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (live_provider));
+  nd_manager_set_live_provider (self->manager, live_provider);
 
   if (g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0)
     {
-      g_debug ("Adding dummy provider");
+      g_debug ("NdDaemon: Adding dummy provider");
       dummy_provider = nd_dummy_provider_new ();
       nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (dummy_provider));
     }
 
   self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
 
+  /* Give the manager access to providers for protocol enable/disable */
+  nd_manager_set_meta_provider (self->manager, self->meta_provider);
+  nd_manager_set_nm_device_registry (self->manager, self->nm_device_registry);
+
 #ifdef HAVE_AVAHI
   {
     g_autoptr(GError) error = NULL;
-    g_autoptr(NdWFDMiceProvider) mice_provider = NULL;
-    g_autoptr(NdCCProvider) cc_provider = NULL;
 
     self->avahi_client = ga_client_new (GA_CLIENT_FLAG_NO_FLAGS);
 
@@ -81,19 +93,21 @@ nd_daemon_constructed (GObject *obj)
 
     g_debug ("NdDaemon: Got avahi client");
 
-    mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
-    cc_provider = nd_cc_provider_new (self->avahi_client);
+    self->mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
+    self->cc_provider = nd_cc_provider_new (self->avahi_client);
 
-    if (!nd_wfd_mice_provider_browse (mice_provider, &error) || !nd_cc_provider_browse (cc_provider, &error))
+    if (!nd_wfd_mice_provider_browse (self->mice_provider, &error) || !nd_cc_provider_browse (self->cc_provider, &error))
       {
         g_warning ("NdDaemon: Avahi client failed to browse: %s", error->message);
         return;
       }
 
     g_debug ("NdDaemon: Got avahi browser");
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (mice_provider));
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (cc_provider));
+    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
+    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
   }
+
+  nd_manager_set_avahi_providers (self->manager, self->cc_provider, self->mice_provider);
 #endif
 }
 
@@ -104,9 +118,12 @@ nd_daemon_finalize (GObject *obj)
 
   g_clear_object (&self->nm_device_registry);
 #ifdef HAVE_AVAHI
+  g_clear_object (&self->cc_provider);
+  g_clear_object (&self->mice_provider);
   g_clear_object (&self->avahi_client);
 #endif
   g_clear_object (&self->meta_provider);
+  g_clear_object (&self->manager);
 
   G_OBJECT_CLASS (nd_daemon_parent_class)->finalize (obj);
 }
@@ -126,6 +143,8 @@ nd_daemon_dispose (GObject *obj)
 static void
 nd_daemon_startup (GApplication *app)
 {
+  g_debug ("NdDaemon: Startup");
+
   /* Run indefinitely, until told to exit. */
   g_application_hold (app);
 
@@ -135,10 +154,14 @@ nd_daemon_startup (GApplication *app)
 static void
 nd_daemon_shutdown (GApplication *app)
 {
+  g_debug ("NdDaemon: Shutdown");
+
   G_APPLICATION_CLASS (nd_daemon_parent_class)->shutdown (app);
 
   /* Stop running */
   g_application_release (app);
+
+  g_debug ("NdDaemon: Released application hold");
 }
 
 static void
@@ -162,6 +185,10 @@ static void
 nd_daemon_init (NdDaemon *self)
 {
   g_debug ("GNOME Network Displays Daemon v%s started", PACKAGE_VERSION);
+
+  /* Meta-provider aggregates all discovery backends */
   self->meta_provider = nd_meta_provider_new ();
+
+  /* Manager owns the D-Bus API for Displays and Streams */
   self->manager = nd_manager_new (ND_PROVIDER (self->meta_provider));
 }
