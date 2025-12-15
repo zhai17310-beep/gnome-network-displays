@@ -2,9 +2,13 @@
 # Please keep this file sorted alphabetically.
 data/org.gnome.NetworkDisplays.desktop.in
 data/org.gnome.NetworkDisplays.metainfo.xml.in
+data/org.gnome.NetworkDisplays.Client.desktop.in
+data/org.gnome.NetworkDisplays.Client.metainfo.xml.in
 network-displays@gnome.org/lib/displayMenuItem.js
 network-displays@gnome.org/lib/indicator.js
 src/app/main.c
-src/app/nd-codec-install.c
 src/app/nd-window.c
-src/nd-window.ui
+src/app/nd-app.ui
+src/client/main.c
+src/client/nd-client.c
+src/client/nd-client.ui

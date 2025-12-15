@@ -37,9 +37,7 @@ build_extension = get_option('build_extension')
 
 subdir('data')
 subdir('src')
-if build_app
-  subdir('po')
-endif
+subdir('po')
 
 if build_extension
   subdir('network-displays@gnome.org')
