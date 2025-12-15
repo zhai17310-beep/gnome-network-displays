@@ -141,6 +141,8 @@ nd_dummy_wfd_sink_finalize (GObject *object)
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
 
+  g_clear_pointer (&sink->uuid, g_free);
+
   G_OBJECT_CLASS (nd_dummy_wfd_sink_parent_class)->finalize (object);
 }
 

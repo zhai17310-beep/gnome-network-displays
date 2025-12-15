@@ -66,9 +66,13 @@ struct _NdSinkIface
   GTypeInterface g_iface;
 
   /*< public >*/
-  NdSink * (* start_stream) (NdSink *sink);
-  void     (* stop_stream)  (NdSink *sink);
-  gchar  * (* to_uri)       (NdSink *sink);
+  NdSink * (* start_stream)   (NdSink *sink);
+  void     (* stop_stream)    (NdSink *sink);
+  gchar  * (* to_uri)         (NdSink *sink);
+  gboolean (* set_resolution) (NdSink *sink,
+                               guint   width,
+                               guint   height,
+                               gdouble framerate);
 };
 
 GType nd_sink_get_type (void) G_GNUC_CONST;
@@ -76,6 +80,10 @@ GType nd_sink_get_type (void) G_GNUC_CONST;
 NdSink *nd_sink_start_stream (NdSink *sink);
 void    nd_sink_stop_stream (NdSink *sink);
 gchar  *nd_sink_to_uri (NdSink *sink);
+gboolean nd_sink_set_resolution (NdSink *sink,
+                                 guint   width,
+                                 guint   height,
+                                 gdouble framerate);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdSink, g_object_unref)
 

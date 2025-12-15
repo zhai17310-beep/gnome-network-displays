@@ -47,6 +47,11 @@ struct _NdCCSink
 
   CcCtrl         ctrl;
   CcHttpServer  *http_server;
+
+  /* Resolution requested before the server exists (0 = automatic) */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_framerate;
 };
 
 enum {
@@ -135,7 +140,7 @@ nd_cc_sink_get_property (GObject    * object,
       }
 
     case PROP_PRIORITY:
-      g_value_set_int (value, 50);
+      g_value_set_int (value, 100);
       break;
 
     case PROP_STATE:
@@ -216,8 +221,10 @@ nd_cc_sink_finalize (GObject *object)
   g_clear_object (&self->missing_audio_codec);
   g_clear_pointer (&self->missing_firewall_zone, g_free);
 
+  g_clear_pointer (&self->uuid, g_free);
   g_clear_pointer (&self->ip, g_free);
   g_clear_pointer (&self->name, g_free);
+  g_clear_pointer (&self->display_name, g_free);
 
   g_clear_object (&self->client);
 
@@ -360,12 +367,39 @@ nd_cc_sink_sink_to_uri (NdSink *sink)
 * NdSink interface implementation
 ******************************************************************/
 
+static gboolean
+nd_cc_sink_set_resolution (NdSink *sink,
+                           guint   width,
+                           guint   height,
+                           gdouble framerate)
+{
+  NdCCSink *self = ND_CC_SINK (sink);
+
+  g_debug ("NdCCSink: Applying output resolution %ux%u@%.2f",
+           width, height, framerate);
+
+  if (self->http_server == NULL)
+    {
+      /* Streaming has not started yet: remember the request and apply
+       * it when the HTTP server (media factory) is created. */
+      g_debug ("NdCCSink: No HTTP server yet; storing requested resolution");
+      self->requested_width = width;
+      self->requested_height = height;
+      self->requested_framerate = framerate;
+      return TRUE;
+    }
+
+  return cc_media_factory_set_resolution (CC_MEDIA_FACTORY (self->http_server),
+                                          width, height, framerate);
+}
+
 static void
 nd_cc_sink_sink_iface_init (NdSinkIface *iface)
 {
   iface->start_stream = nd_cc_sink_sink_start_stream;
   iface->stop_stream = nd_cc_sink_sink_stop_stream;
   iface->to_uri = nd_cc_sink_sink_to_uri;
+  iface->set_resolution = nd_cc_sink_set_resolution;
 }
 
 static GstElement *
@@ -401,6 +435,12 @@ nd_cc_sink_sink_start_stream (NdSink *sink)
 
   g_assert (self->http_server == NULL);
   self->http_server = cc_http_server_new (self->ip);
+
+  if (self->requested_width > 0 && self->requested_height > 0)
+    cc_media_factory_set_resolution (CC_MEDIA_FACTORY (self->http_server),
+                                     self->requested_width,
+                                     self->requested_height,
+                                     self->requested_framerate);
 
   have_cc_codecs = cc_http_server_lookup_encoders (self->http_server,
                                                    &missing_video,

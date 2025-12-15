@@ -15,6 +15,12 @@ struct _WfdServer
    * the RTSP threads, read on the main thread. */
   GMutex    media_lock;
   WfdMedia *current_media;
+
+  /* Resolution requested before/while streaming (0 = automatic).
+   * Handed to new clients for codec/resolution selection. */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
 };
 
 G_DEFINE_TYPE (WfdServer, wfd_server, GST_TYPE_RTSP_SERVER)
@@ -68,6 +74,8 @@ wfd_server_finalize (GObject *object)
 static GstRTSPClient *
 wfd_server_create_client (GstRTSPServer *server)
 {
+  WfdServer *self = WFD_SERVER (server);
+
   g_autoptr(WfdClient) client = NULL;
   GstRTSPClient *rtsp_client;
 
@@ -78,6 +86,13 @@ wfd_server_create_client (GstRTSPServer *server)
 
   client = wfd_client_new ();
   rtsp_client = GST_RTSP_CLIENT (client);
+
+  /* Let the client honor a requested output resolution during
+   * codec/resolution selection */
+  wfd_client_set_requested_resolution (client,
+                                       self->requested_width,
+                                       self->requested_height,
+                                       self->requested_refresh_rate);
 
   session_pool = gst_rtsp_server_get_session_pool (server);
   gst_rtsp_client_set_session_pool (rtsp_client, session_pool);
@@ -389,11 +404,19 @@ wfd_server_set_resolution (WfdServer *self,
 
   g_return_val_if_fail (WFD_IS_SERVER (self), FALSE);
 
+  /* Remember the request for (re)negotiation with new clients */
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_refresh_rate = refresh_rate;
+
   bin = wfd_server_dup_media_bin (self);
   if (!bin)
     {
-      g_warning ("WfdServer: No active media, cannot apply resolution");
-      return FALSE;
+      /* No active media yet: the resolution is applied when the sink
+       * connects and codec/resolution selection runs. */
+      g_debug ("WfdServer: No active media, resolution %ux%u@%.2f stored for negotiation",
+               width, height, refresh_rate);
+      return TRUE;
     }
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");

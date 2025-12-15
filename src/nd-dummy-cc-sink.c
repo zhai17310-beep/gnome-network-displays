@@ -139,6 +139,8 @@ nd_dummy_cc_sink_finalize (GObject *object)
   g_clear_object (&self->missing_audio_codec);
   g_clear_pointer (&self->missing_firewall_zone, g_free);
 
+  g_clear_pointer (&self->uuid, g_free);
+
   G_OBJECT_CLASS (nd_dummy_cc_sink_parent_class)->finalize (object);
 }
 

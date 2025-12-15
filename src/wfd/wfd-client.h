@@ -14,6 +14,10 @@ G_DECLARE_FINAL_TYPE (WfdClient, wfd_client, WFD, CLIENT, GstRTSPClient)
 
 WfdClient * wfd_client_new (void);
 void wfd_client_query_support (WfdClient *self);
+void wfd_client_set_requested_resolution (WfdClient *self,
+                                          guint      width,
+                                          guint      height,
+                                          gdouble    refresh_rate);
 void wfd_client_trigger_method (WfdClient   *self,
                                 const gchar *method);
 

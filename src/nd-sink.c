@@ -29,6 +29,9 @@ static void
 nd_sink_default_init (NdSinkIface *iface)
 {
   iface->start_stream = NULL;
+  iface->stop_stream = NULL;
+  iface->to_uri = NULL;
+  iface->set_resolution = NULL;
 
   g_signal_new ("create-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
                 0,
@@ -155,4 +158,24 @@ nd_sink_to_uri (NdSink *sink)
   NdSinkIface *iface = ND_SINK_GET_IFACE (sink);
 
   return iface->to_uri (sink);
+}
+
+gboolean
+nd_sink_set_resolution (NdSink *sink,
+                        guint   width,
+                        guint   height,
+                        gdouble framerate)
+{
+  NdSinkIface *iface;
+
+  g_return_val_if_fail (ND_IS_SINK (sink), FALSE);
+
+  iface = ND_SINK_GET_IFACE (sink);
+  if (iface->set_resolution == NULL)
+    {
+      g_debug ("NdSink: set_resolution not implemented for this sink type");
+      return FALSE;
+    }
+
+  return iface->set_resolution (sink, width, height, framerate);
 }

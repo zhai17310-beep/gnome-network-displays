@@ -34,6 +34,11 @@ struct _WfdClient
   WfdParams         *params;
 
   WfdMediaQuirks     media_quirks;
+
+  /* Requested output resolution (0 = automatic), set by the WfdServer */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
 };
 
 G_DEFINE_TYPE (WfdClient, wfd_client, GST_TYPE_RTSP_CLIENT)
@@ -71,6 +76,19 @@ wfd_client_finalize (GObject *object)
   self->keep_alive_source_id = 0;
 
   G_OBJECT_CLASS (wfd_client_parent_class)->finalize (object);
+}
+
+void
+wfd_client_set_requested_resolution (WfdClient *self,
+                                     guint      width,
+                                     guint      height,
+                                     gdouble    refresh_rate)
+{
+  g_return_if_fail (WFD_IS_CLIENT (self));
+
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_refresh_rate = refresh_rate;
 }
 
 gchar *
@@ -117,9 +135,6 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
 {
   gint i;
   WfdVideoCodec *codec = NULL;
-  const gchar *env_width = g_getenv ("ND_WIDTH");
-  const gchar *env_height = g_getenv ("ND_HEIGHT");
-  const gchar *env_frequency = g_getenv ("ND_FREQUENCY");
 
   for (i = 0; i < self->params->video_codecs->len; i++)
     {
@@ -148,27 +163,19 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
     }
 
   WfdResolution *resolution = NULL;
-  guint width = 0;
-  guint height = 0;
-  gdouble frequency = 0.0;
 
-  /* Check for resolution override from environment variables */
-  if (env_width && env_height && env_frequency)
+  /* A requested resolution (from the daemon or the UI) wins over the
+   * sink's native mode */
+  if (self->requested_width > 0 && self->requested_height > 0 &&
+      self->requested_refresh_rate > 0.0)
     {
-      width = (guint) g_ascii_strtoull (env_width, NULL, 10);
-      height = (guint) g_ascii_strtoull (env_height, NULL, 10);
-      frequency = g_ascii_strtod (env_frequency, NULL);
-    }
-
-  /* A non-zero override wins over the sink's native mode */
-  if (width > 0 && height > 0 && frequency > 0.0)
-    {
-      g_debug ("WfdClient: Using resolution override from environment: %ux%u@%.0f",
-               width, height, frequency);
+      g_debug ("WfdClient: Using requested resolution: %ux%u@%.0f",
+               self->requested_width, self->requested_height,
+               self->requested_refresh_rate);
       resolution = wfd_resolution_new ();
-      resolution->width = width;
-      resolution->height = height;
-      resolution->refresh_rate = (guint) frequency;
+      resolution->width = self->requested_width;
+      resolution->height = self->requested_height;
+      resolution->refresh_rate = (guint) self->requested_refresh_rate;
       resolution->interlaced = FALSE;
     }
   else if (codec->native)

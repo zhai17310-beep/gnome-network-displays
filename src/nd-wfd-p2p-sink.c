@@ -47,6 +47,11 @@ struct _NdWFDP2PSink
   WfdServer          *server;
   WfdClient          *wfd_client;
   guint               server_source_id;
+
+  /* Resolution requested before the server exists (0 = automatic) */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
 };
 
 enum {
@@ -164,7 +169,7 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
       }
 
     case PROP_PRIORITY:
-      g_value_set_int (value, 100);
+      g_value_set_int (value, 300);
       break;
 
     case PROP_STATE:
@@ -257,6 +262,8 @@ nd_wfd_p2p_sink_finalize (GObject *object)
   g_clear_object (&sink->missing_audio_codec);
   g_clear_pointer (&sink->missing_firewall_zone, g_free);
 
+  g_clear_pointer (&sink->uuid, g_free);
+
   G_OBJECT_CLASS (nd_wfd_p2p_sink_parent_class)->finalize (object);
 }
 
@@ -329,6 +336,33 @@ nd_wfd_p2p_sink_sink_to_uri (NdSink *sink)
   return nd_uri_helpers_generate_uri (params);
 }
 
+static gboolean
+nd_wfd_p2p_sink_set_resolution (NdSink *sink,
+                                guint   width,
+                                guint   height,
+                                gdouble framerate)
+{
+  NdWFDP2PSink *self = ND_WFD_P2P_SINK (sink);
+
+  g_debug ("NdWFDP2PSink: Applying output resolution %ux%u@%.2f",
+           width, height, framerate);
+
+  if (self->server == NULL)
+    {
+      /* Streaming has not started yet: remember the request and apply
+       * it when the server is created. */
+      g_debug ("NdWFDP2PSink: No WfdServer yet; storing requested resolution");
+      self->requested_width = width;
+      self->requested_height = height;
+      self->requested_refresh_rate = framerate;
+      return TRUE;
+    }
+
+  /* The server resolves the active media, updates the pipeline and
+   * triggers encoder renegotiation. */
+  return wfd_server_set_resolution (self->server, width, height, framerate);
+}
+
 /******************************************************************
 * NdSink interface implementation
 ******************************************************************/
@@ -339,6 +373,7 @@ nd_wfd_p2p_sink_sink_iface_init (NdSinkIface *iface)
   iface->start_stream = nd_wfd_p2p_sink_sink_start_stream;
   iface->stop_stream = nd_wfd_p2p_sink_sink_stop_stream;
   iface->to_uri = nd_wfd_p2p_sink_sink_to_uri;
+  iface->set_resolution = nd_wfd_p2p_sink_set_resolution;
 }
 
 static void
@@ -458,6 +493,11 @@ p2p_connected (GObject      *source_object,
 
   g_assert (sink->server == NULL);
   sink->server = wfd_server_new ();
+  if (sink->requested_width > 0 && sink->requested_height > 0)
+    wfd_server_set_resolution (sink->server,
+                               sink->requested_width,
+                               sink->requested_height,
+                               sink->requested_refresh_rate);
 
   have_wfd_codecs = wfd_server_lookup_encoders (sink->server,
                                                 &missing_video,

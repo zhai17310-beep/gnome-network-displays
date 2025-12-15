@@ -78,11 +78,18 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
   /* TODO: this is the initial config, change it once the info is
    * available from the source in gst bus events
    */
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30, 1,
-                              "width", G_TYPE_INT, 1920,
-                              "height", G_TYPE_INT, 1080,
-                              NULL);
+  {
+    guint width = self->requested_width ? self->requested_width : 1920;
+    guint height = self->requested_height ? self->requested_height : 1080;
+    gint framerate = self->requested_framerate > 0.0 ?
+                     (gint) (self->requested_framerate + 0.5) : 30;
+
+    caps = gst_caps_new_simple ("video/x-raw",
+                                "framerate", GST_TYPE_FRACTION, framerate, 1,
+                                "width", G_TYPE_INT, width,
+                                "height", G_TYPE_INT, height,
+                                NULL);
+  }
   sinkfilter = gst_element_factory_make ("capsfilter", "cc-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -411,6 +418,56 @@ cc_media_factory_create_element (CcMediaFactory *self)
 }
 
 /* TODO: pipeline configuration */
+
+gboolean
+cc_media_factory_set_resolution (CcMediaFactory *self,
+                                 guint           width,
+                                 guint           height,
+                                 gdouble         framerate)
+{
+  g_autoptr(GstCaps) caps = NULL;
+  g_autoptr(GstElement) sinkfilter = NULL;
+  g_autoptr(GstElement) encoder = NULL;
+  guint caps_width = width ? width : 1920;
+  guint caps_height = height ? height : 1080;
+  gint caps_framerate = framerate > 0.0 ? (gint) (framerate + 0.5) : 30;
+
+  /* Remember for (re)creation of the pipeline */
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_framerate = framerate;
+
+  if (!self->pipeline)
+    {
+      g_debug ("CcMediaFactory: No pipeline yet, resolution %ux%u@%.2f stored",
+               width, height, framerate);
+      return TRUE;
+    }
+
+  sinkfilter = gst_bin_get_by_name (GST_BIN (self->pipeline), "cc-sinkfilter");
+  if (!sinkfilter)
+    {
+      g_warning ("CcMediaFactory: cc-sinkfilter not found when applying resolution");
+      return FALSE;
+    }
+
+  caps = gst_caps_new_simple ("video/x-raw",
+                              "framerate", GST_TYPE_FRACTION, caps_framerate, 1,
+                              "width", G_TYPE_INT, caps_width,
+                              "height", G_TYPE_INT, caps_height,
+                              NULL);
+  g_object_set (sinkfilter, "caps", caps, NULL);
+
+  /* Trigger renegotiation so the new caps take effect */
+  encoder = gst_bin_get_by_name (GST_BIN (self->pipeline), "cc-video-encoder");
+  if (encoder)
+    gst_element_send_event (encoder, gst_event_new_reconfigure ());
+
+  g_debug ("CcMediaFactory: applied resolution %ux%u@%d",
+           caps_width, caps_height, caps_framerate);
+
+  return TRUE;
+}
 
 gboolean
 cc_media_factory_set_pipeline_state (CcMediaFactory *self, GstState state)
