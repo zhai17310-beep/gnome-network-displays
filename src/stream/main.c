@@ -47,6 +47,8 @@ on_open (GApplication *self,
       return 1;
     }
 
+  g_debug ("NdStream: Received URI: %s", uri);
+
   sink = nd_uri_helpers_uri_to_sink (uri);
 
   if (!sink)
