@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.0"/>
+  <requires lib="adwaita" version="1.0"/>
+  <template class="NdClient" parent="AdwApplicationWindow">
+    <property name="default-width">480</property>
+    <property name="default-height">360</property>
+    <property name="title" translatable="yes">Network Displays</property>
+    <property name="icon-name">org.gnome.NetworkDisplays</property>
+
+    <child>
+      <object class="AdwToolbarView">
+        <child type="top">
+          <object class="AdwHeaderBar">
+            <child type="start">
+              <object class="GtkMenuButton" id="menu_button">
+                <property name="icon-name">open-menu-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Main Menu</property>
+                <property name="popover">
+                  <object class="GtkPopover">
+                    <property name="child">
+                      <object class="GtkBox">
+                        <property name="orientation">vertical</property>
+                        <property name="spacing">12</property>
+                        <property name="margin-top">12</property>
+                        <property name="margin-bottom">12</property>
+                        <property name="margin-start">12</property>
+                        <property name="margin-end">12</property>
+                        <child>
+                          <object class="GtkLabel">
+                            <property name="label" translatable="yes">Discovery Protocols</property>
+                            <property name="xalign">0</property>
+                            <attributes>
+                              <attribute name="weight" value="bold"></attribute>
+                            </attributes>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">12</property>
+                            <child>
+                              <object class="GtkLabel">
+                                <property name="label" translatable="yes">Miracast (Wi-Fi Direct)</property>
+                                <property name="hexpand">True</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="wfd_p2p_enabled_switch">
+                                <property name="active">True</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">12</property>
+                            <child>
+                              <object class="GtkLabel">
+                                <property name="label" translatable="yes">Miracast (mDNS)</property>
+                                <property name="hexpand">True</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="wfd_mice_enabled_switch">
+                                <property name="active">True</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">12</property>
+                            <child>
+                              <object class="GtkLabel">
+                                <property name="label" translatable="yes">Chromecast (mDNS)</property>
+                                <property name="hexpand">True</property>
+                                <property name="xalign">0</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkSwitch" id="cc_enabled_switch">
+                                <property name="active">True</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <property name="content">
+          <object class="AdwViewStack" id="main_stack">
+
+            <!-- No daemon running -->
+            <child>
+              <object class="AdwViewStackPage">
+                <property name="name">no-daemon</property>
+                <property name="child">
+                  <object class="AdwStatusPage">
+                    <property name="icon-name">network-offline-symbolic</property>
+                    <property name="title" translatable="yes">Daemon Not Running</property>
+                    <property name="description" translatable="yes">The Network Displays daemon is not running. Please start it to discover displays.</property>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <!-- No network adapter found -->
+            <child>
+              <object class="AdwViewStackPage">
+                <property name="name">no-adapter</property>
+                <property name="child">
+                  <object class="AdwStatusPage">
+                    <property name="icon-name">network-wireless-no-route-symbolic</property>
+                    <property name="title" translatable="yes">No Network Adapter Found</property>
+                    <property name="description" translatable="yes">Please enable a wireless or wired network adapter to discover displays.</property>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <!-- No protocols enabled -->
+            <child>
+              <object class="AdwViewStackPage">
+                <property name="name">no-protocols</property>
+                <property name="child">
+                  <object class="AdwStatusPage">
+                    <property name="icon-name">preferences-system-symbolic</property>
+                    <property name="title" translatable="yes">No Protocols Enabled</property>
+                    <property name="description" translatable="yes">Enable at least one discovery protocol from the menu.</property>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <!-- Main displays view -->
+            <child>
+              <object class="AdwViewStackPage">
+                <property name="name">displays</property>
+                <property name="child">
+                  <object class="AdwPreferencesPage" id="preferences_page">
+                    <child>
+                      <object class="AdwPreferencesGroup" id="displays_group">
+                        <property name="title" translatable="yes">Visible Displays</property>
+                        <property name="header-suffix">
+                          <object class="AdwSpinner" id="find_spinner"/>
+                        </property>
+                        <child>
+                          <object class="AdwActionRow" id="placeholder_row">
+                            <property name="title" translatable="yes">Searching for displays…</property>
+                            <property name="subtitle" translatable="yes">Make sure your display is powered on and connectable</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+          </object>
+        </property>
+      </object>
+    </child>
+  </template>
+</interface>

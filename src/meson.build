@@ -131,6 +131,25 @@ gnome_nd_stream_sources += gnome_nd_dbus_stream_sources
 gnome_nd_stream_deps = []
 gnome_nd_stream_deps += gnome_nd_common_deps
 
+# Client sources and dependencies
+gnome_nd_client_sources = [
+  'client/main.c',
+  'client/nd-client.c',
+]
+gnome_nd_client_sources += gnome_nd_dbus_manager_sources
+
+gnome_nd_client_resources = gnome.compile_resources(
+  'nd-client-resources',
+  'client/network-displays-client.gresource.xml',
+  c_name: 'nd_client',
+  extra_args: ['--sourcedir', meson.current_source_dir() / 'client'],
+  install: false
+)
+gnome_nd_client_sources += gnome_nd_client_resources
+
+gnome_nd_client_deps = []
+gnome_nd_client_deps += gnome_nd_common_deps
+
 # App sources and dependencies
 gnome_nd_app_sources = [
   'app/main.c',
@@ -141,8 +160,9 @@ gnome_nd_app_sources = [
 ]
 
 gnome_nd_app_sources += gnome.compile_resources(
-  'gnome-nd-resources',
+  'gnome-nd-app-resources',
   'gnome-network-displays.gresource.xml',
+  extra_args: ['--sourcedir', meson.current_source_dir() / 'app'],
   c_name: 'gnome_screencast'
 )
 
@@ -164,6 +184,11 @@ if build_daemon
     install: true,
     link_with: [wfd_server, cc_cast_channel],
     install_dir: get_option('libexecdir')
+  )
+  executable('network-displays-client',
+    gnome_nd_client_sources,
+    dependencies: gnome_nd_client_deps,
+    install: true
   )
 endif
 

@@ -1,0 +1,1373 @@
+/*
+ * nd-client.c
+ *
+ * GNOME Network Displays client.
+ * Lists displays from the Manager.Displays property.
+ * Row activation starts streaming; a red stop button stops streaming.
+ */
+
+#include <glib.h>
+#include <gio/gio.h>
+#include <gtk/gtk.h>
+#include <adwaita.h>
+#include <glib/gi18n.h>
+
+#include "gnome-network-displays-config.h"
+#include "nd-dbus-manager.h"
+#include "nd-client.h"
+#include "nd-sink.h"
+
+/* ------------------------------------------------------------
+ * DisplayInfo: local representation of a display
+ * ------------------------------------------------------------ */
+typedef struct
+{
+  char   *uuid;
+  char   *display_name;
+  guint32 priority;
+  guint32 state;
+  guint32 protocol;
+} DisplayInfo;
+
+static void
+display_info_free (gpointer data)
+{
+  DisplayInfo *s = data;
+
+  if (!s)
+    return;
+  g_free (s->uuid);
+  g_free (s->display_name);
+  g_free (s);
+}
+
+/* ------------------------------------------------------------
+ * NdDisplayEntry: UI row + info
+ * ------------------------------------------------------------ */
+typedef struct
+{
+  AdwActionRow        *row;
+  DisplayInfo         *info;
+  AdwPreferencesGroup *group;
+
+  /* Suffix widgets */
+  GtkStack      *suffix_stack;           /* "idle" / "streaming" */
+  GtkMenuButton *resolution_button;
+  GtkButton     *stop_button;
+
+  /* Selected resolution (0 = auto) */
+  guint   width;
+  guint   height;
+  gdouble frequency;
+
+  /* Last known stream unit name (returned from StartStream) */
+  char *stream_unit_name;
+
+  /* TRUE once the entry was dropped from the displays table; in-flight
+   * D-Bus callbacks may still hold a reference. */
+  gboolean  removed;
+
+  grefcount ref_count;
+} NdDisplayEntry;
+
+static NdDisplayEntry *
+nd_display_entry_ref (NdDisplayEntry *entry)
+{
+  g_ref_count_inc (&entry->ref_count);
+  return entry;
+}
+
+static void
+nd_display_entry_unref (gpointer data)
+{
+  NdDisplayEntry *entry = data;
+
+  if (!entry || !g_ref_count_dec (&entry->ref_count))
+    return;
+
+  g_clear_pointer (&entry->stream_unit_name, g_free);
+  display_info_free (entry->info);
+  g_free (entry);
+}
+
+/* Value-destroy for the displays table: async StartStream/StopStream
+ * replies may arrive after the display vanished, so only mark the entry
+ * removed and drop the table's reference instead of freeing outright. */
+static void
+_nd_display_entry_removed (gpointer data)
+{
+  NdDisplayEntry *entry = data;
+
+  if (!entry)
+    return;
+
+  entry->removed = TRUE;
+  nd_display_entry_unref (entry);
+}
+
+/* ------------------------------------------------------------
+ * NdClient object
+ * ------------------------------------------------------------ */
+struct _NdClient
+{
+  AdwApplicationWindow parent_instance;
+
+  /* Main UI stack for different states */
+  AdwViewStack        *main_stack;
+  AdwSpinner          *find_spinner;
+
+  AdwPreferencesPage  *preferences_page;
+  AdwPreferencesGroup *displays_group;
+  AdwActionRow        *placeholder_row;
+
+  /* Protocol enable switches */
+  GtkSwitch     *cc_enabled_switch;
+  GtkSwitch     *wfd_p2p_enabled_switch;
+  GtkSwitch     *wfd_mice_enabled_switch;
+
+  GHashTable    *displays;             /* uuid → NdDisplayEntry* */
+  NdDBusManager *manager;              /* Manager interface */
+
+  guint          name_watch_id;
+  GCancellable  *cancellable;
+  gboolean       disposing;
+  guint          manager_generation;
+};
+
+
+struct _NdClientClass
+{
+  AdwApplicationWindowClass parent_class;
+};
+
+G_DEFINE_TYPE (NdClient, nd_client, ADW_TYPE_APPLICATION_WINDOW)
+
+/* ------------------------------------------------------------
+ * Helpers: pretty-print protocol and state
+ * ------------------------------------------------------------ */
+static const char *
+pretty_protocol_name (guint32 protocol)
+{
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_META:
+      return "Meta (Internal)";
+
+    case ND_SINK_PROTOCOL_DUMMY_WFD_P2P:
+      return "Dummy Miracast (Internal)";
+
+    case ND_SINK_PROTOCOL_DUMMY_CC:
+      return "Dummy Chromecast (Internal)";
+
+    case ND_SINK_PROTOCOL_WFD_P2P:
+      return "Miracast (Wi‑Fi Direct)";
+
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      return "Miracast (mDNS)";
+
+    case ND_SINK_PROTOCOL_CC:
+      return "Chromecast";
+
+    default:
+      return "Unknown Protocol";
+    }
+}
+
+static const char *
+pretty_state_name (guint32 state)
+{
+  if (state == ND_SINK_STATE_DISCONNECTED)
+    return "Disconnected";
+
+  if (state & ND_SINK_STATE_ERROR)
+    return "Error";
+
+  if (state & ND_SINK_STATE_STREAMING)
+    return "Streaming";
+
+  if (state & ND_SINK_STATE_WAIT_STREAMING)
+    return "Waiting for Streaming";
+
+  if (state & ND_SINK_STATE_WAIT_SOCKET)
+    return "Waiting for Socket";
+
+  if (state & ND_SINK_STATE_WAIT_P2P)
+    return "Waiting for P2P";
+
+  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
+    return "Ensuring Firewall";
+
+  return "Unknown State";
+}
+
+/* ------------------------------------------------------------
+ * Update visible stack page based on state
+ * ------------------------------------------------------------ */
+static void
+update_visible_page (NdClient *self)
+{
+  if (!self->main_stack)
+    return;
+
+  /* No daemon running? */
+  if (!self->manager)
+    {
+      g_debug ("NdClient: Switching to page 'no-daemon'");
+      adw_view_stack_set_visible_child_name (self->main_stack, "no-daemon");
+      gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
+      return;
+    }
+
+  /* Check if we have network adapters */
+  gboolean has_providers = nd_dbus_manager_get_has_providers (self->manager);
+  if (!has_providers)
+    {
+      g_debug ("NdClient: Switching to page 'no-adapter' (has_providers=%d)", has_providers);
+      adw_view_stack_set_visible_child_name (self->main_stack, "no-adapter");
+      gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
+      return;
+    }
+
+  /* Check if any protocol is enabled */
+  gboolean cc_enabled = nd_dbus_manager_get_cc_enabled (self->manager);
+  gboolean wfd_p2p_enabled = nd_dbus_manager_get_wfd_p2p_enabled (self->manager);
+  gboolean wfd_mice_enabled = nd_dbus_manager_get_wfd_mice_enabled (self->manager);
+
+  if (!cc_enabled && !wfd_p2p_enabled && !wfd_mice_enabled)
+    {
+      g_debug ("NdClient: Switching to page 'no-protocols' (cc=%d, p2p=%d, mice=%d)",
+               cc_enabled, wfd_p2p_enabled, wfd_mice_enabled);
+      adw_view_stack_set_visible_child_name (self->main_stack, "no-protocols");
+      gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
+      return;
+    }
+
+  /* Show the displays page */
+  guint num_displays = g_hash_table_size (self->displays);
+  g_debug ("NdClient: Switching to page 'displays' (num_displays=%u)", num_displays);
+  adw_view_stack_set_visible_child_name (self->main_stack, "displays");
+
+  /* Show placeholder row when no displays are found */
+  gboolean has_displays = num_displays > 0;
+  gtk_widget_set_visible (GTK_WIDGET (self->placeholder_row), !has_displays);
+
+  /* Show spinner when WFD P2P is enabled and actively discovering */
+  gboolean discovering = nd_dbus_manager_get_discovering (self->manager);
+  gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), wfd_p2p_enabled && discovering);
+}
+
+/* ------------------------------------------------------------
+ * Clear all display rows
+ * ------------------------------------------------------------ */
+static void
+clear_display_rows (NdClient *self)
+{
+  if (!self->displays)
+    return;
+
+  GHashTableIter iter;
+  gpointer key, value;
+  g_hash_table_iter_init (&iter, self->displays);
+  while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+      NdDisplayEntry *entry = value;
+      if (entry->row)
+        adw_preferences_group_remove (self->displays_group,
+                                      GTK_WIDGET (entry->row));
+    }
+
+  g_hash_table_remove_all (self->displays);
+}
+
+/* ------------------------------------------------------------
+ * Update suffix stack (idle vs streaming)
+ * ------------------------------------------------------------ */
+static void
+update_suffix_for_state (NdDisplayEntry *entry)
+{
+  if (!entry->suffix_stack || !entry->info)
+    return;
+
+  if (entry->info->state & ND_SINK_STATE_STREAMING)
+    gtk_stack_set_visible_child_name (entry->suffix_stack, "streaming");
+  else
+    gtk_stack_set_visible_child_name (entry->suffix_stack, "idle");
+}
+
+/* ------------------------------------------------------------
+ * Render or update a display row
+ * ------------------------------------------------------------ */
+static void
+render_display_from_entry (NdClient *self, NdDisplayEntry *entry)
+{
+  if (!self || !ND_IS_CLIENT (self) || !entry)
+    return;
+
+  if (!entry->row || !ADW_IS_ACTION_ROW (entry->row) || !entry->info)
+    return;
+
+  const char *name =
+    (entry->info->display_name && *entry->info->display_name) ?
+    entry->info->display_name :
+    "Unknown Display";
+
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (entry->row), name);
+
+  const char *state_str = pretty_state_name (entry->info->state);
+  const char *proto_str = pretty_protocol_name (entry->info->protocol);
+
+  char *subtitle = g_strdup_printf ("%s • %s",
+                                    state_str,
+                                    proto_str);
+  adw_action_row_set_subtitle (entry->row, subtitle);
+  g_free (subtitle);
+
+  /* Update suffix stack (idle vs streaming) */
+  update_suffix_for_state (entry);
+
+  /* Disable row activation while streaming */
+  gboolean activatable = !(entry->info->state & ND_SINK_STATE_STREAMING);
+  gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), activatable);
+
+  g_debug ("NdClient: render_display_from_entry → %s, state=%s",
+           entry->info->uuid, state_str);
+}
+
+/* ------------------------------------------------------------
+ * Async completion callbacks for StartStream / StopStream
+ * ------------------------------------------------------------ */
+static void
+on_start_stream_finished (GObject      *source_object,
+                          GAsyncResult *res,
+                          gpointer      user_data)
+{
+  NdDBusManager *proxy = ND_DBUS_MANAGER (source_object);
+  NdDisplayEntry *entry = user_data;    /* holds a reference */
+
+  g_autoptr(GError) error = NULL;
+  gchar *stream_unit_name = NULL;
+
+  if (!nd_dbus_manager_call_start_stream_finish (proxy,
+                                                 &stream_unit_name,
+                                                 res,
+                                                 &error))
+    {
+      g_warning ("NdClient: StartStream async failed for %s: %s",
+                 entry->info ? entry->info->uuid : "(unknown)",
+                 error ? error->message : "no error");
+      nd_display_entry_unref (entry);
+      return;
+    }
+
+  g_debug ("NdClient: StartStream async finished for %s → unit %s",
+           entry->info ? entry->info->uuid : "(unknown)",
+           stream_unit_name ? stream_unit_name : "(null)");
+
+  if (!entry->removed)
+    {
+      g_clear_pointer (&entry->stream_unit_name, g_free);
+      entry->stream_unit_name = g_strdup (stream_unit_name);
+    }
+
+  g_free (stream_unit_name);
+  nd_display_entry_unref (entry);
+}
+
+static void
+on_stop_stream_finished (GObject      *source_object,
+                         GAsyncResult *res,
+                         gpointer      user_data)
+{
+  NdDBusManager *proxy = ND_DBUS_MANAGER (source_object);
+  NdDisplayEntry *entry = user_data;    /* holds a reference */
+
+  g_autoptr(GError) error = NULL;
+
+  if (!nd_dbus_manager_call_stop_stream_finish (proxy,
+                                                res,
+                                                &error))
+    {
+      g_warning ("NdClient: StopStream async failed for %s: %s",
+                 entry->info ? entry->info->uuid : "(unknown)",
+                 error ? error->message : "no error");
+      nd_display_entry_unref (entry);
+      return;
+    }
+
+  g_debug ("NdClient: StopStream async finished for %s",
+           entry->info ? entry->info->uuid : "(unknown)");
+
+  if (!entry->removed)
+    g_clear_pointer (&entry->stream_unit_name, g_free);
+
+  nd_display_entry_unref (entry);
+}
+
+/* ------------------------------------------------------------
+ * Stop button handler (StopStream) - async
+ * ------------------------------------------------------------ */
+static void
+on_stop_button_clicked (GtkButton *button, gpointer user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  NdDisplayEntry *entry =
+    g_object_get_data (G_OBJECT (button), "nd-entry");
+
+  if (!entry || !self->manager || !entry->stream_unit_name || !*entry->stream_unit_name)
+    return;
+
+  g_debug ("NdClient: Stop button clicked for %s → async StopStream unit %s",
+           entry->info ? entry->info->uuid : "(unknown)",
+           entry->stream_unit_name);
+
+  nd_dbus_manager_call_stop_stream (self->manager,
+                                    entry->stream_unit_name,
+                                    NULL,
+                                    on_stop_stream_finished,
+                                    nd_display_entry_ref (entry));
+}
+
+/* ------------------------------------------------------------
+ * Resolution menu action handler
+ * ------------------------------------------------------------ */
+
+/* Resolution options - all WFD CEA, VESA, and HH resolutions
+ * width=0 means "Auto" - let the sink decide
+ *
+ * Interlaced modes are left out: the menu action carries only (width,
+ * height, frequency), so each would select and mark its progressive twin.
+ */
+static const struct
+{
+  guint       width;
+  guint       height;
+  gdouble     frequency;
+  gboolean    interlaced;
+  const char *label;
+} resolution_options[] = {
+  /* Auto */
+  {    0,    0,  0.0, FALSE, "Auto" },
+
+  /* CEA resolutions */
+  { 3840, 2160, 60.0, FALSE, "3840 × 2160 @ 60Hz" },
+  { 3840, 2160, 50.0, FALSE, "3840 × 2160 @ 50Hz" },
+  { 3840, 2160, 30.0, FALSE, "3840 × 2160 @ 30Hz" },
+  { 3840, 2160, 25.0, FALSE, "3840 × 2160 @ 25Hz" },
+  { 3840, 2160, 24.0, FALSE, "3840 × 2160 @ 24Hz" },
+  { 4096, 2160, 60.0, FALSE, "4096 × 2160 @ 60Hz" },
+  { 4096, 2160, 50.0, FALSE, "4096 × 2160 @ 50Hz" },
+  { 4096, 2160, 30.0, FALSE, "4096 × 2160 @ 30Hz" },
+  { 4096, 2160, 25.0, FALSE, "4096 × 2160 @ 25Hz" },
+  { 4096, 2160, 24.0, FALSE, "4096 × 2160 @ 24Hz" },
+  { 1920, 1080, 60.0, FALSE, "1920 × 1080 @ 60Hz" },
+  { 1920, 1080, 50.0, FALSE, "1920 × 1080 @ 50Hz" },
+  { 1920, 1080, 30.0, FALSE, "1920 × 1080 @ 30Hz" },
+  { 1920, 1080, 25.0, FALSE, "1920 × 1080 @ 25Hz" },
+  { 1920, 1080, 24.0, FALSE, "1920 × 1080 @ 24Hz" },
+  { 1280,  720, 60.0, FALSE, "1280 × 720 @ 60Hz" },
+  { 1280,  720, 50.0, FALSE, "1280 × 720 @ 50Hz" },
+  { 1280,  720, 30.0, FALSE, "1280 × 720 @ 30Hz" },
+  { 1280,  720, 25.0, FALSE, "1280 × 720 @ 25Hz" },
+  { 1280,  720, 24.0, FALSE, "1280 × 720 @ 24Hz" },
+  {  720,  576, 50.0, FALSE, "720 × 576 @ 50Hz" },
+  {  720,  480, 60.0, FALSE, "720 × 480 @ 60Hz" },
+  {  640,  480, 60.0, FALSE, "640 × 480 @ 60Hz" },
+
+  /* VESA resolutions */
+  { 2560, 1600, 60.0, FALSE, "2560 × 1600 @ 60Hz" },
+  { 2560, 1600, 30.0, FALSE, "2560 × 1600 @ 30Hz" },
+  { 2560, 1440, 60.0, FALSE, "2560 × 1440 @ 60Hz" },
+  { 2560, 1440, 30.0, FALSE, "2560 × 1440 @ 30Hz" },
+  { 1920, 1200, 30.0, FALSE, "1920 × 1200 @ 30Hz" },
+  { 1680, 1050, 60.0, FALSE, "1680 × 1050 @ 60Hz" },
+  { 1680, 1050, 30.0, FALSE, "1680 × 1050 @ 30Hz" },
+  { 1680, 1024, 30.0, FALSE, "1680 × 1024 @ 30Hz" },
+  { 1600, 1200, 60.0, FALSE, "1600 × 1200 @ 60Hz" },
+  { 1600, 1200, 30.0, FALSE, "1600 × 1200 @ 30Hz" },
+  { 1600,  900, 60.0, FALSE, "1600 × 900 @ 60Hz" },
+  { 1600,  900, 30.0, FALSE, "1600 × 900 @ 30Hz" },
+  { 1440,  900, 60.0, FALSE, "1440 × 900 @ 60Hz" },
+  { 1440,  900, 30.0, FALSE, "1440 × 900 @ 30Hz" },
+  { 1400, 1050, 60.0, FALSE, "1400 × 1050 @ 60Hz" },
+  { 1400, 1050, 30.0, FALSE, "1400 × 1050 @ 30Hz" },
+  { 1366,  768, 60.0, FALSE, "1366 × 768 @ 60Hz" },
+  { 1366,  768, 30.0, FALSE, "1366 × 768 @ 30Hz" },
+  { 1360,  768, 60.0, FALSE, "1360 × 768 @ 60Hz" },
+  { 1360,  768, 30.0, FALSE, "1360 × 768 @ 30Hz" },
+  { 1280, 1024, 60.0, FALSE, "1280 × 1024 @ 60Hz" },
+  { 1280, 1024, 30.0, FALSE, "1280 × 1024 @ 30Hz" },
+  { 1280,  800, 60.0, FALSE, "1280 × 800 @ 60Hz" },
+  { 1280,  800, 30.0, FALSE, "1280 × 800 @ 30Hz" },
+  { 1280,  768, 60.0, FALSE, "1280 × 768 @ 60Hz" },
+  { 1280,  768, 30.0, FALSE, "1280 × 768 @ 30Hz" },
+  { 1152,  864, 60.0, FALSE, "1152 × 864 @ 60Hz" },
+  { 1152,  864, 30.0, FALSE, "1152 × 864 @ 30Hz" },
+  { 1024,  768, 60.0, FALSE, "1024 × 768 @ 60Hz" },
+  { 1024,  768, 30.0, FALSE, "1024 × 768 @ 30Hz" },
+  {  800,  600, 60.0, FALSE, "800 × 600 @ 60Hz" },
+  {  800,  600, 30.0, FALSE, "800 × 600 @ 30Hz" },
+
+  /* HH (handheld) resolutions */
+  {  960,  540, 60.0, FALSE, "960 × 540 @ 60Hz" },
+  {  960,  540, 30.0, FALSE, "960 × 540 @ 30Hz" },
+  {  864,  480, 60.0, FALSE, "864 × 480 @ 60Hz" },
+  {  864,  480, 30.0, FALSE, "864 × 480 @ 30Hz" },
+  {  854,  480, 60.0, FALSE, "854 × 480 @ 60Hz" },
+  {  854,  480, 30.0, FALSE, "854 × 480 @ 30Hz" },
+  {  848,  480, 60.0, FALSE, "848 × 480 @ 60Hz" },
+  {  848,  480, 30.0, FALSE, "848 × 480 @ 30Hz" },
+  {  800,  480, 60.0, FALSE, "800 × 480 @ 60Hz" },
+  {  800,  480, 30.0, FALSE, "800 × 480 @ 30Hz" },
+  {  640,  360, 60.0, FALSE, "640 × 360 @ 60Hz" },
+  {  640,  360, 30.0, FALSE, "640 × 360 @ 30Hz" },
+};
+
+/* Forward declaration */
+static void update_resolution_menu (NdClient       *self,
+                                    NdDisplayEntry *entry);
+
+/* Context for SetStreamResolution async callback */
+typedef struct
+{
+  NdClient *client;
+  gchar    *entry_uuid;
+} SetResolutionContext;
+
+static void
+set_resolution_context_free (gpointer data)
+{
+  SetResolutionContext *ctx = data;
+
+  if (ctx)
+    {
+      g_free (ctx->entry_uuid);
+      g_free (ctx);
+    }
+}
+
+static void
+on_set_resolution_finished (GObject      *source_object,
+                            GAsyncResult *res,
+                            gpointer      user_data)
+{
+  SetResolutionContext *ctx = user_data;
+
+  g_autoptr(GError) error = NULL;
+  gboolean success = FALSE;
+
+  if (!nd_dbus_manager_call_set_stream_resolution_finish (ND_DBUS_MANAGER (source_object),
+                                                          &success,
+                                                          res,
+                                                          &error))
+    {
+      g_warning ("NdClient: SetStreamResolution call failed: %s", error->message);
+      set_resolution_context_free (ctx);
+      return;
+    }
+
+  if (success)
+    g_debug ("NdClient: SetStreamResolution succeeded");
+  else
+    {
+      g_debug ("NdClient: SetStreamResolution returned FALSE - sink refused, resetting to Auto");
+
+      /* Reset the entry's resolution to Auto */
+      if (ctx && ctx->client && ctx->entry_uuid)
+        {
+          NdDisplayEntry *entry = g_hash_table_lookup (ctx->client->displays, ctx->entry_uuid);
+          if (entry)
+            {
+              entry->width = 0;
+              entry->height = 0;
+              entry->frequency = 0.0;
+
+              /* Update the menu to show Auto as selected */
+              update_resolution_menu (ctx->client, entry);
+
+              g_debug ("NdClient: Reset resolution for %s to Auto", ctx->entry_uuid);
+            }
+        }
+    }
+
+  set_resolution_context_free (ctx);
+}
+
+static void
+on_resolution_action_activated (GSimpleAction *action,
+                                GVariant      *parameter,
+                                gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (!parameter || !self->manager)
+    return;
+
+  const gchar *entry_uuid = NULL;
+  guint width = 0, height = 0;
+  gdouble frequency = 0.0;
+
+  g_variant_get (parameter, "(&suud)", &entry_uuid, &width, &height, &frequency);
+
+  if (!entry_uuid || !*entry_uuid)
+    return;
+
+  NdDisplayEntry *entry = g_hash_table_lookup (self->displays, entry_uuid);
+  if (!entry)
+    {
+      g_warning ("NdClient: Resolution action for unknown entry %s", entry_uuid);
+      return;
+    }
+
+  /* Always update the stored resolution */
+  entry->width = width;
+  entry->height = height;
+  entry->frequency = frequency;
+
+  g_debug ("NdClient: Set resolution for %s → %ux%u@%.0f (stored)",
+           entry_uuid, width, height, frequency);
+
+  /* Update the menu to show the new checkmark */
+  update_resolution_menu (self, entry);
+
+  /* If currently streaming, also apply via D-Bus */
+  if (entry->stream_unit_name && *entry->stream_unit_name)
+    {
+      g_debug ("NdClient: SetStreamResolution %s → %ux%u@%.0f",
+               entry->stream_unit_name, width, height, frequency);
+
+      /* Create context for callback to reset on failure */
+      SetResolutionContext *ctx = g_new0 (SetResolutionContext, 1);
+      ctx->client = self;
+      ctx->entry_uuid = g_strdup (entry_uuid);
+
+      nd_dbus_manager_call_set_stream_resolution (self->manager,
+                                                  entry->stream_unit_name,
+                                                  width,
+                                                  height,
+                                                  frequency,
+                                                  NULL,
+                                                  on_set_resolution_finished,
+                                                  ctx);
+    }
+}
+
+/* ------------------------------------------------------------
+ * StartStream / StopStream on row activation - async
+ * ------------------------------------------------------------ */
+static void
+on_row_activated (AdwActionRow *row, gpointer user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  const char *uuid = g_object_get_data (G_OBJECT (row), "uuid");
+
+  if (!uuid || !self->manager)
+    return;
+
+  NdDisplayEntry *entry =
+    g_hash_table_lookup (self->displays, uuid);
+  if (!entry || !entry->info)
+    return;
+
+  /* If streaming → StopStream instead of StartStream */
+  if (entry->info->state == ND_SINK_STATE_STREAMING &&
+      entry->stream_unit_name && *entry->stream_unit_name)
+    {
+      g_debug ("NdClient: Row activated for streaming sink %s → async StopStream",
+               uuid);
+
+      nd_dbus_manager_call_stop_stream (self->manager,
+                                        entry->stream_unit_name,
+                                        NULL,
+                                        on_stop_stream_finished,
+                                        nd_display_entry_ref (entry));
+      return;
+    }
+
+  /* Otherwise → StartStream with selected resolution */
+  g_debug ("NdClient: Row activated for idle sink %s → async StartStream (res=%ux%u@%.0f)",
+           uuid, entry->width, entry->height, entry->frequency);
+
+  nd_dbus_manager_call_start_stream (self->manager,
+                                     uuid,
+                                     entry->width,
+                                     entry->height,
+                                     entry->frequency,
+                                     self->cancellable,
+                                     on_start_stream_finished,
+                                     nd_display_entry_ref (entry));
+}
+
+/* ------------------------------------------------------------
+ * Build/update resolution menu with checkmark on selected item
+ * ------------------------------------------------------------ */
+static void
+update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
+{
+  if (!entry || !entry->resolution_button || !entry->info)
+    return;
+
+  GMenu *res_menu = g_menu_new ();
+  for (gsize i = 0; i < G_N_ELEMENTS (resolution_options); i++)
+    {
+      /* Check if this is the currently selected resolution */
+      gboolean is_selected = (entry->width == resolution_options[i].width &&
+                              entry->height == resolution_options[i].height &&
+                              (int) entry->frequency == (int) resolution_options[i].frequency);
+
+      /* Build label with checkmark after if selected */
+      g_autofree gchar *label = NULL;
+      if (is_selected)
+        label = g_strdup_printf ("%s ✓", resolution_options[i].label);
+      else
+        label = g_strdup (resolution_options[i].label);
+
+      GVariant *target = g_variant_new ("(suud)",
+                                        entry->info->uuid,
+                                        resolution_options[i].width,
+                                        resolution_options[i].height,
+                                        resolution_options[i].frequency);
+      g_autoptr(GMenuItem) item = g_menu_item_new (label, NULL);
+      g_menu_item_set_action_and_target_value (item, "win.set-resolution", target);
+      g_menu_append_item (res_menu, item);
+    }
+  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
+  g_object_unref (res_menu);
+
+  /* Make the popover scrollable for the long resolution list */
+  GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
+  if (popover)
+    {
+      GtkWidget *child = gtk_popover_get_child (popover);
+      if (child && !GTK_IS_SCROLLED_WINDOW (child))
+        {
+          /* Wrap existing content in a scrolled window */
+          g_object_ref (child);
+          gtk_popover_set_child (popover, NULL);
+
+          GtkWidget *scrolled = gtk_scrolled_window_new ();
+          gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scrolled),
+                                          GTK_POLICY_NEVER,
+                                          GTK_POLICY_AUTOMATIC);
+          gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scrolled), 400);
+          gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scrolled), TRUE);
+          gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scrolled), child);
+          g_object_unref (child);
+
+          gtk_popover_set_child (popover, scrolled);
+        }
+    }
+}
+
+/* ------------------------------------------------------------
+ * Create a new display entry with UI
+ * ------------------------------------------------------------ */
+static NdDisplayEntry *
+create_display_entry (NdClient *self, DisplayInfo *info)
+{
+  NdDisplayEntry *entry = g_new0 (NdDisplayEntry, 1);
+
+  g_ref_count_init (&entry->ref_count);
+  entry->info  = info;
+  entry->group = self->displays_group;
+
+  /* Create the row */
+  entry->row = ADW_ACTION_ROW (adw_action_row_new ());
+  adw_preferences_group_add (self->displays_group, GTK_WIDGET (entry->row));
+
+  gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), TRUE);
+
+  /* Store UUID on the row */
+  g_object_set_data_full (G_OBJECT (entry->row),
+                          "uuid",
+                          g_strdup (info->uuid),
+                          g_free);
+
+  /* Connect activation */
+  g_signal_connect (entry->row,
+                    "activated",
+                    G_CALLBACK (on_row_activated),
+                    self);
+
+  /* Resolution menu button (always visible) */
+  entry->resolution_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  gtk_menu_button_set_icon_name (entry->resolution_button, "video-display-symbolic");
+  gtk_widget_add_css_class (GTK_WIDGET (entry->resolution_button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (entry->resolution_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Select resolution"));
+
+  /* Build the resolution menu (entry->width/height/frequency default to 0 = Auto) */
+  update_resolution_menu (self, entry);
+
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->resolution_button));
+
+  /* Create suffix stack for play/stop indicator */
+  entry->suffix_stack = GTK_STACK (gtk_stack_new ());
+  gtk_stack_set_transition_type (entry->suffix_stack,
+                                 GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+
+  /* Play button (non-interactive, just indicates row is clickable to start) */
+  GtkWidget *play_button = gtk_button_new_from_icon_name ("media-playback-start-symbolic");
+  gtk_widget_add_css_class (play_button, "suggested-action");
+  gtk_widget_add_css_class (play_button, "circular");
+  gtk_widget_set_valign (play_button, GTK_ALIGN_CENTER);
+  gtk_widget_set_can_focus (play_button, FALSE);
+  gtk_widget_set_sensitive (play_button, FALSE);
+  gtk_widget_set_tooltip_text (play_button, _("Click row to start streaming"));
+  gtk_stack_add_named (entry->suffix_stack, play_button, "idle");
+
+  /* Stop button */
+  entry->stop_button =
+    GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-stop-symbolic"));
+  gtk_widget_add_css_class (GTK_WIDGET (entry->stop_button), "destructive-action");
+  gtk_widget_add_css_class (GTK_WIDGET (entry->stop_button), "circular");
+  gtk_widget_set_valign (GTK_WIDGET (entry->stop_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->stop_button), _("Stop streaming"));
+
+  gtk_stack_add_named (entry->suffix_stack,
+                       GTK_WIDGET (entry->stop_button),
+                       "streaming");
+
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->suffix_stack));
+
+  g_object_set_data (G_OBJECT (entry->stop_button), "nd-entry", entry);
+
+  g_signal_connect (entry->stop_button,
+                    "clicked",
+                    G_CALLBACK (on_stop_button_clicked),
+                    self);
+
+  return entry;
+}
+
+/* ------------------------------------------------------------
+ * Update displays from Manager.Displays property
+ * ------------------------------------------------------------ */
+static void
+update_displays_from_variant (NdClient *self, GVariant *displays_variant)
+{
+  if (!displays_variant)
+    return;
+
+  g_debug ("NdClient: update_displays_from_variant");
+
+  /* Track which UUIDs we've seen */
+  GHashTable *seen_uuids = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+
+  GVariantIter iter;
+  GVariant *display_dict;
+
+  g_variant_iter_init (&iter, displays_variant);
+  while ((display_dict = g_variant_iter_next_value (&iter)) != NULL)
+    {
+      const gchar *uuid = NULL;
+      const gchar *display_name = NULL;
+      guint32 priority = 0;
+      guint32 state = 0;
+      guint32 protocol = 0;
+
+      const gchar *stream_unit_name = NULL;
+
+      g_variant_lookup (display_dict, "uuid", "&s", &uuid);
+      g_variant_lookup (display_dict, "display-name", "&s", &display_name);
+      g_variant_lookup (display_dict, "priority", "u", &priority);
+      g_variant_lookup (display_dict, "state", "u", &state);
+      g_variant_lookup (display_dict, "protocol", "u", &protocol);
+      g_variant_lookup (display_dict, "stream-unit-name", "&s", &stream_unit_name);
+
+      if (!uuid || !*uuid)
+        {
+          g_variant_unref (display_dict);
+          continue;
+        }
+
+      g_hash_table_add (seen_uuids, g_strdup (uuid));
+
+      NdDisplayEntry *entry = g_hash_table_lookup (self->displays, uuid);
+
+      if (!entry)
+        {
+          /* New display */
+          DisplayInfo *info = g_new0 (DisplayInfo, 1);
+          info->uuid = g_strdup (uuid);
+          info->display_name = g_strdup (display_name);
+          info->priority = priority;
+          info->state = state;
+          info->protocol = protocol;
+
+          entry = create_display_entry (self, info);
+          g_hash_table_insert (self->displays, g_strdup (uuid), entry);
+
+          /* Set stream unit name if provided (for live sinks) */
+          if (stream_unit_name && *stream_unit_name)
+            {
+              g_clear_pointer (&entry->stream_unit_name, g_free);
+              entry->stream_unit_name = g_strdup (stream_unit_name);
+            }
+
+          g_debug ("NdClient: Added new display %s (%s)",
+                   uuid, display_name ? display_name : "(unnamed)");
+        }
+      else
+        {
+          /* Update existing display */
+          g_free (entry->info->display_name);
+          entry->info->display_name = g_strdup (display_name);
+          entry->info->priority = priority;
+          entry->info->state = state;
+          entry->info->protocol = protocol;
+
+          /* Update stream unit name if provided (for live sinks) */
+          if (stream_unit_name && *stream_unit_name)
+            {
+              g_clear_pointer (&entry->stream_unit_name, g_free);
+              entry->stream_unit_name = g_strdup (stream_unit_name);
+            }
+
+          g_debug ("NdClient: Updated display %s, state=%s",
+                   uuid, pretty_state_name (state));
+        }
+
+      render_display_from_entry (self, entry);
+
+      g_variant_unref (display_dict);
+    }
+
+  /* Remove displays that are no longer present */
+  GHashTableIter hash_iter;
+  gpointer key, value;
+  GList *to_remove = NULL;
+
+  g_hash_table_iter_init (&hash_iter, self->displays);
+  while (g_hash_table_iter_next (&hash_iter, &key, &value))
+    {
+      const gchar *uuid = key;
+      if (!g_hash_table_contains (seen_uuids, uuid))
+        {
+          NdDisplayEntry *entry = value;
+          if (entry->row)
+            adw_preferences_group_remove (self->displays_group,
+                                          GTK_WIDGET (entry->row));
+          to_remove = g_list_prepend (to_remove, g_strdup (uuid));
+        }
+    }
+
+  for (GList *l = to_remove; l; l = l->next)
+    {
+      g_debug ("NdClient: Removing display %s", (char *) l->data);
+      g_hash_table_remove (self->displays, l->data);
+    }
+
+  g_list_free_full (to_remove, g_free);
+  g_hash_table_unref (seen_uuids);
+}
+
+/* ------------------------------------------------------------
+ * Manager properties changed callback
+ * ------------------------------------------------------------ */
+static void
+on_manager_properties_changed (GDBusProxy *proxy,
+                               GVariant   *changed_properties,
+                               GStrv       invalidated_properties,
+                               gpointer    user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+  gboolean need_page_update = FALSE;
+
+  g_debug ("NdClient: on_manager_properties_changed called");
+
+  GVariant *displays = g_variant_lookup_value (changed_properties,
+                                               "Displays",
+                                               G_VARIANT_TYPE ("aa{sv}"));
+  if (displays)
+    {
+      g_debug ("NdClient: Displays property changed");
+      update_displays_from_variant (self, displays);
+      g_variant_unref (displays);
+      need_page_update = TRUE;
+    }
+
+  /* Check for properties that affect page visibility */
+  GVariant *v;
+  if ((v = g_variant_lookup_value (changed_properties, "HasProviders", NULL)))
+    {
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
+  if ((v = g_variant_lookup_value (changed_properties, "CcEnabled", NULL)))
+    {
+      /* The switches follow a change made by another client too. */
+      gtk_switch_set_active (self->cc_enabled_switch, g_variant_get_boolean (v));
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
+  if ((v = g_variant_lookup_value (changed_properties, "WfdP2pEnabled", NULL)))
+    {
+      gtk_switch_set_active (self->wfd_p2p_enabled_switch, g_variant_get_boolean (v));
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
+  if ((v = g_variant_lookup_value (changed_properties, "WfdMiceEnabled", NULL)))
+    {
+      gtk_switch_set_active (self->wfd_mice_enabled_switch, g_variant_get_boolean (v));
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
+  if ((v = g_variant_lookup_value (changed_properties, "Discovering", NULL)))
+    {
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
+
+  if (need_page_update)
+    update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * Protocol enable switch handlers
+ * ------------------------------------------------------------ */
+static void
+on_cc_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+{
+  if (!self->manager)
+    return;
+
+  gboolean enabled = gtk_switch_get_active (sw);
+  nd_dbus_manager_set_cc_enabled (self->manager, enabled);
+  g_debug ("NdClient: Set Chromecast enabled = %s", enabled ? "true" : "false");
+}
+
+static void
+on_wfd_p2p_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+{
+  if (!self->manager)
+    return;
+
+  gboolean enabled = gtk_switch_get_active (sw);
+  nd_dbus_manager_set_wfd_p2p_enabled (self->manager, enabled);
+  g_debug ("NdClient: Set Miracast Wi-Fi P2P enabled = %s", enabled ? "true" : "false");
+}
+
+static void
+on_wfd_mice_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+{
+  if (!self->manager)
+    return;
+
+  gboolean enabled = gtk_switch_get_active (sw);
+  nd_dbus_manager_set_wfd_mice_enabled (self->manager, enabled);
+  g_debug ("NdClient: Set Miracast mDNS enabled = %s", enabled ? "true" : "false");
+}
+
+/* ------------------------------------------------------------
+ * Window focus changed - enable/disable discovery
+ * ------------------------------------------------------------ */
+static void
+on_window_active_changed (NdClient *self, GParamSpec *pspec, gpointer user_data)
+{
+  if (!self->manager)
+    return;
+
+  gboolean is_active = gtk_window_is_active (GTK_WINDOW (self));
+  gboolean is_visible = gtk_widget_get_visible (GTK_WIDGET (self));
+
+  /* Only discover when window is visible AND focused */
+  gboolean should_discover = is_active && is_visible;
+  nd_dbus_manager_set_discovering (self->manager, should_discover);
+  g_debug ("NdClient: Window active=%s visible=%s, set discovery = %s",
+           is_active ? "true" : "false",
+           is_visible ? "true" : "false",
+           should_discover ? "true" : "false");
+}
+
+typedef struct
+{
+  GWeakRef client;
+  guint    generation;
+  gchar   *owner;
+} NdClientManagerRequest;
+
+static void
+nd_client_manager_request_free (NdClientManagerRequest *request)
+{
+  g_weak_ref_clear (&request->client);
+  g_free (request->owner);
+  g_free (request);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdClientManagerRequest, nd_client_manager_request_free)
+
+static void
+nd_client_clear_manager (NdClient *self)
+{
+  if (self->manager)
+    g_signal_handlers_disconnect_by_data (self->manager, self);
+  g_clear_object (&self->manager);
+}
+
+/* Forget the current daemon: its proxy, a proxy construction still in flight
+ * and the calls still pending on the old proxy. */
+static void
+nd_client_reset_manager (NdClient *self)
+{
+  self->manager_generation++;
+  nd_client_clear_manager (self);
+
+  g_cancellable_cancel (self->cancellable);
+  g_clear_object (&self->cancellable);
+  if (!self->disposing)
+    self->cancellable = g_cancellable_new ();
+}
+
+/* ------------------------------------------------------------
+ * Manager proxy ready callback
+ * ------------------------------------------------------------ */
+static void
+on_manager_ready (GObject      *source,
+                  GAsyncResult *res,
+                  gpointer      user_data)
+{
+  g_autoptr(NdClientManagerRequest) request = user_data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(NdDBusManager) proxy =
+    nd_dbus_manager_proxy_new_for_bus_finish (res, &error);
+  g_autoptr(NdClient) self = g_weak_ref_get (&request->client);
+  NdDBusManager *mgr = proxy;
+
+  /* Always finish the async operation, even after close or daemon replacement. */
+  if (!self || request->generation != self->manager_generation)
+    return;
+
+  if (!mgr)
+    {
+      g_warning ("NdClient: Failed to create Manager proxy: %s",
+                 error ? error->message : "no error");
+      return;
+    }
+
+  g_autofree gchar *owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (mgr));
+  if (g_strcmp0 (owner, request->owner) != 0)
+    return;
+
+  nd_client_clear_manager (self);
+  self->manager = g_steal_pointer (&proxy);
+
+  g_debug ("NdClient: Manager proxy ready");
+
+  /* Connect to properties changed */
+  g_signal_connect_object (self->manager,
+                           "g-properties-changed",
+                           G_CALLBACK (on_manager_properties_changed),
+                           self, 0);
+
+  /* Sync protocol enable switches from daemon state */
+  gtk_switch_set_active (self->cc_enabled_switch,
+                         nd_dbus_manager_get_cc_enabled (mgr));
+  gtk_switch_set_active (self->wfd_p2p_enabled_switch,
+                         nd_dbus_manager_get_wfd_p2p_enabled (mgr));
+  gtk_switch_set_active (self->wfd_mice_enabled_switch,
+                         nd_dbus_manager_get_wfd_mice_enabled (mgr));
+
+  /* Enable discovery if window is currently active and visible */
+  gboolean is_active = gtk_window_is_active (GTK_WINDOW (self));
+  gboolean is_visible = gtk_widget_get_visible (GTK_WIDGET (self));
+  gboolean should_discover = is_active && is_visible;
+  nd_dbus_manager_set_discovering (mgr, should_discover);
+  g_debug ("NdClient: Set discovery = %s (active=%s, visible=%s)",
+           should_discover ? "true" : "false",
+           is_active ? "true" : "false",
+           is_visible ? "true" : "false");
+
+  /* Initial load of displays */
+  GVariant *displays = nd_dbus_manager_get_displays (self->manager);
+  if (displays)
+    update_displays_from_variant (self, displays);
+
+  /* Update the visible page based on current state */
+  update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * Watch for daemon appearing/disappearing
+ * ------------------------------------------------------------ */
+static void
+on_daemon_appeared (GDBusConnection *connection,
+                    const gchar     *name,
+                    const gchar     *name_owner,
+                    gpointer         user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (self->disposing)
+    return;
+
+  nd_client_reset_manager (self);
+
+  NdClientManagerRequest *request = g_new0 (NdClientManagerRequest, 1);
+  g_weak_ref_init (&request->client, self);
+  request->generation = self->manager_generation;
+  request->owner = g_strdup (name_owner);
+
+  g_debug ("NdClient: Daemon appeared (%s)", name_owner);
+
+  /* Create Manager proxy */
+  nd_dbus_manager_proxy_new_for_bus (
+    G_BUS_TYPE_SESSION,
+    G_DBUS_PROXY_FLAGS_NONE,
+    "org.gnome.NetworkDisplays.Manager",
+    "/org/gnome/NetworkDisplays/Manager",
+    self->cancellable,
+    (GAsyncReadyCallback) on_manager_ready,
+    request);
+}
+
+static void
+on_daemon_vanished (GDBusConnection *connection,
+                    const gchar     *name,
+                    gpointer         user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (self->disposing)
+    return;
+
+  g_debug ("NdClient: Daemon vanished");
+
+  clear_display_rows (self);
+  nd_client_reset_manager (self);
+
+  update_visible_page (self);
+}
+
+/* ------------------------------------------------------------
+ * Dispose + class/instance init
+ * ------------------------------------------------------------ */
+static void
+nd_client_dispose (GObject *object)
+{
+  NdClient *self = ND_CLIENT (object);
+
+  self->disposing = TRUE;
+
+  if (self->name_watch_id)
+    {
+      g_bus_unwatch_name (self->name_watch_id);
+      self->name_watch_id = 0;
+    }
+
+  /* Only while still shown: hiding the window already turned discovery off. */
+  if (self->manager && gtk_widget_get_visible (GTK_WIDGET (self)))
+    {
+      nd_dbus_manager_set_discovering (self->manager, FALSE);
+      g_debug ("NdClient: Disabled discovery");
+    }
+  nd_client_reset_manager (self);
+
+  if (self->displays)
+    {
+      clear_display_rows (self);
+      g_hash_table_unref (self->displays);
+      self->displays = NULL;
+    }
+
+  G_OBJECT_CLASS (nd_client_parent_class)->dispose (object);
+}
+
+static void
+nd_client_class_init (NdClientClass *klass)
+{
+  GObjectClass *oclass = G_OBJECT_CLASS (klass);
+
+  oclass->dispose = nd_client_dispose;
+
+  gtk_widget_class_set_template_from_resource (GTK_WIDGET_CLASS (klass),
+                                               "/org/gnome/NetworkDisplays/Client/nd-client.ui");
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, main_stack);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, find_spinner);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, preferences_page);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, displays_group);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, placeholder_row);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, cc_enabled_switch);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, wfd_p2p_enabled_switch);
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, wfd_mice_enabled_switch);
+}
+
+static void
+nd_client_init (NdClient *self)
+{
+  g_debug ("NdClient: initializing");
+
+  self->displays = g_hash_table_new_full (
+    g_str_hash,
+    g_str_equal,
+    g_free,
+    _nd_display_entry_removed
+                                         );
+
+  self->cancellable = g_cancellable_new ();
+
+  gtk_widget_init_template (GTK_WIDGET (self));
+
+  gtk_window_set_resizable (GTK_WINDOW (self), TRUE);
+  gtk_widget_add_css_class (GTK_WIDGET (self->displays_group), "boxed-list");
+
+  /* Add resolution action */
+  GSimpleAction *res_action = g_simple_action_new ("set-resolution",
+                                                   G_VARIANT_TYPE ("(suud)"));
+  g_signal_connect (res_action,
+                    "activate",
+                    G_CALLBACK (on_resolution_action_activated),
+                    self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (res_action));
+  g_object_unref (res_action);
+
+  /* Initially show the "no daemon" page */
+  adw_view_stack_set_visible_child_name (self->main_stack, "no-daemon");
+
+  /* Connect protocol enable switch handlers */
+  g_signal_connect (self->cc_enabled_switch,
+                    "notify::active",
+                    G_CALLBACK (on_cc_enabled_switch_toggled),
+                    self);
+
+  g_signal_connect (self->wfd_p2p_enabled_switch,
+                    "notify::active",
+                    G_CALLBACK (on_wfd_p2p_enabled_switch_toggled),
+                    self);
+
+  g_signal_connect (self->wfd_mice_enabled_switch,
+                    "notify::active",
+                    G_CALLBACK (on_wfd_mice_enabled_switch_toggled),
+                    self);
+
+  /* Track window focus and visibility to enable/disable discovery */
+  g_signal_connect (self,
+                    "notify::is-active",
+                    G_CALLBACK (on_window_active_changed),
+                    NULL);
+  g_signal_connect (self,
+                    "notify::visible",
+                    G_CALLBACK (on_window_active_changed),
+                    NULL);
+
+  /* Watch for daemon */
+  self->name_watch_id = g_bus_watch_name (
+    G_BUS_TYPE_SESSION,
+    "org.gnome.NetworkDisplays.Manager",
+    G_BUS_NAME_WATCHER_FLAGS_NONE,
+    on_daemon_appeared,
+    on_daemon_vanished,
+    self,
+    NULL);
+}
+
+/* ------------------------------------------------------------
+ * Constructor convenience
+ * ------------------------------------------------------------ */
+NdClient *
+nd_client_new (AdwApplication *app)
+{
+  g_return_val_if_fail (ADW_IS_APPLICATION (app), NULL);
+  return g_object_new (ND_TYPE_CLIENT, "application", app, NULL);
+}
