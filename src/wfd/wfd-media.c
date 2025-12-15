@@ -7,6 +7,9 @@
 struct _WfdMedia
 {
   GstRTSPMedia parent_instance;
+
+  /* Pointer to the main WFD pipeline bin (nd-wfd-pipeline) */
+  GstBin *pipeline_bin;
 };
 
 G_DEFINE_TYPE (WfdMedia, wfd_media, GST_TYPE_RTSP_MEDIA)
@@ -20,7 +23,15 @@ wfd_media_new (void)
 static void
 wfd_media_finalize (GObject *object)
 {
+  WfdMedia *self = WFD_MEDIA (object);
+
   g_debug ("WfdMedia: Finalize");
+
+  if (self->pipeline_bin)
+    {
+      gst_object_unref (self->pipeline_bin);
+      self->pipeline_bin = NULL;
+    }
 
   G_OBJECT_CLASS (wfd_media_parent_class)->finalize (object);
 }
@@ -55,4 +66,29 @@ static void
 wfd_media_init (WfdMedia *self)
 {
   gst_rtsp_media_set_stop_on_disconnect (GST_RTSP_MEDIA (self), TRUE);
+  self->pipeline_bin = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public helpers to attach / retrieve the pipeline bin               */
+/* ------------------------------------------------------------------ */
+
+void
+wfd_media_set_pipeline_bin (WfdMedia *self, GstBin *bin)
+{
+  g_return_if_fail (WFD_IS_MEDIA (self));
+
+  if (self->pipeline_bin)
+    gst_object_unref (self->pipeline_bin);
+
+  self->pipeline_bin = bin ? GST_BIN (gst_object_ref (bin)) : NULL;
+
+  g_debug ("WfdMedia: pipeline_bin set to %p", self->pipeline_bin);
+}
+
+GstBin *
+wfd_media_get_pipeline_bin (WfdMedia *self)
+{
+  g_return_val_if_fail (WFD_IS_MEDIA (self), NULL);
+  return self->pipeline_bin;
 }

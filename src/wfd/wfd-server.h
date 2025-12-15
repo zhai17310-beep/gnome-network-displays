@@ -17,4 +17,11 @@ gboolean wfd_server_lookup_encoders (WfdServer *self,
                                      GStrv     *missing_audio);
 void wfd_server_purge (WfdServer *self);
 
+/* Apply a new output resolution to the currently streaming media.
+ * Returns FALSE when there is no active media or the pipeline could
+ * not be updated. */
+gboolean wfd_server_set_resolution (WfdServer *self,
+                                    guint      width,
+                                    guint      height,
+                                    gdouble    refresh_rate);
 G_END_DECLS

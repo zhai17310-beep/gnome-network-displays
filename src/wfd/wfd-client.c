@@ -117,6 +117,9 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
 {
   gint i;
   WfdVideoCodec *codec = NULL;
+  const gchar *env_width = g_getenv ("ND_WIDTH");
+  const gchar *env_height = g_getenv ("ND_HEIGHT");
+  const gchar *env_frequency = g_getenv ("ND_FREQUENCY");
 
   for (i = 0; i < self->params->video_codecs->len; i++)
     {
@@ -136,38 +139,61 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
   if (codec)
     self->params->selected_codec = wfd_video_codec_ref (codec);
   else
-    g_warning ("No codec/resolution could be found, falling back to defaults!");
+    {
+      /* Should not happen: WfdParams guarantees at least the baseline
+       * codec. Bail out instead of dereferencing NULL below; the sink
+       * will fail to configure and the stream errors out cleanly. */
+      g_warning ("No codec/resolution could be found, cannot select a resolution!");
+      return;
+    }
 
-#if 0
-  /* The native resolution reported by some devices is just useless */
-  if (codec->native)
-    self->params->selected_resolution = wfd_resolution_copy (codec->native);
+  WfdResolution *resolution = NULL;
+  guint width = 0;
+  guint height = 0;
+  gdouble frequency = 0.0;
+
+  /* Check for resolution override from environment variables */
+  if (env_width && env_height && env_frequency)
+    {
+      width = (guint) g_ascii_strtoull (env_width, NULL, 10);
+      height = (guint) g_ascii_strtoull (env_height, NULL, 10);
+      frequency = g_ascii_strtod (env_frequency, NULL);
+    }
+
+  /* A non-zero override wins over the sink's native mode */
+  if (width > 0 && height > 0 && frequency > 0.0)
+    {
+      g_debug ("WfdClient: Using resolution override from environment: %ux%u@%.0f",
+               width, height, frequency);
+      resolution = wfd_resolution_new ();
+      resolution->width = width;
+      resolution->height = height;
+      resolution->refresh_rate = (guint) frequency;
+      resolution->interlaced = FALSE;
+    }
+  else if (codec->native)
+    {
+      g_debug ("WfdClient: Using native resolution.");
+      resolution = wfd_resolution_copy (codec->native);
+    }
   else
     {
-      /* Find a good resolution. */
-      g_autoptr(GList) resolutions = NULL;
-      GList *last;
+      g_debug ("WfdClient: No native resolution, using default FullHD resolution.");
+      resolution = wfd_resolution_new ();
+      resolution->width = 1920;
+      resolution->height = 1080;
+      resolution->refresh_rate = 30;
+      resolution->interlaced = FALSE;
+    }
 
-      resolutions = wfd_video_codec_get_resolutions (codec);
-      resolutions = g_list_sort (resolutions, compare_resolutions);
-      last = g_list_last (resolutions);
-      if (last)
-        self->params->selected_resolution = wfd_resolution_copy ((WfdResolution *) last->data);
-      else
-        {
-#endif
-  /* Create a standard full HD resolution if everything fails. */
-  g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
-  self->params->selected_resolution = wfd_resolution_new ();
-  self->params->selected_resolution->width = 1920;
-  self->params->selected_resolution->height = 1080;
-  self->params->selected_resolution->refresh_rate = 30;
-  self->params->selected_resolution->interlaced = FALSE;
-#if 0
-}
-}
-#endif
-  g_debug ("selected resolution %i, %i @%i", self->params->selected_resolution->width, self->params->selected_resolution->height, self->params->selected_resolution->refresh_rate);
+  /* Replace (not leak) any previously selected resolution */
+  g_clear_pointer (&self->params->selected_resolution, wfd_resolution_free);
+  self->params->selected_resolution = resolution;
+
+  g_debug ("WfdClient: Selected resolution %ux%u@%u",
+           self->params->selected_resolution->width,
+           self->params->selected_resolution->height,
+           self->params->selected_resolution->refresh_rate);
 
   /* We currently only support AAC with two channels  */
   for (i = 0; i < self->params->audio_codecs->len; i++)
