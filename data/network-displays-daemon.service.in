@@ -1,0 +1,13 @@
+[Unit]
+Description=GNOME Network Displays daemon for screencasting
+PartOf=gnome-session.target
+Requisite=gnome-session-initialized.target
+After=gnome-session-initialized.target
+
+[Service]
+BusName=org.gnome.NetworkDisplays.Manager
+ExecStart=@bindir@/network-displays-daemon
+Type=dbus
+
+[Install]
+WantedBy=gnome-session.target

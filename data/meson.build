@@ -1,6 +1,18 @@
 subdir('icons')
 
 if build_daemon
+  # Systemd user service
+  service_conf = configuration_data()
+  service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
+
+  configure_file(
+    input: 'network-displays-daemon.service.in',
+    output: 'network-displays-daemon.service',
+    configuration: service_conf,
+    install: true,
+    install_dir: get_option('prefix') / 'lib' / 'systemd' / 'user'
+  )
+
   client_desktop_file = i18n.merge_file(
     input: 'org.gnome.NetworkDisplays.Client.desktop.in',
     output: 'org.gnome.NetworkDisplays.Client.desktop',
