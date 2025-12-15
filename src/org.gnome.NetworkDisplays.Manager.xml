@@ -19,6 +19,7 @@
 
         Available properties:
 
+        * uuid         (s): Unique identifier for the sink
         * display-name (s): The name of the sink to display to the user
         * priority     (u): The priority of the sink, for de-duplication purposes
                             (a higher priority sink will be the preferred one)
@@ -42,18 +43,32 @@
         1: WiFi Display P2P,
         2: WiFi Display MICE,
         3: Chromecast,
+
+        * stream-unit-name (s): The systemd unit name of the active stream.
+                                Only present for sinks that are currently streaming.
+                                Used with StopStream to stop the stream.
     -->
-    <property name="Displays" type="aa{sv}" access="read" />
+    <property name="Displays" type="aa{sv}" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+
 
     <!--
         StartStream:
         @short_description: Connect and start streaming to a sink
 
         @sink_uuid: UUID of the sink to connect with
+        @width: Desired width (0 for auto)
+        @height: Desired height (0 for auto)
+        @frequency: Desired refresh rate (0 for auto)
         @stream_unit_name: Name of the resulting transient service
     -->
     <method name="StartStream">
       <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="width" type="u" direction="in" />
+      <arg name="height" type="u" direction="in" />
+      <arg name="frequency" type="d" direction="in" />
       <arg name="stream_unit_name" type="s" direction="out" />
     </method>
 
@@ -61,11 +76,78 @@
         StopStream:
         @short_description: Disconnect and start streaming to a sink
 
-        @uuid: UUID of the sink to disconnect with
+        @stream_unit_name: The systemd unit name of the stream to stop
     -->
     <method name="StopStream">
       <arg name="stream_unit_name" type="s" direction="in" />
     </method>
+
+    <!--
+        SetStreamResolution:
+        @short_description: Change the resolution of an active stream
+
+        @stream_unit_name: The systemd unit name of the stream
+        @width: The desired width in pixels
+        @height: The desired height in pixels
+        @frequency: The desired refresh rate in Hz
+        @success: Boolean indicating if the operation was successful
+    -->
+    <method name="SetStreamResolution">
+      <arg name="stream_unit_name" type="s" direction="in" />
+      <arg name="width" type="u" direction="in" />
+      <arg name="height" type="u" direction="in" />
+      <arg name="frequency" type="d" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
+        CcEnabled:
+        @short_description: Whether Chromecast (mDNS) discovery is enabled
+    -->
+    <property name="CcEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        WfdP2pEnabled:
+        @short_description: Whether Miracast Wi-Fi P2P (Wi-Fi Display) discovery is enabled
+    -->
+    <property name="WfdP2pEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        WfdMiceEnabled:
+        @short_description: Whether Miracast mDNS (MICE) discovery is enabled
+    -->
+    <property name="WfdMiceEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        HasProviders:
+        @short_description: Whether any network adapters are available for discovery
+
+        This property is true when at least one network adapter (Wi-Fi, Ethernet, etc.)
+        is available and can be used to discover displays. When false, the UI should
+        show a "No Network Adapter Found" message.
+    -->
+    <property name="HasProviders" type="b" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        Discovering:
+        @short_description: Whether active discovery (Wi-Fi P2P scanning) is enabled
+
+        When true, the Wi-Fi P2P provider actively scans for Miracast devices.
+        The UI should show a spinner when this is true to indicate scanning is in progress.
+        This is separate from protocol enable/disable - discovery can be paused while
+        keeping the protocol enabled.
+    -->
+    <property name="Discovering" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
 
   </interface>
 

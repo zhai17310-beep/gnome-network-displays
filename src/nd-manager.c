@@ -186,6 +186,9 @@ static gboolean
 handle_start_stream_cb (NdDBusManager         *dbus_manager,
                         GDBusMethodInvocation *invocation,
                         const gchar           *uuid,
+                        guint                  width,
+                        guint                  height,
+                        gdouble                frequency,
                         gpointer               user_data)
 {
   g_autoptr(GList) list = NULL;

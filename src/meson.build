@@ -72,33 +72,26 @@ endif
 gnome_nd_common_deps += wfd_server_deps
 gnome_nd_common_deps += cc_deps
 
-client_event_test = executable('test-client-event',
-  '../tests/test-client-event.c', 'nd-client-event.c',
-  include_directories: include_directories('.'),
-  dependencies: dependency('gio-2.0'),
-  build_by_default: false,
+gnome_nd_dbus_manager_sources = gnome.gdbus_codegen(
+  'nd-dbus-manager',
+  'org.gnome.NetworkDisplays.Manager.xml',
+  interface_prefix: 'org.gnome.NetworkDisplays.',
+  namespace: 'NdDBus'
 )
-test('client-event', client_event_test)
 
-mice_client_event_test = executable('test-mice-client-event',
-  '../tests/test-mice-client-event.c', 'nd-sink.c', 'nd-client-event.c',
-  enum_sources,
-  include_directories: include_directories('.'),
-  dependencies: gnome_nd_common_deps,
-  link_with: wfd_server,
-  build_by_default: false,
+gnome_nd_dbus_stream_sources = gnome.gdbus_codegen(
+  'nd-dbus-stream',
+  meson.current_source_dir() / 'org.gnome.NetworkDisplays.Stream.xml',
+  interface_prefix: 'org.gnome.NetworkDisplays.',
+  namespace: 'NdDBus'
 )
-test('mice-client-event', mice_client_event_test)
 
-p2p_client_event_test = executable('test-p2p-client-event',
-  '../tests/test-p2p-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-firewalld.c',
-  enum_sources,
-  include_directories: include_directories('.'),
-  dependencies: gnome_nd_common_deps,
-  link_with: wfd_server,
-  build_by_default: false,
+gnome_nd_dbus_stream_manager_sources = gnome.gdbus_codegen(
+  'nd-dbus-stream-manager',
+  meson.current_source_dir() / 'org.gnome.NetworkDisplays.StreamManager.xml',
+  interface_prefix: 'org.gnome.NetworkDisplays.',
+  namespace: 'NdDBus'
 )
-test('p2p-client-event', p2p_client_event_test)
 
 # Daemon sources and dependencies
 gnome_nd_daemon_sources = [
@@ -110,16 +103,13 @@ gnome_nd_daemon_sources = [
 
 gnome_nd_daemon_sources += gnome_nd_common_sources
 
-gnome_nd_daemon_sources += gnome.gdbus_codegen(
-  'nd-dbus-manager',
-  'org.gnome.NetworkDisplays.Manager.xml',
-  interface_prefix: 'org.gnome.NetworkDisplays.',
-  namespace: 'NdDBus'
-)
+gnome_nd_daemon_sources += gnome_nd_dbus_manager_sources
+gnome_nd_daemon_sources += gnome_nd_dbus_stream_sources
+gnome_nd_daemon_sources += gnome_nd_dbus_stream_manager_sources
 
 gnome_nd_daemon_sources += gnome.gdbus_codegen(
   'nd-dbus-systemd',
-  'org.freedesktop.systemd1.Manager.xml',
+  meson.current_source_dir() / 'org.freedesktop.systemd1.Manager.xml',
   interface_prefix: 'org.freedesktop.systemd1.Manager.',
   namespace: 'NdDBus'
 )
@@ -134,6 +124,7 @@ gnome_nd_stream_sources = [
 ]
 
 gnome_nd_stream_sources += gnome_nd_common_sources
+gnome_nd_stream_sources += gnome_nd_dbus_stream_sources
 
 gnome_nd_stream_deps = []
 gnome_nd_stream_deps += gnome_nd_common_deps
@@ -183,3 +174,31 @@ if build_app
   )
 endif
 
+# Unit tests
+client_event_test = executable('test-client-event',
+  '../tests/test-client-event.c', 'nd-client-event.c',
+  include_directories: include_directories('.'),
+  dependencies: dependency('gio-2.0'),
+  build_by_default: false,
+)
+test('client-event', client_event_test)
+
+mice_client_event_test = executable('test-mice-client-event',
+  '../tests/test-mice-client-event.c', 'nd-sink.c', 'nd-client-event.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  link_with: wfd_server,
+  build_by_default: false,
+)
+test('mice-client-event', mice_client_event_test)
+
+p2p_client_event_test = executable('test-p2p-client-event',
+  '../tests/test-p2p-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-firewalld.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  link_with: wfd_server,
+  build_by_default: false,
+)
+test('p2p-client-event', p2p_client_event_test)

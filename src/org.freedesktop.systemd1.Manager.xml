@@ -2,33 +2,61 @@
 "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
   <!--
-  Taken from Flatpak.
+  StartTransientUnit and JobRemoved taken from Flatpak.
   Copyright 2015 Red Hat, Inc.
   SPDX-License-Identifier: LGPL-2.1-or-later
   -->
- <interface name="org.freedesktop.systemd1.Manager">
-  <method name="StartTransientUnit">
-   <arg type="s" direction="in" name="name"/>
-   <arg type="s" direction="in" name="mode"/>
-   <arg type="a(sv)" direction="in" name="properties"/>
-   <arg type="a(sa(sv))" direction="in" name="aux"/>
-   <arg type="o" direction="out" name="job"/>
-  </method>
-  <signal name="JobRemoved">
-   <arg type="u" name="id"/>
-   <arg type="o" name="job"/>
-   <arg type="s" name="unit"/>
-   <arg type="s" name="result"/>
-  </signal>
   <!--
-  Taken from libsystemd-qt.
+  KillUnit taken from libsystemd-qt.
   Copyright 2014 Andrea Scarpino.
   SPDX-License-Identifier: LGPL-3.0
   -->
-  <method name="KillUnit">
-   <arg type="s" direction="in" name="name"/>
-   <arg type="s" direction="in" name="who"/>
-   <arg type="i" direction="in" name="signal"/>
-  </method>
- </interface>
+ <interface name="org.freedesktop.systemd1.Manager">
+    <method name="StartTransientUnit">
+      <arg name="name"       type="s"         direction="in"/>
+      <arg name="mode"       type="s"         direction="in"/>
+      <arg name="properties" type="a(sv)"     direction="in"/>
+      <arg name="aux"        type="a(sa(sv))" direction="in"/>
+      <arg name="job"        type="o"         direction="out"/>
+    </method>
+
+    <method name="GetUnit">
+      <arg name="name" type="s" direction="in"/>
+      <arg name="unit" type="o" direction="out"/>
+    </method>
+
+    <method name="KillUnit">
+      <arg name="name"   type="s" direction="in"/>
+      <arg name="who"    type="s" direction="in"/>
+      <arg name="signal" type="i" direction="in"/>
+    </method>
+
+    <method name="StopUnit">
+      <arg name="name" type="s" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+      <arg name="job"  type="o" direction="out"/>
+    </method>
+
+    <method name="ListUnits">
+      <arg name="units" type="a(ssssssouso)" direction="out"/>
+    </method>
+
+    <method name="ListUnitsByPatterns">
+      <arg name="states"   type="as"            direction="in"/>
+      <arg name="patterns" type="as"            direction="in"/>
+      <arg name="units"    type="a(ssssssouso)" direction="out"/>
+    </method>
+
+    <!-- systemd only emits unit PropertiesChanged (e.g. ActiveState) to
+         clients that have called Subscribe() on the Manager. -->
+    <method name="Subscribe"/>
+
+    <signal name="JobRemoved">
+      <arg name="id"     type="u"/>
+      <arg name="job"    type="o"/>
+      <arg name="unit"   type="s"/>
+      <arg name="result" type="s"/>
+    </signal>
+
+  </interface>
 </node>
