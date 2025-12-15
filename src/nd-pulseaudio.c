@@ -138,6 +138,8 @@ on_pa_null_module_loaded (pa_context *c,
 {
   NdPulseaudio *self = ND_PULSEAUDIO (userdata);
 
+  pa_threaded_mainloop_signal (self->mainloop, 0);
+
   if (idx == PA_INVALID_INDEX)
     {
       g_debug ("NdPulseaudio: Module load failed!");
@@ -162,6 +164,8 @@ on_pa_nd_sink_got_info (pa_context         *c,
                         void               *userdata)
 {
   NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  pa_threaded_mainloop_signal (self->mainloop, 0);
 
   /* eol is negative for error, and 1 for end of list (with NULL sink info then) */
 
@@ -220,6 +224,10 @@ on_pa_nd_sink_got_info (pa_context         *c,
 static void
 nd_pulseaudio_unload_module_cb (pa_context *c, int success, void *userdata)
 {
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  pa_threaded_mainloop_signal (self->mainloop, 0);
+
   if (success)
     g_info ("NdPulseaudio: Module unloaded");
   else
@@ -231,22 +239,40 @@ nd_pulseaudio_unload (NdPulseaudio *self)
 {
   g_debug ("NdPulseaudio: Unloading module");
 
+  pa_threaded_mainloop_lock (self->mainloop);
+
   if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
-    return;
-  while (pa_context_get_state (self->context) != PA_CONTEXT_READY)
+    {
+      pa_threaded_mainloop_unlock (self->mainloop);
+      return;
+    }
+
+  while (PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)) &&
+         pa_context_get_state (self->context) != PA_CONTEXT_READY)
     pa_threaded_mainloop_wait (self->mainloop);
+
+  if (pa_context_get_state (self->context) != PA_CONTEXT_READY)
+    {
+      pa_threaded_mainloop_unlock (self->mainloop);
+      return;
+    }
+
   pa_operation *operation = pa_context_unload_module (self->context,
                                                       self->null_module_idx,
                                                       nd_pulseaudio_unload_module_cb,
-                                                      NULL);
+                                                      self);
   if (!operation)
     {
       g_warning ("NdPulseaudio: Error unloading module operation");
+      pa_threaded_mainloop_unlock (self->mainloop);
       return;
     }
+
   while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
     pa_threaded_mainloop_wait (self->mainloop);
+
   pa_operation_unref (operation);
+  pa_threaded_mainloop_unlock (self->mainloop);
 }
 
 static void
@@ -254,6 +280,9 @@ nd_pulseaudio_state_cb (pa_context *context,
                         void       *user_data)
 {
   NdPulseaudio *self = ND_PULSEAUDIO (user_data);
+
+  /* nd_pulseaudio_unload() waits for the context to settle. */
+  pa_threaded_mainloop_signal (self->mainloop, 0);
 
   switch (pa_context_get_state (context))
     {
@@ -309,7 +338,6 @@ nd_pulseaudio_async_initable_init_async (GAsyncInitable     *initable,
   gint res;
 
   self->mainloop = pa_threaded_mainloop_new ();
-  pa_threaded_mainloop_start (self->mainloop);
   self->mainloop_api = pa_threaded_mainloop_get_api (self->mainloop);
 
   proplist = pa_proplist_new ();
@@ -328,10 +356,22 @@ nd_pulseaudio_async_initable_init_async (GAsyncInitable     *initable,
                                  nd_pulseaudio_state_cb,
                                  self);
 
-  res = pa_context_connect (self->context, NULL, (pa_context_flags_t) PA_CONTEXT_NOFLAGS, NULL);
+  /* Start the mainloop AFTER creating the context but BEFORE connecting.
+   * This ensures we don't miss any state callbacks. */
+  pa_threaded_mainloop_start (self->mainloop);
+
+  /* Lock the mainloop before calling pa_context_connect */
+  pa_threaded_mainloop_lock (self->mainloop);
+
+  /* Never autospawn a PulseAudio daemon: on a PipeWire system there is nothing
+   * to spawn, and libpulse's autospawn retry path can abort (assertion
+   * 'c->defer_event == e' in socket-client.c). Fail cleanly instead when the
+   * server is unreachable. */
+  res = pa_context_connect (self->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL);
   if (res < 0)
     {
-      g_debug ("NdPulseaudio: Error querying sink info");
+      pa_threaded_mainloop_unlock (self->mainloop);
+      g_debug ("NdPulseaudio: Error connecting to PA");
       if (self->init_task)
         {
           g_task_return_new_error (self->init_task,
@@ -344,7 +384,8 @@ nd_pulseaudio_async_initable_init_async (GAsyncInitable     *initable,
       return;
     }
 
-  /* Wait for us to be connected. */
+  pa_threaded_mainloop_unlock (self->mainloop);
+  /* Wait for us to be connected (via async callback). */
 }
 
 static gboolean
@@ -370,6 +411,14 @@ nd_pulseaudio_finalize (GObject *object)
 {
   NdPulseaudio *self = (NdPulseaudio *) object;
 
+  /* Lock the mainloop FIRST so that no PA thread callbacks can race
+   * against us while we tear down shared state (init_task, operation,
+   * context).  Without this lock the PA thread can fire callbacks
+   * such as on_pa_null_module_loaded between our clearing of
+   * init_task and the context disconnect, causing heap corruption. */
+  if (self->mainloop)
+    pa_threaded_mainloop_lock (self->mainloop);
+
   if (self->init_task)
     {
       g_task_return_new_error (self->init_task,
@@ -382,12 +431,26 @@ nd_pulseaudio_finalize (GObject *object)
   if (self->operation)
     pa_operation_cancel (self->operation);
   g_clear_pointer (&self->operation, pa_operation_unref);
+
   if (self->context)
-    pa_context_disconnect (self->context);
+    {
+      /* Clear the state callback before disconnecting so that
+       * pa_context_set_state does not re-enter our callback on a
+       * half-destroyed object. */
+      pa_context_set_state_callback (self->context, NULL, NULL);
+      pa_context_disconnect (self->context);
+    }
   g_clear_pointer (&self->context, pa_context_unref);
+
   self->mainloop_api = NULL;
-  pa_threaded_mainloop_stop (self->mainloop);
-  g_clear_pointer (&self->mainloop, pa_threaded_mainloop_free);
+
+  if (self->mainloop)
+    {
+      pa_threaded_mainloop_unlock (self->mainloop);
+      pa_threaded_mainloop_stop (self->mainloop);
+      g_clear_pointer (&self->mainloop, pa_threaded_mainloop_free);
+    }
+
   g_clear_pointer (&self->name, g_free);
   g_clear_pointer (&self->uuid, g_free);
 
@@ -428,6 +491,7 @@ GstElement *
 nd_pulseaudio_get_source (NdPulseaudio *self)
 {
   g_autoptr(GstElement) src = NULL;
+  const gchar *server;
 
   g_debug ("NdPulseaudio: Get source");
 
@@ -437,14 +501,19 @@ nd_pulseaudio_get_source (NdPulseaudio *self)
   g_autofree gchar *element_name = g_strdup_printf ("pulseaudio-source-%s", self->uuid);
   src = gst_element_factory_make ("pulsesrc", element_name);
 
+  /* Lock mainloop before calling pa_context_get_server */
+  pa_threaded_mainloop_lock (self->mainloop);
+  server = pa_context_get_server (self->context);
   g_autofree gchar *device_name = g_strdup_printf (ND_PA_SINK "_%.8s.monitor", self->uuid);
   g_autofree gchar *client_name = g_strdup_printf ("GNOME Network Displays Audio Grabber for %s", self->name);
   g_object_set (src,
                 "device", device_name,
                 "client-name", client_name,
                 "do-timestamp", TRUE,
-                "server", pa_context_get_server (self->context),
+                "server", server,
                 NULL);
+
+  pa_threaded_mainloop_unlock (self->mainloop);
 
   return g_steal_pointer (&src);
 }
