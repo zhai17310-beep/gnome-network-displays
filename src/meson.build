@@ -153,9 +153,6 @@ gnome_nd_client_deps += gnome_nd_common_deps
 # App sources and dependencies
 gnome_nd_app_sources = [
   'app/main.c',
-  'app/nd-codec-install.c',
-  'app/nd-sink-list-model.c',
-  'app/nd-sink-row.c',
   'app/nd-window.c',
 ]
 
