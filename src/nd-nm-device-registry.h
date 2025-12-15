@@ -26,5 +26,8 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdNMDeviceRegistry, nd_nm_device_registry, ND, NM_DEVICE_REGISTRY, GObject)
 
 NdNMDeviceRegistry * nd_nm_device_registry_new (NdMetaProvider * meta_provider);
+void nd_nm_device_registry_set_wfd_p2p_discover (NdNMDeviceRegistry *registry,
+                                                 gboolean            discover);
+
 
 G_END_DECLS

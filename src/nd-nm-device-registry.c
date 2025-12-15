@@ -36,16 +36,24 @@ struct _NdNMDeviceRegistry
 
   GCancellable   *cancellable;
   NMClient       *nm_client;
+  gboolean        wfd_p2p_discover;    /* Enable P2P discovery */
+  gboolean        wfd_p2p_discovering; /* Is P2P discovery currently searching - used for spinner indication */
 };
 
 enum {
   PROP_META_PROVIDER = 1,
+  PROP_WFD_P2P_DISCOVERING,
   PROP_LAST,
 };
 
 G_DEFINE_TYPE (NdNMDeviceRegistry, nd_nm_device_registry, G_TYPE_OBJECT)
 
 static GParamSpec * props[PROP_LAST] = { NULL, };
+
+static void nd_nm_device_registry_update_wfd_p2p_discovering (NdNMDeviceRegistry *registry);
+static void on_wfd_p2p_provider_discovering_changed (NdNMDeviceRegistry *registry,
+                                                     GParamSpec         *pspec,
+                                                     NdWFDP2PProvider   *provider);
 
 static void
 add_p2p_provider (NdNMDeviceRegistry *registry, NMDevice *device)
@@ -69,9 +77,57 @@ add_p2p_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 
   NdWFDP2PProvider *wfd_p2p_provider = nd_wfd_p2p_provider_new (registry->nm_client, device);
 
+  /* Set discover state based on registry's current state */
+  g_object_set (wfd_p2p_provider, "discover", registry->wfd_p2p_discover, NULL);
+
   g_ptr_array_add (registry->providers, g_object_ref (wfd_p2p_provider));
   nd_meta_provider_add_provider (registry->meta_provider,
                                  ND_PROVIDER (wfd_p2p_provider));
+
+  /* Listen for discovering changes */
+  g_signal_connect_object (wfd_p2p_provider,
+                           "notify::discovering",
+                           G_CALLBACK (on_wfd_p2p_provider_discovering_changed),
+                           registry,
+                           G_CONNECT_SWAPPED);
+}
+
+/* Check if any WFD P2P provider is currently discovering */
+static void
+nd_nm_device_registry_update_wfd_p2p_discovering (NdNMDeviceRegistry *registry)
+{
+  gboolean any_discovering = FALSE;
+
+  for (guint i = 0; i < registry->providers->len; i++)
+    {
+      NdProvider *provider = g_ptr_array_index (registry->providers, i);
+      if (!ND_IS_WFD_P2P_PROVIDER (provider))
+        continue;
+
+      gboolean discovering = FALSE;
+      g_object_get (provider, "discovering", &discovering, NULL);
+      if (discovering)
+        {
+          any_discovering = TRUE;
+          break;
+        }
+    }
+
+  if (registry->wfd_p2p_discovering != any_discovering)
+    {
+      registry->wfd_p2p_discovering = any_discovering;
+      g_debug ("NdNMDeviceRegistry: WFD P2P discovering changed to %s",
+               any_discovering ? "TRUE" : "FALSE");
+      g_object_notify (G_OBJECT (registry), "wfd-p2p-discovering");
+    }
+}
+
+static void
+on_wfd_p2p_provider_discovering_changed (NdNMDeviceRegistry *registry,
+                                         GParamSpec         *pspec,
+                                         NdWFDP2PProvider   *provider)
+{
+  nd_nm_device_registry_update_wfd_p2p_discovering (registry);
 }
 
 static void
@@ -405,6 +461,10 @@ nd_nm_device_registry_get_property (GObject    *object,
       g_value_set_object (value, registry->meta_provider);
       break;
 
+    case PROP_WFD_P2P_DISCOVERING:
+      g_value_set_boolean (value, registry->wfd_p2p_discovering);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -524,6 +584,12 @@ nd_nm_device_registry_class_init (NdNMDeviceRegistryClass *klass)
                          ND_TYPE_META_PROVIDER,
                          G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+  props[PROP_WFD_P2P_DISCOVERING] =
+    g_param_spec_boolean ("wfd-p2p-discovering", "WfdP2pDiscovering",
+                          "Whether any WFD P2P provider is currently discovering.",
+                          FALSE,
+                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (object_class, PROP_LAST, props);
 }
 
@@ -531,6 +597,8 @@ static void
 nd_nm_device_registry_init (NdNMDeviceRegistry *registry)
 {
   registry->providers = g_ptr_array_new_with_free_func (g_object_unref);
+
+  registry->wfd_p2p_discover = FALSE; /* Discovery disabled by default - client enables */
 }
 
 NdNMDeviceRegistry *
