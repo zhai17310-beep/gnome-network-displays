@@ -135,7 +135,9 @@ nd_manager_start_transient_unit (NdManager   *manager,
   GVariant *properties;
   GVariant *aux;
 
-  properties = build_properties (uuid, uri, display_name);
+  /* No address/protocol/resolution plumbing at this call site yet: NULL/0 keep
+   * the corresponding ND_* variables at their empty/auto defaults. */
+  properties = build_properties (uuid, uri, display_name, NULL, NULL, 0, 0, 0, 0.0);
   aux = build_aux ();
 
   nd_dbus_org_freedesktop_systemd1_manager_call_start_transient_unit_sync (
