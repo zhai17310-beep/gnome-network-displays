@@ -63,7 +63,10 @@ nd_meta_sink_notify_sink_cb (NdMetaSink *meta_sink, GParamSpec *pspec, NdSink *s
 {
   /* Propage the cb if this MetaSink also has a property of the same name */
   if (g_object_class_find_property (G_OBJECT_GET_CLASS (meta_sink), pspec->name))
-    g_object_notify (G_OBJECT (meta_sink), pspec->name);
+    {
+      g_debug ("MetaSink: propagating notify::%s from current_sink to meta_sink", pspec->name);
+      g_object_notify (G_OBJECT (meta_sink), pspec->name);
+    }
 }
 
 static void
@@ -102,11 +105,16 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
 
   if (best_sink)
     {
+      gchar *sink_name = NULL;
+      g_object_get (best_sink, "display-name", &sink_name, NULL);
       meta_sink->current_sink = g_object_ref (best_sink);
       g_signal_connect_object (meta_sink->current_sink,
                                "notify", (GCallback) nd_meta_sink_notify_sink_cb,
                                meta_sink, G_CONNECT_SWAPPED);
-      g_debug ("MetaSink: Priority sink updated. Priority: %i", best_priority);
+      g_debug ("MetaSink: Priority sink updated. Priority: %i, sink: %s (%s)",
+               best_priority, sink_name ? sink_name : "(null)",
+               G_OBJECT_TYPE_NAME (best_sink));
+      g_free (sink_name);
     }
   else
     g_debug ("MetaSink: No usable sink is left, object has become invalid.");
@@ -246,6 +254,7 @@ nd_meta_sink_finalize (GObject *object)
     g_signal_handlers_disconnect_by_data (meta_sink->current_sink, meta_sink);
   g_clear_object (&meta_sink->current_sink);
 
+  g_clear_pointer (&meta_sink->uuid, g_free);
   G_OBJECT_CLASS (nd_meta_sink_parent_class)->finalize (object);
 }
 
@@ -433,6 +442,10 @@ nd_meta_sink_matches_sink (NdMetaSink *meta_sink,
 
   g_return_val_if_fail (needles, FALSE);
 
+  g_debug ("MetaSink: checking match for sink with %u needles", needles->len);
+  for (guint k = 0; k < needles->len; k++)
+    g_debug ("MetaSink:   needle[%u] = '%s'", k, (const char *) g_ptr_array_index (needles, k));
+
   for (gint i = 0; i < meta_sink->sinks->len; i++)
     {
       g_autoptr(GPtrArray) sub_matches = NULL;
@@ -441,13 +454,22 @@ nd_meta_sink_matches_sink (NdMetaSink *meta_sink,
                     "matches", &sub_matches,
                     NULL);
 
+      g_debug ("MetaSink: meta_sink[%d] has %u sub_matches", i, sub_matches ? sub_matches->len : 0);
+      if (sub_matches)
+        for (guint m = 0; m < sub_matches->len; m++)
+          g_debug ("MetaSink:   sub_match[%u] = '%s'", m, (const char *) g_ptr_array_index (sub_matches, m));
+
       for (gint j = 0; j < needles->len; j++)
         if (g_ptr_array_find_with_equal_func (sub_matches,
                                               g_ptr_array_index (needles, j),
                                               g_str_equal, NULL))
-          return TRUE;
+          {
+            g_debug ("MetaSink: MATCH found for '%s'", (const char *) g_ptr_array_index (needles, j));
+            return TRUE;
+          }
     }
 
+  g_debug ("MetaSink: no match found");
   return FALSE;
 }
 

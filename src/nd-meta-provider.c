@@ -54,11 +54,18 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   g_autoptr(GPtrArray) sink_matches = NULL;
   g_autoptr(GPtrArray) meta_sinks = NULL;
   NdMetaSink *meta_sink;
+  gchar *sink_name = NULL;
 
-  g_debug ("NdMetaProvider: Provider sink added cb");
+  g_object_get (sink, "display-name", &sink_name, NULL);
+  g_debug ("NdMetaProvider: Provider sink added cb for '%s' (%s)",
+           sink_name ? sink_name : "(null)", G_OBJECT_TYPE_NAME (sink));
+  g_free (sink_name);
 
   g_object_get (sink, "matches", &sink_matches, NULL);
   g_assert (sink_matches != NULL);
+
+  g_debug ("NdMetaProvider: Sink has %u matches, checking against %u existing meta_sinks",
+           sink_matches->len, meta_provider->sinks->len);
 
   meta_sinks = g_ptr_array_new ();
 
@@ -72,6 +79,7 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   if (meta_sinks->len > 0)
     {
       meta_sink = g_ptr_array_remove_index (meta_sinks, 0);
+      g_debug ("NdMetaProvider: Found matching meta_sink, merging sink into it");
 
       while (meta_sinks->len > 0)
         {
@@ -344,6 +352,9 @@ nd_meta_provider_remove_provider (NdMetaProvider *meta_provider,
   GList *item;
 
   g_assert (provider);
+
+  /* Stop discovery before removing */
+  g_object_set (provider, "discover", FALSE, NULL);
 
   g_signal_handlers_disconnect_by_data (provider, meta_provider);
 
