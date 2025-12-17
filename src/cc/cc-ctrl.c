@@ -542,8 +542,10 @@ cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
   if (ctrl->state == CC_CTRL_STATE_ERROR)
     return;
 
-  ctrl->closure->end_stream (ctrl->closure->userdata, error);
+  /* Set state BEFORE calling callback to prevent recursion if the callback
+   * triggers cc_ctrl_finish which would call cc_ctrl_send_disconnect */
   ctrl->state = CC_CTRL_STATE_ERROR;
+  ctrl->closure->end_stream (ctrl->closure->userdata, error);
 }
 
 void
@@ -613,23 +615,28 @@ cc_ctrl_connection_init (CcCtrl *ctrl, gchar *remote_address)
 void
 cc_ctrl_finish (CcCtrl *ctrl)
 {
-  if (ctrl->state == CC_CTRL_STATE_DISCONNECTED || ctrl->state == CC_CTRL_STATE_ERROR)
+  if (ctrl->state == CC_CTRL_STATE_DISCONNECTED)
     return;
 
   g_debug ("CcCtrl: Finishing");
 
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
 
-  /* close app if open */
-  if (ctrl->state >= CC_CTRL_STATE_APP_OPEN)
+  /* On a clean teardown, gracefully close the app and the virtual connection
+   * over the still-live connection. On the ERROR path the connection is already
+   * dead, so skip those sends — but still tear the transport down and reset the
+   * state below, so the CcCtrl (which the sink reuses across streams) is
+   * connectable again rather than stuck in ERROR. */
+  if (ctrl->state != CC_CTRL_STATE_ERROR)
     {
-      if (!cc_ctrl_send_close_app (ctrl, ctrl->session_id))
+      if (ctrl->state >= CC_CTRL_STATE_APP_OPEN &&
+          !cc_ctrl_send_close_app (ctrl, ctrl->session_id))
         g_warning ("CcCtrl: Error closing app");
-      g_clear_pointer (&ctrl->session_id, g_free);
+
+      cc_ctrl_send_disconnect (ctrl, CC_DEFAULT_RECEIVER_ID);
     }
 
-  /* close the virtual connection */
-  cc_ctrl_send_disconnect (ctrl, CC_DEFAULT_RECEIVER_ID);
+  g_clear_pointer (&ctrl->session_id, g_free);
 
   g_cancellable_cancel (ctrl->cancellable);
   g_clear_object (&ctrl->cancellable);
