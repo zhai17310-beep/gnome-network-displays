@@ -50,6 +50,7 @@ enum {
 
 static void nd_wfd_mice_provider_provider_iface_init (NdProviderIface *iface);
 static GList * nd_wfd_mice_provider_provider_get_sinks (NdProvider *provider);
+static void nd_wfd_mice_provider_dispose (GObject *object);
 
 G_DEFINE_TYPE_EXTENDED (NdWFDMiceProvider, nd_wfd_mice_provider, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_PROVIDER,
@@ -110,6 +111,25 @@ nd_wfd_mice_provider_set_property (GObject      *object,
 
 
 static void
+nd_wfd_mice_provider_dispose (GObject *object)
+{
+  NdWFDMiceProvider *provider = ND_WFD_MICE_PROVIDER (object);
+
+  /* Stop and release the signalling server to free the socket */
+  if (provider->signalling_server)
+    {
+      g_socket_service_stop (provider->signalling_server);
+      g_socket_listener_close (G_SOCKET_LISTENER (provider->signalling_server));
+      g_clear_object (&provider->signalling_server);
+    }
+
+  g_clear_object (&provider->browser);
+  g_clear_object (&provider->avahi_client);
+
+  G_OBJECT_CLASS (nd_wfd_mice_provider_parent_class)->dispose (object);
+}
+
+static void
 nd_wfd_mice_provider_finalize (GObject *object)
 {
   NdWFDMiceProvider *provider = ND_WFD_MICE_PROVIDER (object);
@@ -130,9 +150,6 @@ nd_wfd_mice_provider_finalize (GObject *object)
     }
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
-  g_clear_object (&provider->avahi_client);
-  g_clear_object (&provider->browser);
-  g_clear_object (&provider->signalling_server);
 
   G_OBJECT_CLASS (nd_wfd_mice_provider_parent_class)->finalize (object);
 }
@@ -144,6 +161,7 @@ nd_wfd_mice_provider_class_init (NdWFDMiceProviderClass *klass)
 
   object_class->get_property = nd_wfd_mice_provider_get_property;
   object_class->set_property = nd_wfd_mice_provider_set_property;
+  object_class->dispose = nd_wfd_mice_provider_dispose;
   object_class->finalize = nd_wfd_mice_provider_finalize;
 
   props[PROP_CLIENT] =

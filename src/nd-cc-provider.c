@@ -49,6 +49,7 @@ enum {
 
 static void nd_cc_provider_provider_iface_init (NdProviderIface *iface);
 static GList *nd_cc_provider_provider_get_sinks (NdProvider *provider);
+static void nd_cc_provider_dispose (GObject *object);
 
 G_DEFINE_TYPE_EXTENDED (NdCCProvider, nd_cc_provider, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_PROVIDER,
@@ -109,6 +110,18 @@ nd_cc_provider_set_property (GObject      *object,
 }
 
 static void
+nd_cc_provider_dispose (GObject *object)
+{
+  NdCCProvider *provider = ND_CC_PROVIDER (object);
+
+  g_clear_object (&provider->browser);
+  g_clear_object (&provider->avahi_client);
+  g_clear_object (&provider->signalling_client);
+
+  G_OBJECT_CLASS (nd_cc_provider_parent_class)->dispose (object);
+}
+
+static void
 nd_cc_provider_finalize (GObject *object)
 {
   NdCCProvider *provider = ND_CC_PROVIDER (object);
@@ -130,10 +143,6 @@ nd_cc_provider_finalize (GObject *object)
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
 
-  g_clear_object (&provider->avahi_client);
-  g_clear_object (&provider->browser);
-  g_clear_object (&provider->signalling_client);
-
   G_OBJECT_CLASS (nd_cc_provider_parent_class)->finalize (object);
 }
 
@@ -144,6 +153,7 @@ nd_cc_provider_class_init (NdCCProviderClass *klass)
 
   object_class->get_property = nd_cc_provider_get_property;
   object_class->set_property = nd_cc_provider_set_property;
+  object_class->dispose = nd_cc_provider_dispose;
   object_class->finalize = nd_cc_provider_finalize;
 
   props[PROP_CLIENT] =
