@@ -28,25 +28,6 @@ static void cc_ctrl_close_connection (CcCtrl *ctrl,
 /* SEND HELPER FUNCTIONS */
 
 static gboolean
-cc_ctrl_send_auth (CcCtrl *ctrl)
-{
-  if (!cc_comm_send_request (&ctrl->comm,
-                             CC_DEFAULT_RECEIVER_ID,
-                             CC_MESSAGE_TYPE_AUTH,
-                             NULL))
-    {
-      GError *error_ = g_error_new (CC_ERROR,
-                                    CC_ERROR_MESSAGE_SEND_FAILED,
-                                    "Failed to send the auth message");
-      g_warning ("CcCtrl: %s", error_->message);
-      cc_ctrl_close_connection (ctrl, error_);
-      return FALSE;
-    }
-
-  return TRUE;
-}
-
-static gboolean
 cc_ctrl_send_connect (CcCtrl *ctrl, gchar *destination_id)
 {
 #ifdef __aarch64__
@@ -69,6 +50,7 @@ cc_ctrl_send_connect (CcCtrl *ctrl, gchar *destination_id)
       NULL),
     NULL);
 
+  g_debug ("CcCtrl: Sending CONNECT to %s", destination_id);
   if (!cc_comm_send_request (&ctrl->comm,
                              destination_id,
                              CC_MESSAGE_TYPE_CONNECT,
@@ -88,6 +70,7 @@ cc_ctrl_send_connect (CcCtrl *ctrl, gchar *destination_id)
 static gboolean
 cc_ctrl_send_disconnect (CcCtrl *ctrl, gchar *destination_id)
 {
+  g_debug ("CcCtrl: Sending DISCONNECT to %s", destination_id);
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "CLOSE",
     NULL);
@@ -109,8 +92,41 @@ cc_ctrl_send_disconnect (CcCtrl *ctrl, gchar *destination_id)
 }
 
 static gboolean
+cc_ctrl_send_ping (CcCtrl *ctrl)
+{
+  /* Don't send if connection is already in error state */
+  if (ctrl->state == CC_CTRL_STATE_ERROR || ctrl->state == CC_CTRL_STATE_DISCONNECTED)
+    {
+      g_debug ("CcCtrl: Skipping PING, connection state=%d", ctrl->state);
+      return G_SOURCE_REMOVE;
+    }
+
+  g_debug ("CcCtrl: Sending PING");
+  gchar *json = cc_json_helper_build_string (
+    "type", CC_JSON_TYPE_STRING, "PING",
+    "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
+    NULL);
+
+  if (!cc_comm_send_request (&ctrl->comm,
+                             CC_DEFAULT_RECEIVER_ID,
+                             CC_MESSAGE_TYPE_PING,
+                             json))
+    {
+      GError *error_ = g_error_new (CC_ERROR,
+                                    CC_ERROR_MESSAGE_SEND_FAILED,
+                                    "Connection lost (ping failed)");
+      g_debug ("CcCtrl: %s", error_->message);
+      cc_ctrl_close_connection (ctrl, error_);
+      return G_SOURCE_REMOVE;
+    }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
 cc_ctrl_send_get_status (CcCtrl *ctrl, gchar *destination_id)
 {
+  g_debug ("CcCtrl: Sending GET_STATUS to %s", destination_id);
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "GET_STATUS",
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
@@ -129,12 +145,17 @@ cc_ctrl_send_get_status (CcCtrl *ctrl, gchar *destination_id)
       return FALSE;
     }
 
+  /* keeps the connection alive */
+  ctrl->ping_timeout_handle = g_timeout_add_seconds (5, G_SOURCE_FUNC (cc_ctrl_send_ping), ctrl);
+
   return TRUE;
 }
 
 static gboolean
 cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *appId)
 {
+  g_debug ("CcCtrl: Sending GET_APP_AVAILABILITY for %s to %s", appId, destination_id);
+
   GArray *appIds = g_array_new (FALSE, FALSE, sizeof (gchar *));
 
   g_array_append_val (appIds, appId);
@@ -164,6 +185,7 @@ cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *a
 static gboolean
 cc_ctrl_send_launch_app (CcCtrl *ctrl, gchar *appId)
 {
+  g_debug ("CcCtrl: Sending LAUNCH for app %s", appId);
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "LAUNCH",
     "launguage", CC_JSON_TYPE_STRING, "en-US",
@@ -190,6 +212,7 @@ cc_ctrl_send_launch_app (CcCtrl *ctrl, gchar *appId)
 static gboolean
 cc_ctrl_send_close_app (CcCtrl *ctrl, gchar *sessionId)
 {
+  g_debug ("CcCtrl: Sending STOP for session %s", sessionId);
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "STOP",
     "sessionId", CC_JSON_TYPE_STRING, sessionId,
@@ -220,6 +243,8 @@ cc_ctrl_send_load (CcCtrl *ctrl, gchar *sessionId)
 
   g_object_get (ctrl->http_server, "port", &port, NULL);
   factory = (CcMediaFactory *) ctrl->http_server;
+
+  g_debug ("CcCtrl: Sending LOAD to session %s, port %u", sessionId, port);
 
   GArray *tracks = g_array_new (FALSE, FALSE, sizeof (JsonNode *));
   JsonNode *track_node = cc_json_helper_build_node (
@@ -259,36 +284,13 @@ cc_ctrl_send_load (CcCtrl *ctrl, gchar *sessionId)
   return TRUE;
 }
 
-static gboolean
-cc_ctrl_send_ping (CcCtrl *ctrl)
-{
-  g_debug ("CcCtrl: Sending PING");
-  gchar *json = cc_json_helper_build_string (
-    "type", CC_JSON_TYPE_STRING, "PING",
-    "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
-    NULL);
-
-  if (!cc_comm_send_request (&ctrl->comm,
-                             CC_DEFAULT_RECEIVER_ID,
-                             CC_MESSAGE_TYPE_PING,
-                             json))
-    {
-      GError *error_ = g_error_new (CC_ERROR,
-                                    CC_ERROR_MESSAGE_SEND_FAILED,
-                                    "Failed to send ping message");
-      g_warning ("CcCtrl: %s", error_->message);
-      cc_ctrl_close_connection (ctrl, error_);
-      return G_SOURCE_REMOVE;
-    }
-
-  return G_SOURCE_CONTINUE;
-}
-
 /* */
 
 static gboolean
 cc_ctrl_app_init (CcCtrl *ctrl, GError **error)
 {
+  g_debug ("CcCtrl: Initializing app connection for session %s", ctrl->session_id);
+
   /* a new virtual connection for the app */
   if (!cc_ctrl_send_connect (ctrl, ctrl->session_id))
     return FALSE;
@@ -540,11 +542,21 @@ cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
 {
   /* avoid multiple calls */
   if (ctrl->state == CC_CTRL_STATE_ERROR)
-    return;
+    {
+      g_debug ("CcCtrl: close_connection called but already in ERROR state");
+      return;
+    }
+
+  g_debug ("CcCtrl: Closing connection, error=%s",
+           error ? error->message : "none");
 
   /* Set state BEFORE calling callback to prevent recursion if the callback
    * triggers cc_ctrl_finish which would call cc_ctrl_send_disconnect */
   ctrl->state = CC_CTRL_STATE_ERROR;
+
+  /* Stop the ping timer to prevent sending on a dead connection */
+  g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
+
   ctrl->closure->end_stream (ctrl->closure->userdata, error);
 }
 
@@ -561,17 +573,15 @@ cc_ctrl_handshake_completed (gpointer userdata)
 {
   CcCtrl *ctrl = (CcCtrl *) userdata;
 
-  if (!cc_ctrl_send_auth (ctrl))
-    return;
+  g_debug ("CcCtrl: TLS handshake completed");
 
+  /* No AUTH: many third-party Cast devices don't implement the deviceauth
+   * namespace and close the connection on an AUTH challenge. */
   if (!cc_ctrl_send_connect (ctrl, CC_DEFAULT_RECEIVER_ID))
     return;
 
   /* since all network write calls are synchronous */
   ctrl->state = CC_CTRL_STATE_CONNECTED;
-
-  /* keeps the connection alive */
-  ctrl->ping_timeout_handle = g_timeout_add_seconds (5, G_SOURCE_FUNC (cc_ctrl_send_ping), ctrl);
 
   /* we can skip some message interchange if the mirroring app is already up */
   if (!cc_ctrl_send_get_status (ctrl, CC_DEFAULT_RECEIVER_ID))
@@ -595,6 +605,8 @@ gboolean
 cc_ctrl_connection_init (CcCtrl *ctrl, gchar *remote_address)
 {
   g_autoptr(GError) error = NULL;
+
+  g_debug ("CcCtrl: Initializing connection to %s", remote_address);
 
   assert (ctrl->state == CC_CTRL_STATE_DISCONNECTED);
 

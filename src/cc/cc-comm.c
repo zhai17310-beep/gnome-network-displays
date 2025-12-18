@@ -123,7 +123,16 @@ on_read_bytes (GPollableInputStream *istream, CcComm *comm)
       while (io_bytes > 0 && (message_size -= io_bytes) > 0);
     }
   else
-    return FALSE;
+    {
+      /* io_bytes == 0 means EOF (connection closed), other values indicate error */
+      if (io_bytes == 0)
+        g_debug ("CcComm: Connection closed by remote (EOF on header read)");
+      else if (err)
+        g_debug ("CcComm: Header read error: %s (io_bytes=%d)", err->message, io_bytes);
+      else
+        g_debug ("CcComm: Header read returned %d bytes (expected 4)", io_bytes);
+      return FALSE;
+    }
 
   if (data->len == 0 || g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     return FALSE;
@@ -199,6 +208,7 @@ tls_handshake_cb (GObject      *source_object,
                                                               comm->cancellable);
   g_source_set_callback (comm->input_source, (GSourceFunc) on_read_bytes, comm, NULL);
   g_source_attach (comm->input_source, NULL);
+  g_debug ("CcComm: Input source attached for async reads");
 
   comm->closure->handshake_completed (comm->closure->userdata);
 }
@@ -262,6 +272,7 @@ cc_comm_make_connection (CcComm *comm, gchar *remote_address, GError **error)
   comm->con = G_IO_STREAM (tls_conn);
 
   g_debug ("CcComm: Connecting to: %s", remote_address);
+  g_debug ("CcComm: Starting TLS handshake async...");
 
   g_tls_connection_handshake_async (G_TLS_CONNECTION (tls_conn),
                                     G_PRIORITY_DEFAULT,
@@ -318,11 +329,9 @@ cc_comm_tls_send (CcComm  * comm,
 
       if (io_bytes <= 0)
         {
-          GError *error_ = g_error_new (CC_ERROR,
-                                        CC_ERROR_TLS_WRITE_FAILED,
-                                        "Failed to write bytes in the stream: %s",
-                                        err ? err->message : "none");
-          g_warning ("CcComm: %s", error_->message);
+          /* Expected once the remote has closed; the caller reports the failure. */
+          g_debug ("CcComm: Failed to write bytes in the stream: %s",
+                   err ? err->message : "none");
           return FALSE;
         }
 
