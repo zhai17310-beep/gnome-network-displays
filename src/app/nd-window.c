@@ -100,7 +100,6 @@ struct _NdWindow
   XdpPortal             *portal;
   XdpSession            *session;
   NdScreenCastSourceType screencast_type;
-  gboolean               use_x11;
 
   /* Audio */
   NdPulseaudio *pulse;
@@ -466,11 +465,7 @@ sink_create_source_cb (NdWindow *self, NdSink *sink)
   GstElement *src, *filter, *dst, *res;
 
   bin = GST_BIN (gst_bin_new ("screencast source bin"));
-  g_debug ("use x11: %d", self->use_x11);
-  if (self->use_x11)
-    src = gst_element_factory_make ("ximagesrc", "X11 screencast source");
-  else
-    src = nd_window_screencast_get_source (self);
+  src = nd_window_screencast_get_source (self);
 
   if (!src)
     {
@@ -600,7 +595,6 @@ nd_screencast_started_cb (GObject      *source_object,
 {
   g_autoptr(GError) error = NULL;
   XdpSession *session = XDP_SESSION (source_object);
-  NdWindow *self = ND_WINDOW (user_data);
 
   if (!xdp_session_start_finish (session, result, &error))
     {
@@ -610,9 +604,6 @@ nd_screencast_started_cb (GObject      *source_object,
 
           if (g_error_matches (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
             g_warning ("Screencasting portal is unavailable!");
-
-          g_warning ("Falling back to X11!");
-          self->use_x11 = TRUE;
         }
       return;
     }
@@ -645,7 +636,6 @@ nd_screencast_init_cb (GObject      *source_object,
   if (self->session == NULL)
     {
       g_warning ("Failed to create screencast session: %s", error->message);
-      self->use_x11 = TRUE;
       return;
     }
 
@@ -841,13 +831,13 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
     return;
 
   /* Check if we need to create a portal session */
-  if (!self->use_x11 && !self->portal)
+  if (!self->portal)
     {
       g_warning ("Cannot start streaming - no portal!");
       return;
     }
 
-  if (!self->use_x11 && self->portal && !self->session)
+  if (!self->session)
     {
       xdp_portal_create_screencast_session (self->portal,
                                             XDP_OUTPUT_MONITOR | XDP_OUTPUT_WINDOW | XDP_OUTPUT_VIRTUAL,
@@ -1371,7 +1361,6 @@ gnome_nd_window_init (NdWindow *self)
   if (error)
     {
       g_warning ("Failed to create screencast portal: %s", error->message);
-      self->use_x11 = TRUE;
       g_clear_object (&self->portal);
     }
 
