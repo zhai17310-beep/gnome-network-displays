@@ -1,0 +1,255 @@
+/* nd-config.c
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "gnome-network-displays-config.h"
+#include "nd-config.h"
+
+#define CONFIG_GROUP "Protocols"
+#define CONFIG_FILENAME "config.ini"
+#define CONFIG_DIR "gnome-network-displays"
+
+struct _NdConfig
+{
+  GObject  parent_instance;
+
+  gboolean wfd_p2p_enabled;
+  gboolean wfd_mice_enabled;
+  gboolean cc_enabled;
+};
+
+G_DEFINE_TYPE (NdConfig, nd_config, G_TYPE_OBJECT)
+
+static void
+nd_config_load_from_file (NdConfig    *self,
+                          const gchar *path)
+{
+  g_autoptr(GKeyFile) keyfile = NULL;
+  g_autoptr(GError) error = NULL;
+  gboolean value;
+
+  if (!g_file_test (path, G_FILE_TEST_EXISTS))
+    return;
+
+  keyfile = g_key_file_new ();
+
+  if (!g_key_file_load_from_file (keyfile, path, G_KEY_FILE_NONE, &error))
+    {
+      g_warning ("NdConfig: Failed to load config from %s: %s", path, error->message);
+      return;
+    }
+
+  g_debug ("NdConfig: Loading config from %s", path);
+
+  /* WfdP2pEnabled */
+  value = g_key_file_get_boolean (keyfile, CONFIG_GROUP, "WfdP2pEnabled", &error);
+  if (error == NULL)
+    {
+      self->wfd_p2p_enabled = value;
+      g_debug ("NdConfig:   WfdP2pEnabled = %s", value ? "true" : "false");
+    }
+  g_clear_error (&error);
+
+  /* WfdMiceEnabled */
+  value = g_key_file_get_boolean (keyfile, CONFIG_GROUP, "WfdMiceEnabled", &error);
+  if (error == NULL)
+    {
+      self->wfd_mice_enabled = value;
+      g_debug ("NdConfig:   WfdMiceEnabled = %s", value ? "true" : "false");
+    }
+  g_clear_error (&error);
+
+  /* CcEnabled */
+  value = g_key_file_get_boolean (keyfile, CONFIG_GROUP, "CcEnabled", &error);
+  if (error == NULL)
+    {
+      self->cc_enabled = value;
+      g_debug ("NdConfig:   CcEnabled = %s", value ? "true" : "false");
+    }
+  g_clear_error (&error);
+}
+
+static void
+nd_config_load (NdConfig *self)
+{
+  g_autofree gchar *user_config = NULL;
+  g_autofree gchar *admin_config = NULL;
+  g_autofree gchar *distro_config = NULL;
+
+  /* Build config file paths */
+
+  /* Distro defaults: /usr/share/gnome-network-displays/config.ini */
+  distro_config = g_build_filename (DATADIR, CONFIG_DIR, CONFIG_FILENAME, NULL);
+
+  /* Admin settings: /etc/gnome-network-displays/config.ini */
+  admin_config = g_build_filename (SYSCONFDIR, CONFIG_DIR, CONFIG_FILENAME, NULL);
+
+  /* User settings: ~/.config/gnome-network-displays/config.ini */
+  user_config = g_build_filename (g_get_user_config_dir (), CONFIG_DIR, CONFIG_FILENAME, NULL);
+
+  g_debug ("NdConfig: Config search paths:");
+  g_debug ("NdConfig:   Distro: %s", distro_config);
+  g_debug ("NdConfig:   Admin:  %s", admin_config);
+  g_debug ("NdConfig:   User:   %s", user_config);
+
+  /* Load in order: distro -> admin -> user (later overrides earlier) */
+  nd_config_load_from_file (self, distro_config);
+  nd_config_load_from_file (self, admin_config);
+  nd_config_load_from_file (self, user_config);
+}
+
+static void
+nd_config_init (NdConfig *self)
+{
+  /* Defaults: all protocols enabled */
+  self->wfd_p2p_enabled = TRUE;
+  self->wfd_mice_enabled = TRUE;
+  self->cc_enabled = TRUE;
+}
+
+static void
+nd_config_constructed (GObject *object)
+{
+  NdConfig *self = ND_CONFIG (object);
+
+  G_OBJECT_CLASS (nd_config_parent_class)->constructed (object);
+
+  nd_config_load (self);
+}
+
+static void
+nd_config_class_init (NdConfigClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->constructed = nd_config_constructed;
+}
+
+NdConfig *
+nd_config_new (void)
+{
+  return g_object_new (ND_TYPE_CONFIG, NULL);
+}
+
+gboolean
+nd_config_get_wfd_p2p_enabled (NdConfig *config)
+{
+  g_return_val_if_fail (ND_IS_CONFIG (config), TRUE);
+  return config->wfd_p2p_enabled;
+}
+
+gboolean
+nd_config_get_wfd_mice_enabled (NdConfig *config)
+{
+  g_return_val_if_fail (ND_IS_CONFIG (config), TRUE);
+  return config->wfd_mice_enabled;
+}
+
+gboolean
+nd_config_get_cc_enabled (NdConfig *config)
+{
+  g_return_val_if_fail (ND_IS_CONFIG (config), TRUE);
+  return config->cc_enabled;
+}
+
+static gchar *
+nd_config_get_user_config_path (void)
+{
+  return g_build_filename (g_get_user_config_dir (), CONFIG_DIR, CONFIG_FILENAME, NULL);
+}
+
+static void
+nd_config_save_to_user_file (NdConfig *self)
+{
+  g_autoptr(GKeyFile) keyfile = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *user_config = NULL;
+  g_autofree gchar *user_config_dir = NULL;
+
+  user_config = nd_config_get_user_config_path ();
+  user_config_dir = g_build_filename (g_get_user_config_dir (), CONFIG_DIR, NULL);
+
+  /* Ensure the config directory exists */
+  if (g_mkdir_with_parents (user_config_dir, 0755) != 0)
+    {
+      g_warning ("NdConfig: Failed to create config directory %s", user_config_dir);
+      return;
+    }
+
+  keyfile = g_key_file_new ();
+
+  /* Try to load existing file to preserve any unknown keys */
+  if (g_file_test (user_config, G_FILE_TEST_EXISTS))
+    g_key_file_load_from_file (keyfile, user_config, G_KEY_FILE_KEEP_COMMENTS, NULL);
+
+  /* Set protocol values */
+  g_key_file_set_boolean (keyfile, CONFIG_GROUP, "WfdP2pEnabled", self->wfd_p2p_enabled);
+  g_key_file_set_boolean (keyfile, CONFIG_GROUP, "WfdMiceEnabled", self->wfd_mice_enabled);
+  g_key_file_set_boolean (keyfile, CONFIG_GROUP, "CcEnabled", self->cc_enabled);
+
+  g_debug ("NdConfig: Saving values - WfdP2p=%s, WfdMice=%s, Cc=%s",
+           self->wfd_p2p_enabled ? "true" : "false",
+           self->wfd_mice_enabled ? "true" : "false",
+           self->cc_enabled ? "true" : "false");
+
+  /* Save to file */
+  if (!g_key_file_save_to_file (keyfile, user_config, &error))
+    {
+      g_warning ("NdConfig: Failed to save config to %s: %s", user_config, error->message);
+      return;
+    }
+
+  g_debug ("NdConfig: Saved config to %s", user_config);
+}
+
+void
+nd_config_set_wfd_p2p_enabled (NdConfig *config,
+                               gboolean  enabled)
+{
+  g_return_if_fail (ND_IS_CONFIG (config));
+
+  if (config->wfd_p2p_enabled == enabled)
+    return;
+
+  g_debug ("NdConfig: Setting WfdP2pEnabled = %s (was %s)",
+           enabled ? "true" : "false",
+           config->wfd_p2p_enabled ? "true" : "false");
+
+  config->wfd_p2p_enabled = enabled;
+  nd_config_save_to_user_file (config);
+}
+
+void
+nd_config_set_wfd_mice_enabled (NdConfig *config,
+                                gboolean  enabled)
+{
+  g_return_if_fail (ND_IS_CONFIG (config));
+
+  if (config->wfd_mice_enabled == enabled)
+    return;
+
+  g_debug ("NdConfig: Setting WfdMiceEnabled = %s (was %s)",
+           enabled ? "true" : "false",
+           config->wfd_mice_enabled ? "true" : "false");
+
+  config->wfd_mice_enabled = enabled;
+  nd_config_save_to_user_file (config);
+}
+
+void
+nd_config_set_cc_enabled (NdConfig *config,
+                          gboolean  enabled)
+{
+  g_return_if_fail (ND_IS_CONFIG (config));
+
+  if (config->cc_enabled == enabled)
+    return;
+
+  g_debug ("NdConfig: Setting CcEnabled = %s (was %s)",
+           enabled ? "true" : "false",
+           config->cc_enabled ? "true" : "false");
+
+  config->cc_enabled = enabled;
+  nd_config_save_to_user_file (config);
+}

@@ -22,6 +22,7 @@
 #include "nd-provider.h"
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
+#include "daemon/nd-config.h"
 #include "daemon/nd-live-provider.h"
 
 #ifdef HAVE_AVAHI
@@ -44,6 +45,9 @@ void nd_manager_set_meta_provider (NdManager      *manager,
 
 void nd_manager_set_nm_device_registry (NdManager          *manager,
                                         NdNMDeviceRegistry *registry);
+
+void nd_manager_set_config (NdManager *manager,
+                            NdConfig  *config);
 
 #ifdef HAVE_AVAHI
 void nd_manager_set_avahi_providers (NdManager         *manager,

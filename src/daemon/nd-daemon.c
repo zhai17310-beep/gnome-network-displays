@@ -21,6 +21,7 @@
 
 #include "gnome-network-displays-config.h"
 #include "nd-daemon.h"
+#include "nd-config.h"
 #include "nd-manager.h"
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
@@ -36,8 +37,9 @@
 
 struct _NdDaemon
 {
-  GApplication parent_instance;
+  GApplication        parent_instance;
 
+  NdConfig           *config;
 #ifdef HAVE_AVAHI
   GaClient           *avahi_client;
   NdCCProvider       *cc_provider;
@@ -103,8 +105,12 @@ nd_daemon_constructed (GObject *obj)
       }
 
     g_debug ("NdDaemon: Got avahi browser");
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
-    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
+
+    /* Only add providers if enabled in config */
+    if (nd_config_get_wfd_mice_enabled (self->config))
+      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
+    if (nd_config_get_cc_enabled (self->config))
+      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
   }
 
   nd_manager_set_avahi_providers (self->manager, self->cc_provider, self->mice_provider);
@@ -124,6 +130,7 @@ nd_daemon_finalize (GObject *obj)
 #endif
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->manager);
+  g_clear_object (&self->config);
 
   G_OBJECT_CLASS (nd_daemon_parent_class)->finalize (obj);
 }
@@ -186,9 +193,15 @@ nd_daemon_init (NdDaemon *self)
 {
   g_debug ("GNOME Network Displays Daemon v%s started", PACKAGE_VERSION);
 
+  /* Load configuration from config files */
+  self->config = nd_config_new ();
+
   /* Meta-provider aggregates all discovery backends */
   self->meta_provider = nd_meta_provider_new ();
 
   /* Manager owns the D-Bus API for Displays and Streams */
   self->manager = nd_manager_new (ND_PROVIDER (self->meta_provider));
+
+  /* Apply config to manager (sets initial protocol enabled states) */
+  nd_manager_set_config (self->manager, self->config);
 }

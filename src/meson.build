@@ -96,6 +96,7 @@ gnome_nd_dbus_stream_manager_sources = gnome.gdbus_codegen(
 # Daemon sources and dependencies
 gnome_nd_daemon_sources = [
   'daemon/main.c',
+  'daemon/nd-config.c',
   'daemon/nd-daemon.c',
   'daemon/nd-live-provider.c',
   'daemon/nd-live-sink.c',

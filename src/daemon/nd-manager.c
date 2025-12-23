@@ -24,6 +24,7 @@ struct _NdManager
   NdLiveProvider     *live_provider;
   NdMetaProvider     *meta_provider;
   NdNMDeviceRegistry *nm_device_registry;
+  NdConfig           *config;
 
 #ifdef HAVE_AVAHI
   NdCCProvider      *cc_provider;
@@ -892,6 +893,10 @@ on_cc_enabled_changed (NdDBusManager *proxy,
 
   manager->cc_enabled = enabled;
 
+  /* Save to user config */
+  if (manager->config)
+    nd_config_set_cc_enabled (manager->config, enabled);
+
 #ifdef HAVE_AVAHI
   if (manager->meta_provider && manager->cc_provider)
     {
@@ -933,6 +938,10 @@ on_wfd_p2p_enabled_changed (NdDBusManager *proxy,
 
   manager->wfd_p2p_enabled = enabled;
 
+  /* Save to user config */
+  if (manager->config)
+    nd_config_set_wfd_p2p_enabled (manager->config, enabled);
+
   if (manager->nm_device_registry)
     {
       nd_nm_device_registry_set_wfd_p2p_enabled (manager->nm_device_registry, enabled);
@@ -962,6 +971,11 @@ on_wfd_mice_enabled_changed (NdDBusManager *proxy,
   if (manager->wfd_mice_enabled != enabled)
     {
       manager->wfd_mice_enabled = enabled;
+
+      /* Save to user config */
+      if (manager->config)
+        nd_config_set_wfd_mice_enabled (manager->config, enabled);
+
 #ifdef HAVE_AVAHI
       if (manager->meta_provider && manager->mice_provider)
         {
@@ -1102,6 +1116,10 @@ on_bus_acquired (GDBusConnection *connection,
                     manager);
 
   /* Set initial protocol enabled states and connect change handlers */
+  g_debug ("NdManager: on_bus_acquired setting D-Bus properties: WfdP2p=%s, WfdMice=%s, Cc=%s",
+           manager->wfd_p2p_enabled ? "enabled" : "disabled",
+           manager->wfd_mice_enabled ? "enabled" : "disabled",
+           manager->cc_enabled ? "enabled" : "disabled");
   nd_dbus_manager_set_cc_enabled (manager_proxy, manager->cc_enabled);
   nd_dbus_manager_set_wfd_mice_enabled (manager_proxy, manager->wfd_mice_enabled);
   nd_dbus_manager_set_wfd_p2p_enabled (manager_proxy, manager->wfd_p2p_enabled);
@@ -1212,6 +1230,7 @@ nd_manager_finalize (GObject *object)
   g_clear_object (&self->bus);
   g_clear_object (&self->live_provider);
   g_clear_object (&self->meta_provider);
+  g_clear_object (&self->config);
 
   nd_manager_set_provider (self, NULL);
 
@@ -1343,8 +1362,32 @@ nd_manager_set_avahi_providers (NdManager         *manager,
   manager->cc_provider = cc_provider;      /* weak reference */
   manager->mice_provider = mice_provider;  /* weak reference */
 
-  /* Providers are enabled by default when passed in */
-  manager->cc_enabled = (cc_provider != NULL);
-  manager->wfd_mice_enabled = (mice_provider != NULL);
+  /* Note: enabled states are NOT set here - they come from config via
+   * nd_manager_set_config() which is called before this function.
+   * We just store the provider references so we can add/remove them
+   * from meta_provider when the user toggles the switches.
+   */
 }
 #endif
+
+void
+nd_manager_set_config (NdManager *manager,
+                       NdConfig  *config)
+{
+  g_return_if_fail (ND_IS_MANAGER (manager));
+  g_return_if_fail (ND_IS_CONFIG (config));
+
+  /* Store reference to config for saving changes */
+  g_clear_object (&manager->config);
+  manager->config = g_object_ref (config);
+
+  /* Apply config values */
+  manager->wfd_p2p_enabled = nd_config_get_wfd_p2p_enabled (config);
+  manager->wfd_mice_enabled = nd_config_get_wfd_mice_enabled (config);
+  manager->cc_enabled = nd_config_get_cc_enabled (config);
+
+  g_debug ("NdManager: Loaded config - WfdP2p=%s, WfdMice=%s, Cc=%s",
+           manager->wfd_p2p_enabled ? "enabled" : "disabled",
+           manager->wfd_mice_enabled ? "enabled" : "disabled",
+           manager->cc_enabled ? "enabled" : "disabled");
+}

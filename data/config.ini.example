@@ -1,0 +1,20 @@
+# GNOME Network Displays Configuration
+#
+# This file configures which streaming protocols are enabled.
+#
+# Configuration files are loaded in the following order (later overrides earlier):
+#   1. /usr/share/gnome-network-displays/config.ini  (distro defaults)
+#   2. /etc/gnome-network-displays/config.ini        (admin settings)
+#   3. ~/.config/gnome-network-displays/config.ini   (user settings)
+#
+# All protocols are enabled by default if no config file is present.
+
+[Protocols]
+# WiFi Display P2P (Miracast over Wi-Fi Direct)
+WfdP2pEnabled=true
+
+# WiFi Display MICE (Miracast over Infrastructure Connection Establishment)
+WfdMiceEnabled=true
+
+# Chromecast (Google Cast protocol)
+CcEnabled=true
