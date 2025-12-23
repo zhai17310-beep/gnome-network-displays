@@ -28,7 +28,9 @@
             "name": "gnome-network-displays",
             "buildsystem": "meson",
             "config-opts": [
-                "-Dfirewalld_zone=false"
+                "-Dfirewalld_zone=false",
+                "-Dbuild_daemon=false",
+                "-Dbuild_extension=false"
             ],
             "sources": [
                 {
