@@ -15,8 +15,8 @@
     "sources": [
         {
             "type": "archive",
-            "url": "https://gstreamer.freedesktop.org/src/gst-rtsp-server/gst-rtsp-server-1.24.9.tar.xz",
-            "sha256": "299c9aafac3c91bbebe4cd481ed4e4ade8cb2b0677097bc4a8dcf6d4364c9804",
+            "url": "https://gstreamer.freedesktop.org/src/gst-rtsp-server/gst-rtsp-server-1.24.13.tar.xz",
+            "sha256": "e8dd102a3d1026414f0048daed91078e7958012b56efea7e45fe2b3448b42d6f",
             "x-checker-data": {
                 "type": "json",
                 "url": "https://gitlab.freedesktop.org/api/v4/projects/1357/repository/tags?search=^1.24.",

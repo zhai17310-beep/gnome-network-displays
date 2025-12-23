@@ -53,7 +53,8 @@
         "-Dfirewalld_zone=false",
         "-Dlibpsl=false",
         "-Dqt=false",
-        "-Dnm_cloud_setup=false"
+        "-Dnm_cloud_setup=false",
+        "-Dnbft=false"
     ],
     "cleanup": [
         "/bin",
@@ -68,8 +69,8 @@
         {
             "type": "git",
             "url": "https://gitlab.freedesktop.org/NetworkManager/NetworkManager.git",
-            "tag": "1.52.0",
-            "commit": "995a28fa1ccc54ad22e794294c3c6783cc3f30ed",
+            "tag": "1.54.3",
+            "commit": "8caccc6bed0b56528ef3d880af1c217bb8d24419",
             "x-checker-data": {
                 "type": "git",
                 "tag-pattern": "^([\\d.]+)$"
