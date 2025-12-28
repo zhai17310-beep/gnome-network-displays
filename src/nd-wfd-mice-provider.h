@@ -34,4 +34,6 @@ GaClient *  nd_wfd_mice_provider_get_client (NdWFDMiceProvider *provider);
 gboolean nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider,
                                       GError           **error);
 
+gboolean nd_wfd_mice_provider_is_browsing (NdWFDMiceProvider *provider);
+
 G_END_DECLS

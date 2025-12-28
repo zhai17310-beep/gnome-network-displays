@@ -902,6 +902,14 @@ on_cc_enabled_changed (NdDBusManager *proxy,
     {
       if (enabled)
         {
+          /* Start browsing if not already browsing */
+          if (!nd_cc_provider_is_browsing (manager->cc_provider))
+            {
+              g_autoptr(GError) error = NULL;
+              if (!nd_cc_provider_browse (manager->cc_provider, &error))
+                g_warning ("NdManager: Failed to start CC browsing: %s",
+                           error ? error->message : "unknown error");
+            }
           nd_meta_provider_add_provider (manager->meta_provider,
                                          ND_PROVIDER (manager->cc_provider));
           g_debug ("NdManager: Enabled Chromecast (Avahi) provider");
@@ -981,6 +989,14 @@ on_wfd_mice_enabled_changed (NdDBusManager *proxy,
         {
           if (enabled)
             {
+              /* Start browsing if not already browsing */
+              if (!nd_wfd_mice_provider_is_browsing (manager->mice_provider))
+                {
+                  g_autoptr(GError) error = NULL;
+                  if (!nd_wfd_mice_provider_browse (manager->mice_provider, &error))
+                    g_warning ("NdManager: Failed to start MICE browsing: %s",
+                               error ? error->message : "unknown error");
+                }
               nd_meta_provider_add_provider (manager->meta_provider,
                                              ND_PROVIDER (manager->mice_provider));
               g_debug ("NdManager: Enabled Miracast MICE (Avahi) provider");

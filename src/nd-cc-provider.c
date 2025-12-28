@@ -525,6 +525,12 @@ nd_cc_provider_new (GaClient *client)
 }
 
 gboolean
+nd_cc_provider_is_browsing (NdCCProvider *provider)
+{
+  return provider->browser != NULL;
+}
+
+gboolean
 nd_cc_provider_browse (NdCCProvider *provider, GError **error)
 {
   if (!provider->avahi_client)

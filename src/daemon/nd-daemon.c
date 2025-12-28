@@ -95,22 +95,34 @@ nd_daemon_constructed (GObject *obj)
 
     g_debug ("NdDaemon: Got avahi client");
 
+    /* Create providers - they will be used when protocols are enabled */
     self->mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
     self->cc_provider = nd_cc_provider_new (self->avahi_client);
 
-    if (!nd_wfd_mice_provider_browse (self->mice_provider, &error) || !nd_cc_provider_browse (self->cc_provider, &error))
+    /* Only start browsing and add to meta_provider for protocols that are enabled in config */
+    if (nd_config_get_wfd_mice_enabled (self->config))
       {
-        g_warning ("NdDaemon: Avahi client failed to browse: %s", error->message);
-        return;
+        if (!nd_wfd_mice_provider_browse (self->mice_provider, &error))
+          {
+            g_warning ("NdDaemon: Avahi MICE provider failed to browse: %s", error->message);
+            g_clear_error (&error);
+          }
+        else
+          nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
+      }
+
+    if (nd_config_get_cc_enabled (self->config))
+      {
+        if (!nd_cc_provider_browse (self->cc_provider, &error))
+          {
+            g_warning ("NdDaemon: Avahi CC provider failed to browse: %s", error->message);
+            g_clear_error (&error);
+          }
+        else
+          nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
       }
 
     g_debug ("NdDaemon: Got avahi browser");
-
-    /* Only add providers if enabled in config */
-    if (nd_config_get_wfd_mice_enabled (self->config))
-      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
-    if (nd_config_get_cc_enabled (self->config))
-      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
   }
 
   nd_manager_set_avahi_providers (self->manager, self->cc_provider, self->mice_provider);
@@ -141,7 +153,8 @@ nd_daemon_dispose (GObject *obj)
 {
   NdDaemon *self = ND_DAEMON (obj);
 
-  g_object_run_dispose (G_OBJECT (self->avahi_client));
+  if (self->avahi_client)
+    g_object_run_dispose (G_OBJECT (self->avahi_client));
 
   G_OBJECT_CLASS (nd_daemon_parent_class)->dispose (obj);
 }

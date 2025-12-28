@@ -630,6 +630,12 @@ nd_wfd_mice_provider_new (GaClient *client)
 }
 
 gboolean
+nd_wfd_mice_provider_is_browsing (NdWFDMiceProvider *provider)
+{
+  return provider->browser != NULL;
+}
+
+gboolean
 nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider, GError **error)
 {
   if (provider->avahi_client == NULL)
