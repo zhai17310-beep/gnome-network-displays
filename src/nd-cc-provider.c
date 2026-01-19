@@ -24,19 +24,20 @@
 #include "nd-cc-provider.h"
 #include "nd-sink.h"
 #include "nd-cc-sink.h"
+#include "nd-provider-deferred-removal.h"
 
 struct _NdCCProvider
 {
-  GObject           parent_instance;
+  GObject            parent_instance;
 
-  GPtrArray        *sinks;
-  GaClient         *avahi_client;
-  GaServiceBrowser *browser;
-  GSocketClient    *signalling_client;
+  GPtrArray         *sinks;
+  GaClient          *avahi_client;
+  GaServiceBrowser  *browser;
+  GSocketClient     *signalling_client;
 
-  gboolean          discover;
+  gboolean           discover;
 
-  GHashTable       *pending_removal;
+  NdDeferredRemoval *deferred_removal;
 
   /* In-flight service resolvers (owned) */
   GPtrArray *resolvers;
@@ -134,19 +135,7 @@ nd_cc_provider_finalize (GObject *object)
   NdCCProvider *provider = ND_CC_PROVIDER (object);
 
   /* Disconnect any pending state change handlers before freeing */
-  if (provider->pending_removal)
-    {
-      GHashTableIter iter;
-      gpointer key, value;
-      g_hash_table_iter_init (&iter, provider->pending_removal);
-      while (g_hash_table_iter_next (&iter, &key, &value))
-        {
-          NdCCSink *sink = ND_CC_SINK (key);
-          gulong handler_id = GPOINTER_TO_UINT (value);
-          g_signal_handler_disconnect (sink, handler_id);
-        }
-      g_hash_table_destroy (provider->pending_removal);
-    }
+  g_clear_pointer (&provider->deferred_removal, nd_deferred_removal_free);
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
   g_clear_pointer (&provider->resolvers, g_ptr_array_unref);
@@ -237,18 +226,13 @@ resolver_found_cb (GaServiceResolver  *resolver,
   if (g_ptr_array_find_with_equal_func (provider->sinks, sink,
                                         (GEqualFunc) compare_sinks, &existing_idx))
     {
-      gpointer existing = g_ptr_array_index (provider->sinks, existing_idx);
-      gpointer handler = g_hash_table_lookup (provider->pending_removal, existing);
+      NdSink *existing = g_ptr_array_index (provider->sinks, existing_idx);
 
       /* The service re-announced while the sink was pending deferred removal
        * (mDNS withdraw during streaming): keep the sink alive. */
-      if (handler)
-        {
-          g_signal_handler_disconnect (existing, GPOINTER_TO_UINT (handler));
-          g_hash_table_remove (provider->pending_removal, existing);
-          g_debug ("NdCCProvider: Cancelled pending removal of \"%s\" (%s) after re-announcement",
-                   display_name, ip);
-        }
+      if (nd_deferred_removal_cancel (provider->deferred_removal, existing))
+        g_debug ("NdCCProvider: Cancelled pending removal of \"%s\" (%s) after re-announcement",
+                 display_name, ip);
 
       g_debug ("NdCCProvider: Duplicate entry \"%s\" (%s) on interface %i",
                display_name,
@@ -328,97 +312,6 @@ cancel_pending_resolvers (NdCCProvider *provider)
   g_ptr_array_set_size (provider->resolvers, 0);
 }
 
-/* ---------------- Deferred removal for streaming sinks ---------------- */
-
-typedef struct
-{
-  NdCCProvider *provider;
-  NdCCSink     *sink;
-} DeferredRemovalData;
-
-static void sink_state_changed_cb (GObject    *object,
-                                   GParamSpec *pspec,
-                                   gpointer    user_data);
-
-static gboolean
-deferred_removal_idle_cb (gpointer user_data)
-{
-  DeferredRemovalData *data = user_data;
-  NdCCProvider *provider = data->provider;
-  NdCCSink *sink = data->sink;
-  guint idx;
-
-  g_debug ("NdCCProvider: deferred_removal_idle_cb for sink %p", (void *) sink);
-
-  /* Perform the actual removal */
-  if (g_ptr_array_find (provider->sinks, sink, &idx))
-    {
-      gchar *sink_name = NULL;
-      g_object_get (sink, "name", &sink_name, NULL);
-
-      g_debug ("NdCCProvider: Removing sink '%s' in idle callback",
-               sink_name ? sink_name : "(null)");
-
-      g_ptr_array_remove_index (provider->sinks, idx);
-      g_signal_emit_by_name (provider, "sink-removed", sink);
-
-      g_free (sink_name);
-    }
-  else
-    g_debug ("NdCCProvider: Sink %p not found in sinks array during idle removal",
-             (void *) sink);
-
-  g_object_unref (sink);
-  g_object_unref (provider);
-  g_free (data);
-
-  return G_SOURCE_REMOVE;
-}
-
-static void
-sink_state_changed_cb (GObject    *object,
-                       GParamSpec *pspec,
-                       gpointer    user_data)
-{
-  NdCCSink *sink = ND_CC_SINK (object);
-  NdCCProvider *provider = ND_CC_PROVIDER (user_data);
-  gint sink_state = 0;
-  gchar *sink_name = NULL;
-
-  g_object_get (sink, "state", &sink_state, "name", &sink_name, NULL);
-
-  g_debug ("NdCCProvider: sink_state_changed_cb for sink %p '%s', new state=%d (0x%x)",
-           (void *) sink, sink_name ? sink_name : "(null)", sink_state, sink_state);
-
-  /* Only proceed if no longer in streaming states */
-  if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
-    {
-      g_free (sink_name);
-      return;
-    }
-
-  /* Disconnect the signal handler and remove from pending table */
-  gpointer handler_ptr = g_hash_table_lookup (provider->pending_removal, sink);
-  if (handler_ptr)
-    {
-      gulong handler_id = GPOINTER_TO_UINT (handler_ptr);
-      g_signal_handler_disconnect (sink, handler_id);
-      g_hash_table_remove (provider->pending_removal, sink);
-    }
-
-  g_debug ("NdCCProvider: Scheduling deferred removal of sink '%s' (state=%d)",
-           sink_name ? sink_name : "(null)", sink_state);
-
-  /* Schedule removal in an idle callback to avoid re-entrancy issues.
-   * Use G_PRIORITY_LOW to ensure GTK has finished its frame processing. */
-  DeferredRemovalData *data = g_new0 (DeferredRemovalData, 1);
-  data->provider = g_object_ref (provider);
-  data->sink = g_object_ref (sink);
-  g_idle_add_full (G_PRIORITY_LOW, deferred_removal_idle_cb, data, NULL);
-
-  g_free (sink_name);
-}
-
 static void
 service_removed_cb (GaServiceBrowser   *browser,
                     AvahiIfIndex        iface,
@@ -448,29 +341,8 @@ service_removed_cb (GaServiceBrowser   *browser,
         {
           /* Do not remove sinks that are actively trying to stream or streaming.
            * Instead, mark them for deferred removal when streaming ends. */
-          if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
+          if (nd_deferred_removal_schedule (provider->deferred_removal, ND_SINK (sink)))
             {
-              /* Check if already pending removal */
-              if (g_hash_table_contains (provider->pending_removal, sink))
-                {
-                  g_debug ("NdCCProvider: Sink '%s' already pending removal",
-                           remote_name ? remote_name : "(null)");
-                  g_free (remote_name);
-                  return;
-                }
-
-              g_debug ("NdCCProvider: Found sink '%s' in active state (%d); deferring removal",
-                       remote_name ? remote_name : "(null)", sink_state);
-
-              /* Connect to state changes so we can remove when streaming ends */
-              gulong handler_id = g_signal_connect (sink,
-                                                    "notify::state",
-                                                    G_CALLBACK (sink_state_changed_cb),
-                                                    provider);
-              g_hash_table_insert (provider->pending_removal,
-                                   g_object_ref (sink),
-                                   GUINT_TO_POINTER (handler_id));
-
               g_free (remote_name);
               return;
             }
@@ -496,10 +368,8 @@ nd_cc_provider_init (NdCCProvider *provider)
   provider->resolvers = g_ptr_array_new_with_free_func (g_object_unref);
   provider->signalling_client = g_socket_client_new ();
   provider->browser = NULL;
-  provider->pending_removal = g_hash_table_new_full (g_direct_hash,
-                                                     g_direct_equal,
-                                                     g_object_unref,
-                                                     NULL);
+  provider->deferred_removal = nd_deferred_removal_new (G_OBJECT (provider),
+                                                        provider->sinks);
 }
 
 /******************************************************************
@@ -626,17 +496,5 @@ nd_cc_provider_stop_browsing (NdCCProvider *provider)
     }
 
   /* Clear pending removals */
-  if (provider->pending_removal)
-    {
-      GHashTableIter iter;
-      gpointer key, value;
-      g_hash_table_iter_init (&iter, provider->pending_removal);
-      while (g_hash_table_iter_next (&iter, &key, &value))
-        {
-          NdCCSink *sink = ND_CC_SINK (key);
-          gulong handler_id = GPOINTER_TO_UINT (value);
-          g_signal_handler_disconnect (sink, handler_id);
-        }
-      g_hash_table_remove_all (provider->pending_removal);
-    }
+  nd_deferred_removal_cancel_all (provider->deferred_removal);
 }

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "nd-sd-wfd-mice-provider.h"
+#include "nd-wfd-mice-proto.h"
 #include "nd-wfd-mice-sink.h"
 #include "nd-provider.h"
 #include "nd-sink.h"

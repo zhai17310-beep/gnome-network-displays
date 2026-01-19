@@ -7,6 +7,7 @@ gnome_nd_common_sources = [
   'nd-sink.c',
   'nd-client-event.c',
   'nd-provider.c',
+  'nd-provider-deferred-removal.c',
   'nd-ui-helpers.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
