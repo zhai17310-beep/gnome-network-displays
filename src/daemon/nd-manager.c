@@ -2,7 +2,6 @@
 
 #include <gio/gio.h>
 #include <glib-object.h>
-#include <glib/gi18n.h>
 
 #include "gnome-network-displays-config.h"
 #include "nd-manager.h"
@@ -15,6 +14,7 @@
 #include "nd-meta-sink.h"
 #include "daemon/nd-live-sink.h"
 #include "daemon/nd-live-provider.h"
+#include "nd-ui-helpers.h"
 
 struct _NdManager
 {
@@ -416,61 +416,32 @@ find_live_sink (NdSink *sink)
   return NULL;
 }
 
-/* Labels for the Displays entries, so frontends need not mirror the sink state
- * machine or the label tables. */
-static const gchar *
-display_protocol_name (guint protocol)
+/* Serialize a string-object list model (e.g. the sinks' missing-codec
+ * GtkStringList) into an "as" variant; NULL when the model is empty. */
+static GVariant *
+string_list_model_to_variant (GListModel *model)
 {
-  switch (protocol)
+  GVariantBuilder builder;
+  guint n;
+
+  if (!model)
+    return NULL;
+
+  n = g_list_model_get_n_items (model);
+  if (n == 0)
+    return NULL;
+
+  g_variant_builder_init (&builder, G_VARIANT_TYPE ("as"));
+  for (guint i = 0; i < n; i++)
     {
-    case ND_SINK_PROTOCOL_META:
-      return _("Meta (Internal)");
+      g_autoptr(GObject) item = g_list_model_get_item (model, i);
+      g_autofree gchar *str = NULL;
 
-    case ND_SINK_PROTOCOL_DUMMY_WFD_P2P:
-      return _("Dummy Miracast (Internal)");
-
-    case ND_SINK_PROTOCOL_DUMMY_CC:
-      return _("Dummy Chromecast (Internal)");
-
-    case ND_SINK_PROTOCOL_WFD_P2P:
-      return _("Miracast (Wi‑Fi Direct)");
-
-    case ND_SINK_PROTOCOL_WFD_MICE:
-      return _("Miracast (mDNS)");
-
-    case ND_SINK_PROTOCOL_CC:
-      return _("Chromecast");
-
-    default:
-      return _("Unknown");
+      g_object_get (item, "string", &str, NULL);
+      g_variant_builder_add (&builder, "s", str ? str : "");
     }
-}
 
-static const gchar *
-display_state_name (NdSinkState state)
-{
-  if (state == ND_SINK_STATE_DISCONNECTED)
-    return _("Available");
-
-  if (state & ND_SINK_STATE_ERROR)
-    return _("Error");
-
-  if (state & ND_SINK_STATE_STREAMING)
-    return _("Streaming");
-
-  if (state & ND_SINK_STATE_WAIT_STREAMING)
-    return _("Starting stream…");
-
-  if (state & ND_SINK_STATE_WAIT_SOCKET)
-    return _("Connecting…");
-
-  if (state & ND_SINK_STATE_WAIT_P2P)
-    return _("Establishing P2P…");
-
-  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
-    return _("Checking firewall…");
-
-  return _("Unknown");
+  return g_variant_builder_end (&builder);
 }
 
 static void
@@ -488,24 +459,28 @@ nd_manager_update_displays_property (NdManager *manager)
       NdSink *sink = ND_SINK (l->data);
       g_autofree gchar *uuid = NULL;
       g_autofree gchar *display_name = NULL;
+      g_autofree gchar *missing_firewall_zone = NULL;
+      g_autoptr(GListModel) missing_video = NULL;
+      g_autoptr(GListModel) missing_audio = NULL;
       NdSinkState state = ND_SINK_STATE_DISCONNECTED;
       guint priority = 0;
       guint protocol = 0;
 
+      /* All of these are declared on the NdSink interface */
       g_object_get (sink,
                     "uuid", &uuid,
                     "display-name", &display_name,
                     "state", &state,
                     "priority", &priority,
+                    "protocol", &protocol,
+                    "missing-video-codec", &missing_video,
+                    "missing-audio-codec", &missing_audio,
+                    "missing-firewall-zone", &missing_firewall_zone,
                     NULL);
 
       g_debug ("NdManager: building display entry for '%s' (%s): state=%d, priority=%u",
                display_name ? display_name : "(null)",
                G_OBJECT_TYPE_NAME (sink), state, priority);
-
-      /* Try to get protocol if the sink has it */
-      if (g_object_class_find_property (G_OBJECT_GET_CLASS (sink), "protocol"))
-        g_object_get (sink, "protocol", &protocol, NULL);
 
       if (!uuid || !*uuid)
         continue;
@@ -524,16 +499,33 @@ nd_manager_update_displays_property (NdManager *manager)
       g_variant_builder_add (&dict_builder, "{sv}", "protocol",
                              g_variant_new_uint32 (protocol));
 
+      /* Semantic fields so clients (extension, third parties) don't have
+       * to mirror the sink state machine or the label tables. */
       g_variant_builder_add (&dict_builder, "{sv}", "state-name",
-                             g_variant_new_string (display_state_name (state)));
+                             g_variant_new_string (nd_pretty_state_name (state)));
       g_variant_builder_add (&dict_builder, "{sv}", "protocol-name",
-                             g_variant_new_string (display_protocol_name (protocol)));
+                             g_variant_new_string (nd_pretty_protocol_name (protocol)));
       g_variant_builder_add (&dict_builder, "{sv}", "streaming",
                              g_variant_new_boolean ((state & ND_SINK_STATE_STREAMING) != 0));
       g_variant_builder_add (&dict_builder, "{sv}", "connecting",
                              g_variant_new_boolean (state != ND_SINK_STATE_DISCONNECTED &&
                                                     !(state & (ND_SINK_STATE_STREAMING |
                                                                ND_SINK_STATE_ERROR))));
+
+      /* Diagnostics so clients can tell the user WHY a sink errored */
+      GVariant *missing_video_v = string_list_model_to_variant (missing_video);
+      if (missing_video_v)
+        g_variant_builder_add (&dict_builder, "{sv}", "missing-video-codecs",
+                               missing_video_v);
+
+      GVariant *missing_audio_v = string_list_model_to_variant (missing_audio);
+      if (missing_audio_v)
+        g_variant_builder_add (&dict_builder, "{sv}", "missing-audio-codecs",
+                               missing_audio_v);
+
+      if (missing_firewall_zone && *missing_firewall_zone)
+        g_variant_builder_add (&dict_builder, "{sv}", "missing-firewall-zone",
+                               g_variant_new_string (missing_firewall_zone));
 
       /* Include stream-unit-name for live sinks so clients can stop them.
        * The sink may be wrapped in an NdMetaSink, so we need to look inside. */
@@ -881,6 +873,82 @@ handle_stream_manager_list_streams_cb (NdDBusStreamManager   *iface,
 /* Protocol enable/disable handlers                                        */
 /* ---------------------------------------------------------------------- */
 
+#ifdef HAVE_AVAHI
+typedef gboolean (*NdProviderIsBrowsingFunc) (gpointer provider);
+typedef gboolean (*NdProviderBrowseFunc) (gpointer provider,
+                                          GError **error);
+typedef void (*NdProviderStopBrowsingFunc) (gpointer provider);
+
+static gboolean
+cc_provider_is_browsing (gpointer p)
+{
+  return nd_cc_provider_is_browsing (p);
+}
+static gboolean
+cc_provider_browse (gpointer p, GError **e)
+{
+  return nd_cc_provider_browse (p, e);
+}
+static void
+cc_provider_stop_browsing (gpointer p)
+{
+  nd_cc_provider_stop_browsing (p);
+}
+static gboolean
+mice_provider_is_browsing (gpointer p)
+{
+  return nd_wfd_mice_provider_is_browsing (p);
+}
+static gboolean
+mice_provider_browse (gpointer p, GError **e)
+{
+  return nd_wfd_mice_provider_browse (p, e);
+}
+static void
+mice_provider_stop_browsing (gpointer p)
+{
+  nd_wfd_mice_provider_stop_browsing (p);
+}
+
+/* Shared enable/disable sequence for the Avahi-based providers */
+static void
+nd_manager_set_avahi_provider_enabled (NdManager                 *manager,
+                                       gpointer                   provider,
+                                       gboolean                   enabled,
+                                       NdProviderIsBrowsingFunc   is_browsing,
+                                       NdProviderBrowseFunc       browse,
+                                       NdProviderStopBrowsingFunc stop_browsing,
+                                       const gchar               *label)
+{
+  if (!manager->meta_provider || !provider)
+    return;
+
+  if (enabled)
+    {
+      /* Start browsing if not already browsing */
+      if (!is_browsing (provider))
+        {
+          g_autoptr(GError) error = NULL;
+          if (!browse (provider, &error))
+            g_warning ("NdManager: Failed to start %s browsing: %s",
+                       label, error ? error->message : "unknown error");
+        }
+      nd_meta_provider_add_provider (manager->meta_provider,
+                                     ND_PROVIDER (provider));
+      g_debug ("NdManager: Enabled %s (Avahi) provider", label);
+    }
+  else
+    {
+      /* Stop browsing first to prevent new sinks from being discovered */
+      stop_browsing (provider);
+      /* Then remove from meta_provider to clean up any remaining meta_sinks */
+      nd_meta_provider_remove_provider (manager->meta_provider,
+                                        ND_PROVIDER (provider));
+      g_debug ("NdManager: Disabled %s (Avahi) provider", label);
+    }
+}
+#endif
+
 static void
 on_cc_enabled_changed (NdDBusManager *proxy,
                        GParamSpec    *pspec,
@@ -898,29 +966,11 @@ on_cc_enabled_changed (NdDBusManager *proxy,
     nd_config_set_cc_enabled (manager->config, enabled);
 
 #ifdef HAVE_AVAHI
-  if (manager->meta_provider && manager->cc_provider)
-    {
-      if (enabled)
-        {
-          /* Start browsing if not already browsing */
-          if (!nd_cc_provider_is_browsing (manager->cc_provider))
-            {
-              g_autoptr(GError) error = NULL;
-              if (!nd_cc_provider_browse (manager->cc_provider, &error))
-                g_warning ("NdManager: Failed to start CC browsing: %s",
-                           error ? error->message : "unknown error");
-            }
-          nd_meta_provider_add_provider (manager->meta_provider,
-                                         ND_PROVIDER (manager->cc_provider));
-          g_debug ("NdManager: Enabled Chromecast (Avahi) provider");
-        }
-      else
-        {
-          nd_meta_provider_remove_provider (manager->meta_provider,
-                                            ND_PROVIDER (manager->cc_provider));
-          g_debug ("NdManager: Disabled Chromecast (Avahi) provider");
-        }
-    }
+  nd_manager_set_avahi_provider_enabled (manager, manager->cc_provider, enabled,
+                                         cc_provider_is_browsing,
+                                         cc_provider_browse,
+                                         cc_provider_stop_browsing,
+                                         "Chromecast");
 #endif
 
 #ifdef HAVE_SYSTEMD_RESOLVED
@@ -985,29 +1035,11 @@ on_wfd_mice_enabled_changed (NdDBusManager *proxy,
         nd_config_set_wfd_mice_enabled (manager->config, enabled);
 
 #ifdef HAVE_AVAHI
-      if (manager->meta_provider && manager->mice_provider)
-        {
-          if (enabled)
-            {
-              /* Start browsing if not already browsing */
-              if (!nd_wfd_mice_provider_is_browsing (manager->mice_provider))
-                {
-                  g_autoptr(GError) error = NULL;
-                  if (!nd_wfd_mice_provider_browse (manager->mice_provider, &error))
-                    g_warning ("NdManager: Failed to start MICE browsing: %s",
-                               error ? error->message : "unknown error");
-                }
-              nd_meta_provider_add_provider (manager->meta_provider,
-                                             ND_PROVIDER (manager->mice_provider));
-              g_debug ("NdManager: Enabled Miracast MICE (Avahi) provider");
-            }
-          else
-            {
-              nd_meta_provider_remove_provider (manager->meta_provider,
-                                                ND_PROVIDER (manager->mice_provider));
-              g_debug ("NdManager: Disabled Miracast MICE (Avahi) provider");
-            }
-        }
+      nd_manager_set_avahi_provider_enabled (manager, manager->mice_provider, enabled,
+                                             mice_provider_is_browsing,
+                                             mice_provider_browse,
+                                             mice_provider_stop_browsing,
+                                             "Miracast MICE");
 #endif
 #ifdef HAVE_SYSTEMD_RESOLVED
       if (manager->nm_device_registry)

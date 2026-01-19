@@ -37,6 +37,9 @@ struct _NdCCProvider
   gboolean          discover;
 
   GHashTable       *pending_removal;
+
+  /* In-flight service resolvers (owned) */
+  GPtrArray *resolvers;
 };
 
 enum {
@@ -109,10 +112,14 @@ nd_cc_provider_set_property (GObject      *object,
     }
 }
 
+static void cancel_pending_resolvers (NdCCProvider *provider);
+
 static void
 nd_cc_provider_dispose (GObject *object)
 {
   NdCCProvider *provider = ND_CC_PROVIDER (object);
+
+  cancel_pending_resolvers (provider);
 
   g_clear_object (&provider->browser);
   g_clear_object (&provider->avahi_client);
@@ -142,6 +149,7 @@ nd_cc_provider_finalize (GObject *object)
     }
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
+  g_clear_pointer (&provider->resolvers, g_ptr_array_unref);
 
   G_OBJECT_CLASS (nd_cc_provider_parent_class)->finalize (object);
 }
@@ -247,9 +255,10 @@ resolver_found_cb (GaServiceResolver  *resolver,
                ip,
                interface);
       g_object_unref (sink);
+      g_ptr_array_remove (provider->resolvers, resolver);
       return;
     }
-  g_object_unref (resolver);
+  g_ptr_array_remove (provider->resolvers, resolver);
 
   g_debug ("NdCCProvider: Creating sink \"%s\" (%s on IP %s) on interface %i", display_name, name, ip, interface);
   g_ptr_array_add (provider->sinks, sink);
@@ -262,7 +271,7 @@ resolver_failure_cb (GaServiceResolver *resolver,
                      NdCCProvider      *provider)
 {
   g_warning ("NdCCProvider: Failed to resolve Avahi service: %s", error->message);
-  g_object_unref (resolver);
+  g_ptr_array_remove (provider->resolvers, resolver);
 }
 
 static void
@@ -286,15 +295,17 @@ service_added_cb (GaServiceBrowser   *browser,
                                       GA_PROTOCOL_INET,
                                       GA_LOOKUP_NO_FLAGS);
 
-  g_signal_connect (resolver,
-                    "found",
-                    (GCallback) resolver_found_cb,
-                    provider);
+  g_signal_connect_object (resolver,
+                           "found",
+                           (GCallback) resolver_found_cb,
+                           provider,
+                           0);
 
-  g_signal_connect (resolver,
-                    "failure",
-                    (GCallback) resolver_failure_cb,
-                    provider);
+  g_signal_connect_object (resolver,
+                           "failure",
+                           (GCallback) resolver_failure_cb,
+                           provider,
+                           0);
 
   if (!ga_service_resolver_attach (resolver,
                                    provider->avahi_client,
@@ -302,7 +313,19 @@ service_added_cb (GaServiceBrowser   *browser,
     {
       g_warning ("NdCCProvider: Failed to attach Avahi resolver: %s", error->message);
       g_error_free (error);
+      g_object_unref (resolver);
+      return;
     }
+
+  g_ptr_array_add (provider->resolvers, resolver);
+}
+
+static void
+cancel_pending_resolvers (NdCCProvider *provider)
+{
+  /* Dropping the last ref cancels the resolver; the handlers were connected
+   * with g_signal_connect_object and disconnect automatically. */
+  g_ptr_array_set_size (provider->resolvers, 0);
 }
 
 /* ---------------- Deferred removal for streaming sinks ---------------- */
@@ -470,6 +493,7 @@ nd_cc_provider_init (NdCCProvider *provider)
 {
   provider->discover = TRUE;
   provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  provider->resolvers = g_ptr_array_new_with_free_func (g_object_unref);
   provider->signalling_client = g_socket_client_new ();
   provider->browser = NULL;
   provider->pending_removal = g_hash_table_new_full (g_direct_hash,
@@ -539,6 +563,12 @@ nd_cc_provider_browse (NdCCProvider *provider, GError **error)
       return FALSE;
     }
 
+  if (provider->browser)
+    {
+      g_debug ("NdCCProvider: Already browsing");
+      return TRUE;
+    }
+
   provider->browser = ga_service_browser_new ("_googlecast._tcp");
 
   g_signal_connect (provider->browser,
@@ -562,5 +592,51 @@ nd_cc_provider_browse (NdCCProvider *provider, GError **error)
       return FALSE;
     }
 
+  g_debug ("NdCCProvider: Started browsing for Chromecast devices");
   return TRUE;
+}
+
+void
+nd_cc_provider_stop_browsing (NdCCProvider *provider)
+{
+  if (!provider->browser)
+    {
+      g_debug ("NdCCProvider: Not browsing, nothing to stop");
+      return;
+    }
+
+  g_debug ("NdCCProvider: Stopping browsing for Chromecast devices");
+
+  /* Disconnect signal handlers before destroying the browser */
+  g_signal_handlers_disconnect_by_data (provider->browser, provider);
+
+  /* Clear the browser - this stops mDNS browsing */
+  g_clear_object (&provider->browser);
+
+  /* Cancel in-flight resolvers */
+  cancel_pending_resolvers (provider);
+
+  /* Remove all discovered sinks */
+  while (provider->sinks->len > 0)
+    {
+      g_autoptr(NdCCSink) sink = g_object_ref (g_ptr_array_index (provider->sinks, 0));
+      g_debug ("NdCCProvider: Removing sink during stop_browsing");
+      g_ptr_array_remove_index (provider->sinks, 0);
+      g_signal_emit_by_name (provider, "sink-removed", sink);
+    }
+
+  /* Clear pending removals */
+  if (provider->pending_removal)
+    {
+      GHashTableIter iter;
+      gpointer key, value;
+      g_hash_table_iter_init (&iter, provider->pending_removal);
+      while (g_hash_table_iter_next (&iter, &key, &value))
+        {
+          NdCCSink *sink = ND_CC_SINK (key);
+          gulong handler_id = GPOINTER_TO_UINT (value);
+          g_signal_handler_disconnect (sink, handler_id);
+        }
+      g_hash_table_remove_all (provider->pending_removal);
+    }
 }

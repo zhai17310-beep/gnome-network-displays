@@ -37,6 +37,8 @@ GSocketClient * nd_cc_provider_get_signalling_client (NdCCProvider *provider);
 gboolean nd_cc_provider_browse (NdCCProvider *provider,
                                 GError      **error);
 
+void nd_cc_provider_stop_browsing (NdCCProvider *provider);
+
 gboolean nd_cc_provider_is_browsing (NdCCProvider *provider);
 
 G_END_DECLS

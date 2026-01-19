@@ -16,6 +16,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <locale.h>
+#include <glib/gi18n.h>
 #include <gst/gst.h>
 #include <glib-object.h>
 #include <gio/gio.h>
@@ -45,6 +47,12 @@ main (int   argc,
       char *argv[])
 {
   g_autoptr(NdDaemon) daemon = NULL;
+
+  /* The display state and protocol names it publishes are translated. */
+  setlocale (LC_ALL, "");
+  bindtextdomain (GETTEXT_PACKAGE, LOCALEDIR);
+  bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
+  textdomain (GETTEXT_PACKAGE);
 
   gst_init (&argc, &argv);
 
