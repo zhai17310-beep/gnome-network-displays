@@ -7,6 +7,7 @@ gnome_nd_common_sources = [
   'nd-sink.c',
   'nd-client-event.c',
   'nd-provider.c',
+  'nd-ui-helpers.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
   'nd-wfd-mice-sink.c',
@@ -136,6 +137,7 @@ gnome_nd_stream_deps += gnome_nd_common_deps
 gnome_nd_client_sources = [
   'client/main.c',
   'client/nd-client.c',
+  'nd-ui-helpers.c',
 ]
 gnome_nd_client_sources += gnome_nd_dbus_manager_sources
 

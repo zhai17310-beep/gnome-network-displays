@@ -27,6 +27,7 @@
 #include "nd-nm-device-registry.h"
 #include "nd-pulseaudio.h"
 #include "nd-sink.h"
+#include "nd-ui-helpers.h"
 #include "nd-window.h"
 
 #ifdef HAVE_AVAHI
@@ -118,6 +119,7 @@ struct _NdWindow
   gboolean wfd_mice_enabled;
 
   /* Template widgets */
+  AdwToastOverlay     *toast_overlay;
   AdwViewStack        *main_stack;
   AdwSpinner          *find_spinner;
 
@@ -143,43 +145,6 @@ static void on_sink_removed (NdMetaProvider *provider,
                              NdSink         *sink,
                              NdWindow       *self);
 
-/* ------------------------------------------------------------
- * Resolution options (same as nd-client)
- * ------------------------------------------------------------ */
-static const struct
-{
-  guint       width;
-  guint       height;
-  gdouble     frequency;
-  gboolean    interlaced;
-  const char *label;
-} resolution_options[] = {
-  /* Auto */
-  {    0,    0,  0.0, FALSE, "Auto" },
-
-  /* CEA resolutions */
-  { 3840, 2160, 60.0, FALSE, "3840 × 2160 @ 60Hz" },
-  { 3840, 2160, 30.0, FALSE, "3840 × 2160 @ 30Hz" },
-  { 1920, 1080, 60.0, FALSE, "1920 × 1080 @ 60Hz" },
-  { 1920, 1080, 30.0, FALSE, "1920 × 1080 @ 30Hz" },
-  { 1280,  720, 60.0, FALSE, "1280 × 720 @ 60Hz" },
-  { 1280,  720, 30.0, FALSE, "1280 × 720 @ 30Hz" },
-  {  720,  576, 50.0, FALSE, "720 × 576 @ 50Hz" },
-  {  720,  480, 60.0, FALSE, "720 × 480 @ 60Hz" },
-  {  640,  480, 60.0, FALSE, "640 × 480 @ 60Hz" },
-
-  /* VESA resolutions */
-  { 1920, 1200, 60.0, FALSE, "1920 × 1200 @ 60Hz" },
-  { 1680, 1050, 60.0, FALSE, "1680 × 1050 @ 60Hz" },
-  { 1600, 1200, 60.0, FALSE, "1600 × 1200 @ 60Hz" },
-  { 1600,  900, 60.0, FALSE, "1600 × 900 @ 60Hz" },
-  { 1440,  900, 60.0, FALSE, "1440 × 900 @ 60Hz" },
-  { 1366,  768, 60.0, FALSE, "1366 × 768 @ 60Hz" },
-  { 1280, 1024, 60.0, FALSE, "1280 × 1024 @ 60Hz" },
-  { 1280,  800, 60.0, FALSE, "1280 × 800 @ 60Hz" },
-  { 1024,  768, 60.0, FALSE, "1024 × 768 @ 60Hz" },
-  {  800,  600, 60.0, FALSE, "800 × 600 @ 60Hz" },
-};
 
 static void update_resolution_menu (NdWindow    *self,
                                     NdSinkEntry *entry);
@@ -187,51 +152,6 @@ static void update_resolution_menu (NdWindow    *self,
 /* ------------------------------------------------------------
  * Pretty print helpers
  * ------------------------------------------------------------ */
-static const char *
-pretty_protocol_name (NdSinkProtocol protocol)
-{
-  switch (protocol)
-    {
-    case ND_SINK_PROTOCOL_WFD_P2P:
-      return "Miracast (Wi‑Fi Direct)";
-
-    case ND_SINK_PROTOCOL_WFD_MICE:
-      return "Miracast (mDNS)";
-
-    case ND_SINK_PROTOCOL_CC:
-      return "Chromecast";
-
-    default:
-      return "Unknown";
-    }
-}
-
-static const char *
-pretty_state_name (NdSinkState state)
-{
-  if (state == ND_SINK_STATE_DISCONNECTED)
-    return _("Available");
-
-  if (state & ND_SINK_STATE_ERROR)
-    return _("Error");
-
-  if (state & ND_SINK_STATE_STREAMING)
-    return _("Streaming");
-
-  if (state & ND_SINK_STATE_WAIT_STREAMING)
-    return _("Starting stream…");
-
-  if (state & ND_SINK_STATE_WAIT_SOCKET)
-    return _("Connecting…");
-
-  if (state & ND_SINK_STATE_WAIT_P2P)
-    return _("Establishing P2P…");
-
-  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
-    return _("Checking firewall…");
-
-  return _("Unknown");
-}
 
 /* ------------------------------------------------------------
  * Update visible page based on state
@@ -541,6 +461,89 @@ sink_create_audio_source_cb (NdWindow *self, NdSink *sink)
 /* ------------------------------------------------------------
  * Sink state change handler
  * ------------------------------------------------------------ */
+
+/* Join a string-object list model ("missing codec" lists) for display */
+static gchar *
+string_list_model_join (GListModel *model)
+{
+  g_autoptr(GString) str = NULL;
+  guint n;
+
+  if (!model || (n = g_list_model_get_n_items (model)) == 0)
+    return NULL;
+
+  str = g_string_new (NULL);
+  for (guint i = 0; i < n; i++)
+    {
+      g_autoptr(GObject) item = g_list_model_get_item (model, i);
+      g_autofree gchar *s = NULL;
+
+      g_object_get (item, "string", &s, NULL);
+      if (!s)
+        continue;
+      if (str->len)
+        g_string_append (str, ", ");
+      g_string_append (str, s);
+    }
+
+  return g_string_free (g_steal_pointer (&str), FALSE);
+}
+
+static void
+nd_window_show_toast (NdWindow *self, gchar *message)
+{
+  g_autofree gchar *owned = message;
+  AdwToast *toast;
+
+  if (!self->toast_overlay)
+    return;
+
+  /* Plain text: messages carry display names. */
+  toast = adw_toast_new (owned);
+  adw_toast_set_use_markup (toast, FALSE);
+  adw_toast_overlay_add_toast (self->toast_overlay, toast);
+}
+
+/* Tell the user WHY streaming failed (the old UI had an error page) */
+static void
+nd_window_show_stream_error (NdWindow *self, NdSink *sink)
+{
+  g_autofree gchar *display_name = NULL;
+  g_autofree gchar *missing_firewall_zone = NULL;
+
+  g_autoptr(GListModel) missing_video = NULL;
+  g_autoptr(GListModel) missing_audio = NULL;
+  g_autofree gchar *video_names = NULL;
+  g_autofree gchar *audio_names = NULL;
+
+  g_object_get (sink,
+                "display-name", &display_name,
+                "missing-video-codec", &missing_video,
+                "missing-audio-codec", &missing_audio,
+                "missing-firewall-zone", &missing_firewall_zone,
+                NULL);
+
+  video_names = string_list_model_join (missing_video);
+  audio_names = string_list_model_join (missing_audio);
+
+  if (video_names || audio_names)
+    nd_window_show_toast (self,
+                          g_strdup_printf (_("Streaming to “%s” failed — missing GStreamer elements: %s%s%s"),
+                                           display_name ? display_name : "?",
+                                           video_names ? video_names : "",
+                                           (video_names && audio_names) ? ", " : "",
+                                           audio_names ? audio_names : ""));
+  else if (missing_firewall_zone && *missing_firewall_zone)
+    nd_window_show_toast (self,
+                          g_strdup_printf (_("Streaming to “%s” failed — firewalld zone “%s” is not available"),
+                                           display_name ? display_name : "?",
+                                           missing_firewall_zone));
+  else
+    nd_window_show_toast (self,
+                          g_strdup_printf (_("Streaming to “%s” failed"),
+                                           display_name ? display_name : "?"));
+}
+
 static void
 on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
 {
@@ -564,6 +567,9 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
     {
       g_debug ("NdWindow: Stream ended (state=%s), cleaning up",
                state == ND_SINK_STATE_DISCONNECTED ? "disconnected" : "error");
+
+      if (state & ND_SINK_STATE_ERROR)
+        nd_window_show_stream_error (self, sink);
 
       if (entry->state_handler_id)
         {
@@ -595,6 +601,7 @@ nd_screencast_started_cb (GObject      *source_object,
 {
   g_autoptr(GError) error = NULL;
   XdpSession *session = XDP_SESSION (source_object);
+  NdWindow *self = ND_WINDOW (user_data);
 
   if (!xdp_session_start_finish (session, result, &error))
     {
@@ -604,7 +611,15 @@ nd_screencast_started_cb (GObject      *source_object,
 
           if (g_error_matches (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
             g_warning ("Screencasting portal is unavailable!");
+
+          nd_window_show_toast (self,
+                                g_strdup (_("Could not start screen sharing — the screencast portal is unavailable")));
         }
+
+      /* Stop the sink we started for this session, if any */
+      if (self->streaming_entry && self->streaming_entry->stream_sink)
+        nd_sink_stop_stream (self->streaming_entry->stream_sink);
+
       return;
     }
   g_debug ("NdWindow: Screencast session started");
@@ -679,8 +694,8 @@ update_sink_row (NdWindow *self, NdSinkEntry *entry)
                                  display_name ? display_name : "Unknown Display");
 
   /* Set subtitle with state and protocol */
-  const char *state_str = pretty_state_name (state);
-  const char *proto_str = pretty_protocol_name (protocol);
+  const char *state_str = nd_pretty_state_name (state);
+  const char *proto_str = nd_pretty_protocol_name (protocol);
   g_autofree gchar *subtitle = g_strdup_printf ("%s • %s", state_str, proto_str);
   adw_action_row_set_subtitle (entry->row, subtitle);
 
@@ -763,8 +778,11 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
   if (!uuid)
     return;
 
+  gsize n_options = 0;
+  const NdResolutionOption *resolution_options = nd_resolution_options_get (&n_options);
+
   GMenu *res_menu = g_menu_new ();
-  for (gsize i = 0; i < G_N_ELEMENTS (resolution_options); i++)
+  for (gsize i = 0; i < n_options; i++)
     {
       gboolean is_selected = (entry->width == resolution_options[i].width &&
                               entry->height == resolution_options[i].height &&
@@ -834,6 +852,8 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
   if (!self->portal)
     {
       g_warning ("Cannot start streaming - no portal!");
+      nd_window_show_toast (self,
+                            g_strdup (_("Cannot start streaming — the screencast portal is unavailable")));
       return;
     }
 
@@ -865,6 +885,12 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
       self->streaming_entry = NULL;
       return;
     }
+
+  /* Hand the selected resolution to the streaming sink; it is stored
+   * and honored during protocol negotiation when no media exists yet. */
+  if (entry->width > 0 && entry->height > 0)
+    nd_sink_set_resolution (entry->stream_sink,
+                            entry->width, entry->height, entry->frequency);
 
   /* Connect state handler immediately to catch all state changes */
   entry->state_handler_id = g_signal_connect (entry->stream_sink,
@@ -948,6 +974,7 @@ create_sink_entry (NdWindow *self, NdSink *sink)
 
   /* Create row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
+  adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (entry->row), FALSE);
   adw_preferences_group_add (self->displays_group, GTK_WIDGET (entry->row));
 
   gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), TRUE);
@@ -1242,6 +1269,7 @@ gnome_nd_window_class_init (NdWindowClass *klass)
 
   gtk_widget_class_set_template_from_resource (widget_class,
                                                "/org/gnome/NetworkDisplays/nd-app.ui");
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, toast_overlay);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, main_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, find_spinner);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, preferences_page);

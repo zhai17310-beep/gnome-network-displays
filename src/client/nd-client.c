@@ -16,6 +16,7 @@
 #include "nd-dbus-manager.h"
 #include "nd-client.h"
 #include "nd-sink.h"
+#include "nd-ui-helpers.h"
 
 /* ------------------------------------------------------------
  * DisplayInfo: local representation of a display
@@ -27,6 +28,11 @@ typedef struct
   guint32 priority;
   guint32 state;
   guint32 protocol;
+
+  /* Diagnostics exported by the daemon (may be NULL) */
+  char *missing_video_codecs;
+  char *missing_audio_codecs;
+  char *missing_firewall_zone;
 } DisplayInfo;
 
 static void
@@ -38,6 +44,9 @@ display_info_free (gpointer data)
     return;
   g_free (s->uuid);
   g_free (s->display_name);
+  g_free (s->missing_video_codecs);
+  g_free (s->missing_audio_codecs);
+  g_free (s->missing_firewall_zone);
   g_free (s);
 }
 
@@ -142,63 +151,6 @@ struct _NdClientClass
 
 G_DEFINE_TYPE (NdClient, nd_client, ADW_TYPE_APPLICATION_WINDOW)
 
-/* ------------------------------------------------------------
- * Helpers: pretty-print protocol and state
- * ------------------------------------------------------------ */
-static const char *
-pretty_protocol_name (guint32 protocol)
-{
-  switch (protocol)
-    {
-    case ND_SINK_PROTOCOL_META:
-      return "Meta (Internal)";
-
-    case ND_SINK_PROTOCOL_DUMMY_WFD_P2P:
-      return "Dummy Miracast (Internal)";
-
-    case ND_SINK_PROTOCOL_DUMMY_CC:
-      return "Dummy Chromecast (Internal)";
-
-    case ND_SINK_PROTOCOL_WFD_P2P:
-      return "Miracast (Wi‑Fi Direct)";
-
-    case ND_SINK_PROTOCOL_WFD_MICE:
-      return "Miracast (mDNS)";
-
-    case ND_SINK_PROTOCOL_CC:
-      return "Chromecast";
-
-    default:
-      return "Unknown Protocol";
-    }
-}
-
-static const char *
-pretty_state_name (guint32 state)
-{
-  if (state == ND_SINK_STATE_DISCONNECTED)
-    return "Disconnected";
-
-  if (state & ND_SINK_STATE_ERROR)
-    return "Error";
-
-  if (state & ND_SINK_STATE_STREAMING)
-    return "Streaming";
-
-  if (state & ND_SINK_STATE_WAIT_STREAMING)
-    return "Waiting for Streaming";
-
-  if (state & ND_SINK_STATE_WAIT_SOCKET)
-    return "Waiting for Socket";
-
-  if (state & ND_SINK_STATE_WAIT_P2P)
-    return "Waiting for P2P";
-
-  if (state & ND_SINK_STATE_ENSURE_FIREWALL)
-    return "Ensuring Firewall";
-
-  return "Unknown State";
-}
 
 /* ------------------------------------------------------------
  * Update visible stack page based on state
@@ -313,12 +265,29 @@ render_display_from_entry (NdClient *self, NdDisplayEntry *entry)
 
   adw_preferences_row_set_title (ADW_PREFERENCES_ROW (entry->row), name);
 
-  const char *state_str = pretty_state_name (entry->info->state);
-  const char *proto_str = pretty_protocol_name (entry->info->protocol);
+  const char *state_str = nd_pretty_state_name (entry->info->state);
+  const char *proto_str = nd_pretty_protocol_name (entry->info->protocol);
 
-  char *subtitle = g_strdup_printf ("%s • %s",
-                                    state_str,
-                                    proto_str);
+  /* Surface the daemon's diagnostics so an "Error" row tells the user
+  * what is actually wrong (missing encoders, firewalld zone, ...). */
+  g_autofree char *diagnostic = NULL;
+  if (entry->info->missing_video_codecs || entry->info->missing_audio_codecs)
+    diagnostic = g_strdup_printf (_("Missing codecs: %s%s%s"),
+                                  entry->info->missing_video_codecs ?
+                                  entry->info->missing_video_codecs : "",
+                                  (entry->info->missing_video_codecs &&
+                                   entry->info->missing_audio_codecs) ? ", " : "",
+                                  entry->info->missing_audio_codecs ?
+                                  entry->info->missing_audio_codecs : "");
+  else if (entry->info->missing_firewall_zone)
+    diagnostic = g_strdup_printf (_("Missing firewalld zone: %s"),
+                                  entry->info->missing_firewall_zone);
+
+  char *subtitle;
+  if (diagnostic)
+    subtitle = g_strdup_printf ("%s • %s\n%s", state_str, proto_str, diagnostic);
+  else
+    subtitle = g_strdup_printf ("%s • %s", state_str, proto_str);
   adw_action_row_set_subtitle (entry->row, subtitle);
   g_free (subtitle);
 
@@ -432,96 +401,6 @@ on_stop_button_clicked (GtkButton *button, gpointer user_data)
  * Resolution menu action handler
  * ------------------------------------------------------------ */
 
-/* Resolution options - all WFD CEA, VESA, and HH resolutions
- * width=0 means "Auto" - let the sink decide
- *
- * Interlaced modes are left out: the menu action carries only (width,
- * height, frequency), so each would select and mark its progressive twin.
- */
-static const struct
-{
-  guint       width;
-  guint       height;
-  gdouble     frequency;
-  gboolean    interlaced;
-  const char *label;
-} resolution_options[] = {
-  /* Auto */
-  {    0,    0,  0.0, FALSE, "Auto" },
-
-  /* CEA resolutions */
-  { 3840, 2160, 60.0, FALSE, "3840 × 2160 @ 60Hz" },
-  { 3840, 2160, 50.0, FALSE, "3840 × 2160 @ 50Hz" },
-  { 3840, 2160, 30.0, FALSE, "3840 × 2160 @ 30Hz" },
-  { 3840, 2160, 25.0, FALSE, "3840 × 2160 @ 25Hz" },
-  { 3840, 2160, 24.0, FALSE, "3840 × 2160 @ 24Hz" },
-  { 4096, 2160, 60.0, FALSE, "4096 × 2160 @ 60Hz" },
-  { 4096, 2160, 50.0, FALSE, "4096 × 2160 @ 50Hz" },
-  { 4096, 2160, 30.0, FALSE, "4096 × 2160 @ 30Hz" },
-  { 4096, 2160, 25.0, FALSE, "4096 × 2160 @ 25Hz" },
-  { 4096, 2160, 24.0, FALSE, "4096 × 2160 @ 24Hz" },
-  { 1920, 1080, 60.0, FALSE, "1920 × 1080 @ 60Hz" },
-  { 1920, 1080, 50.0, FALSE, "1920 × 1080 @ 50Hz" },
-  { 1920, 1080, 30.0, FALSE, "1920 × 1080 @ 30Hz" },
-  { 1920, 1080, 25.0, FALSE, "1920 × 1080 @ 25Hz" },
-  { 1920, 1080, 24.0, FALSE, "1920 × 1080 @ 24Hz" },
-  { 1280,  720, 60.0, FALSE, "1280 × 720 @ 60Hz" },
-  { 1280,  720, 50.0, FALSE, "1280 × 720 @ 50Hz" },
-  { 1280,  720, 30.0, FALSE, "1280 × 720 @ 30Hz" },
-  { 1280,  720, 25.0, FALSE, "1280 × 720 @ 25Hz" },
-  { 1280,  720, 24.0, FALSE, "1280 × 720 @ 24Hz" },
-  {  720,  576, 50.0, FALSE, "720 × 576 @ 50Hz" },
-  {  720,  480, 60.0, FALSE, "720 × 480 @ 60Hz" },
-  {  640,  480, 60.0, FALSE, "640 × 480 @ 60Hz" },
-
-  /* VESA resolutions */
-  { 2560, 1600, 60.0, FALSE, "2560 × 1600 @ 60Hz" },
-  { 2560, 1600, 30.0, FALSE, "2560 × 1600 @ 30Hz" },
-  { 2560, 1440, 60.0, FALSE, "2560 × 1440 @ 60Hz" },
-  { 2560, 1440, 30.0, FALSE, "2560 × 1440 @ 30Hz" },
-  { 1920, 1200, 30.0, FALSE, "1920 × 1200 @ 30Hz" },
-  { 1680, 1050, 60.0, FALSE, "1680 × 1050 @ 60Hz" },
-  { 1680, 1050, 30.0, FALSE, "1680 × 1050 @ 30Hz" },
-  { 1680, 1024, 30.0, FALSE, "1680 × 1024 @ 30Hz" },
-  { 1600, 1200, 60.0, FALSE, "1600 × 1200 @ 60Hz" },
-  { 1600, 1200, 30.0, FALSE, "1600 × 1200 @ 30Hz" },
-  { 1600,  900, 60.0, FALSE, "1600 × 900 @ 60Hz" },
-  { 1600,  900, 30.0, FALSE, "1600 × 900 @ 30Hz" },
-  { 1440,  900, 60.0, FALSE, "1440 × 900 @ 60Hz" },
-  { 1440,  900, 30.0, FALSE, "1440 × 900 @ 30Hz" },
-  { 1400, 1050, 60.0, FALSE, "1400 × 1050 @ 60Hz" },
-  { 1400, 1050, 30.0, FALSE, "1400 × 1050 @ 30Hz" },
-  { 1366,  768, 60.0, FALSE, "1366 × 768 @ 60Hz" },
-  { 1366,  768, 30.0, FALSE, "1366 × 768 @ 30Hz" },
-  { 1360,  768, 60.0, FALSE, "1360 × 768 @ 60Hz" },
-  { 1360,  768, 30.0, FALSE, "1360 × 768 @ 30Hz" },
-  { 1280, 1024, 60.0, FALSE, "1280 × 1024 @ 60Hz" },
-  { 1280, 1024, 30.0, FALSE, "1280 × 1024 @ 30Hz" },
-  { 1280,  800, 60.0, FALSE, "1280 × 800 @ 60Hz" },
-  { 1280,  800, 30.0, FALSE, "1280 × 800 @ 30Hz" },
-  { 1280,  768, 60.0, FALSE, "1280 × 768 @ 60Hz" },
-  { 1280,  768, 30.0, FALSE, "1280 × 768 @ 30Hz" },
-  { 1152,  864, 60.0, FALSE, "1152 × 864 @ 60Hz" },
-  { 1152,  864, 30.0, FALSE, "1152 × 864 @ 30Hz" },
-  { 1024,  768, 60.0, FALSE, "1024 × 768 @ 60Hz" },
-  { 1024,  768, 30.0, FALSE, "1024 × 768 @ 30Hz" },
-  {  800,  600, 60.0, FALSE, "800 × 600 @ 60Hz" },
-  {  800,  600, 30.0, FALSE, "800 × 600 @ 30Hz" },
-
-  /* HH (handheld) resolutions */
-  {  960,  540, 60.0, FALSE, "960 × 540 @ 60Hz" },
-  {  960,  540, 30.0, FALSE, "960 × 540 @ 30Hz" },
-  {  864,  480, 60.0, FALSE, "864 × 480 @ 60Hz" },
-  {  864,  480, 30.0, FALSE, "864 × 480 @ 30Hz" },
-  {  854,  480, 60.0, FALSE, "854 × 480 @ 60Hz" },
-  {  854,  480, 30.0, FALSE, "854 × 480 @ 30Hz" },
-  {  848,  480, 60.0, FALSE, "848 × 480 @ 60Hz" },
-  {  848,  480, 30.0, FALSE, "848 × 480 @ 30Hz" },
-  {  800,  480, 60.0, FALSE, "800 × 480 @ 60Hz" },
-  {  800,  480, 30.0, FALSE, "800 × 480 @ 30Hz" },
-  {  640,  360, 60.0, FALSE, "640 × 360 @ 60Hz" },
-  {  640,  360, 30.0, FALSE, "640 × 360 @ 30Hz" },
-};
 
 /* Forward declaration */
 static void update_resolution_menu (NdClient       *self,
@@ -708,8 +587,11 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
   if (!entry || !entry->resolution_button || !entry->info)
     return;
 
+  gsize n_options = 0;
+  const NdResolutionOption *resolution_options = nd_resolution_options_get (&n_options);
+
   GMenu *res_menu = g_menu_new ();
-  for (gsize i = 0; i < G_N_ELEMENTS (resolution_options); i++)
+  for (gsize i = 0; i < n_options; i++)
     {
       /* Check if this is the currently selected resolution */
       gboolean is_selected = (entry->width == resolution_options[i].width &&
@@ -774,6 +656,7 @@ create_display_entry (NdClient *self, DisplayInfo *info)
 
   /* Create the row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
+  adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (entry->row), FALSE);
   adw_preferences_group_add (self->displays_group, GTK_WIDGET (entry->row));
 
   gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), TRUE);
@@ -868,6 +751,9 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       guint32 protocol = 0;
 
       const gchar *stream_unit_name = NULL;
+      g_auto(GStrv) missing_video = NULL;
+      g_auto(GStrv) missing_audio = NULL;
+      const gchar *missing_firewall_zone = NULL;
 
       g_variant_lookup (display_dict, "uuid", "&s", &uuid);
       g_variant_lookup (display_dict, "display-name", "&s", &display_name);
@@ -875,6 +761,9 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "state", "u", &state);
       g_variant_lookup (display_dict, "protocol", "u", &protocol);
       g_variant_lookup (display_dict, "stream-unit-name", "&s", &stream_unit_name);
+      g_variant_lookup (display_dict, "missing-video-codecs", "^as", &missing_video);
+      g_variant_lookup (display_dict, "missing-audio-codecs", "^as", &missing_audio);
+      g_variant_lookup (display_dict, "missing-firewall-zone", "&s", &missing_firewall_zone);
 
       if (!uuid || !*uuid)
         {
@@ -926,8 +815,19 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
             }
 
           g_debug ("NdClient: Updated display %s, state=%s",
-                   uuid, pretty_state_name (state));
+                   uuid, nd_pretty_state_name (state));
         }
+
+      /* Refresh diagnostics (may appear or clear between updates) */
+      g_clear_pointer (&entry->info->missing_video_codecs, g_free);
+      g_clear_pointer (&entry->info->missing_audio_codecs, g_free);
+      g_clear_pointer (&entry->info->missing_firewall_zone, g_free);
+      if (missing_video && missing_video[0])
+        entry->info->missing_video_codecs = g_strjoinv (", ", missing_video);
+      if (missing_audio && missing_audio[0])
+        entry->info->missing_audio_codecs = g_strjoinv (", ", missing_audio);
+      if (missing_firewall_zone && *missing_firewall_zone)
+        entry->info->missing_firewall_zone = g_strdup (missing_firewall_zone);
 
       render_display_from_entry (self, entry);
 

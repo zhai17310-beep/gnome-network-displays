@@ -12,3 +12,4 @@ src/app/nd-app.ui
 src/client/main.c
 src/client/nd-client.c
 src/client/nd-client.ui
+src/nd-ui-helpers.c

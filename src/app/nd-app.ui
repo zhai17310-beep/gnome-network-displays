@@ -9,6 +9,8 @@
     <property name="icon-name">org.gnome.NetworkDisplays</property>
 
     <child>
+      <object class="AdwToastOverlay" id="toast_overlay">
+        <property name="child">
       <object class="AdwToolbarView">
         <child type="top">
           <object class="AdwHeaderBar">
@@ -155,6 +157,8 @@
             </child>
 
           </object>
+        </property>
+      </object>
         </property>
       </object>
     </child>
