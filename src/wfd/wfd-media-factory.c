@@ -533,10 +533,18 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   guint gop_size = resolution->refresh_rate;
   guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
 
-  /* Limit initial video bitrate to 512kBit/s to ensure we don't
-   * saturate the wifi link.
-   * This is a rather bad method, but it kind of works. */
-  bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
+  /* If the sink provided a maximum bitrate via MS-WFDPE, use that.
+   * Otherwise, limit initial video bitrate to 512kBit/s to ensure we don't
+   * saturate the wifi link. */
+  if (params->ms_max_bitrate > 0)
+    {
+      /* Not below 1 Mbit/s: a smaller cap would make the stream unusable. */
+      guint32 ms_bitrate_kbit = MAX (params->ms_max_bitrate / 1000, 1000);
+      bitrate_kbit = MIN (bitrate_kbit, ms_bitrate_kbit);
+      g_debug ("WfdMediaFactory: Using MS-WFDPE max bitrate: %u kbit/s", bitrate_kbit);
+    }
+  else
+    bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
 
   if (resolution->interlaced)
     g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");
@@ -547,11 +555,13 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   if (encoder_impl == ELEMENT_VAAPIH264)
     quirks = WFD_QUIRK_NO_IDR;
 
-  if (params->rtcp_port_invalid)
+  if (params->rtcp_port_invalid && !params->ms_rtcp_capability)
     {
       g_debug ("WfdMediaFactory: Detected potential RTCP port issue, disabling keep-alive");
       quirks |= WFD_QUIRK_NO_KEEPALIVE;
     }
+  else if (params->ms_rtcp_capability)
+    g_debug ("WfdMediaFactory: Sink supports MS-WFDPE RTCP capability");
 
   /* Decrease the number of keyframes if the device is able to request
    * IDRs by itself.

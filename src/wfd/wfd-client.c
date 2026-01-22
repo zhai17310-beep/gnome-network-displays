@@ -39,6 +39,9 @@ struct _WfdClient
   guint   requested_width;
   guint   requested_height;
   gdouble requested_refresh_rate;
+
+  /* MS-WFDPE: Display Source Identification (section 2.5) */
+  gchar *connection_id;
 };
 
 G_DEFINE_TYPE (WfdClient, wfd_client, GST_TYPE_RTSP_CLIENT)
@@ -70,6 +73,7 @@ wfd_client_finalize (GObject *object)
   g_debug ("WfdClient: Finalize");
 
   g_clear_pointer (&self->params, wfd_params_free);
+  g_clear_pointer (&self->connection_id, g_free);
 
   if (self->keep_alive_source_id)
     g_source_remove (self->keep_alive_source_id);
@@ -498,10 +502,12 @@ wfd_client_params_set (GstRTSPClient *client, GstRTSPContext *ctx)
       split_line = g_strsplit (*line, ":", 2);
 
       option = g_strstrip (split_line[0]);
+      /* Default to "" (not NULL) so the value-consuming branches below can safely
+       * g_str_equal()/g_strsplit() a SET_PARAMETER line that carried no value. */
       if (split_line[1])
         value = g_strstrip (split_line[1]);
       else
-        value = NULL;
+        value = "";
 
       if (g_str_equal (option, "wfd_idr_request"))
         {
@@ -526,6 +532,69 @@ wfd_client_params_set (GstRTSPClient *client, GstRTSPContext *ctx)
             }
           else
             g_debug ("Cannot force key frame currently, no media!");
+        }
+      /* MS-WFDPE: Latency management SET_PARAMETER (section 2.4) */
+      else if (g_str_equal (option, "microsoft_latency_management_capability"))
+        {
+          if (g_str_equal (value, "low"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_LOW;
+              g_debug ("WfdClient: Latency mode set to LOW");
+            }
+          else if (g_str_equal (value, "normal"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_NORMAL;
+              g_debug ("WfdClient: Latency mode set to NORMAL");
+            }
+          else if (g_str_equal (value, "high"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_HIGH;
+              g_debug ("WfdClient: Latency mode set to HIGH");
+            }
+          else
+            g_warning ("WfdClient: Unknown latency mode: %s", value);
+        }
+      /* MS-WFDPE: Audio mute SET_PARAMETER (section 2.12) */
+      else if (g_str_equal (option, "microsoft_audio_mute"))
+        {
+          if (g_str_equal (value, "1"))
+            {
+              self->params->ms_audio_muted = TRUE;
+              g_debug ("WfdClient: Audio muted by sink request");
+            }
+          else if (g_str_equal (value, "0"))
+            {
+              self->params->ms_audio_muted = FALSE;
+              g_debug ("WfdClient: Audio unmuted by sink request");
+            }
+          else
+            g_warning ("WfdClient: Unknown audio mute value: %s", value);
+        }
+      /* MS-WFDPE: Multi-screen management SET_PARAMETER (section 2.11) */
+      else if (g_str_equal (option, "microsoft_multiscreen_projection"))
+        {
+          g_auto(GStrv) split_value = NULL;
+          split_value = g_strsplit (value, " ", 4);
+
+          if (split_value == NULL || split_value[0] == NULL)
+            g_debug ("WfdClient: Ignoring empty multiscreen projection parameter");
+          else if (g_str_equal (split_value[0], "primary"))
+            g_debug ("WfdClient: Multiscreen projection set to PRIMARY");
+          else if (g_str_equal (split_value[0], "secondary"))
+            {
+              if (g_strv_length (split_value) == 4)
+                {
+                  guint width = g_ascii_strtoull (split_value[1], NULL, 10);
+                  guint height = g_ascii_strtoull (split_value[2], NULL, 10);
+                  guint bitrate = g_ascii_strtoull (split_value[3], NULL, 10);
+                  g_debug ("WfdClient: Multiscreen projection set to SECONDARY "
+                           "(recommended: %ux%u @ %u bps)", width, height, bitrate);
+                }
+              else
+                g_debug ("WfdClient: Multiscreen projection set to SECONDARY");
+            }
+          else
+            g_warning ("WfdClient: Unknown multiscreen projection value: %s", value);
         }
       else
         g_debug ("Ignoring unknown parameter %s", option);
@@ -594,6 +663,7 @@ wfd_client_pre_options_request (GstRTSPClient *client, GstRTSPContext *ctx)
 static void
 wfd_client_send_message (GstRTSPClient *client, GstRTSPContext *ctx, GstRTSPMessage *msg)
 {
+  WfdClient *self = WFD_CLIENT (client);
   gchar *hdr = NULL;
 
   /* Hook for sending a message. */
@@ -608,6 +678,18 @@ wfd_client_send_message (GstRTSPClient *client, GstRTSPContext *ctx, GstRTSPMess
 
       gst_rtsp_message_remove_header (msg, GST_RTSP_HDR_PUBLIC, -1);
       gst_rtsp_message_add_header (msg, GST_RTSP_HDR_PUBLIC, new_hdr);
+
+      /* MS-WFDPE: Add Server header for Display Source Identification (section 2.5),
+       * in place of the RTSP server's own. */
+      gst_rtsp_message_remove_header (msg, GST_RTSP_HDR_SERVER, -1);
+      if (self->connection_id)
+        {
+          g_autofree gchar *server_hdr = NULL;
+          server_hdr = g_strdup_printf ("GNOMENetworkDisplays/1.0 guid/%s", self->connection_id);
+          gst_rtsp_message_add_header (msg, GST_RTSP_HDR_SERVER, server_hdr);
+        }
+      else
+        gst_rtsp_message_add_header (msg, GST_RTSP_HDR_SERVER, "GNOMENetworkDisplays/1.0");
     }
 
   /* Strip away any ;timeout=30 from outgoing messages. This seems to be
@@ -644,6 +726,12 @@ wfd_client_class_init (WfdClientClass *klass)
   client_class->send_message = wfd_client_send_message;
 }
 
+static gchar *
+wfd_client_generate_connection_id (void)
+{
+  return g_uuid_string_random ();
+}
+
 static void
 wfd_client_init (WfdClient *self)
 {
@@ -654,6 +742,7 @@ wfd_client_init (WfdClient *self)
 
   self->init_state = INIT_STATE_M0_INVALID;
   self->params = wfd_params_new ();
+  self->connection_id = wfd_client_generate_connection_id ();
 }
 
 void

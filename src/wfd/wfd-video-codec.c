@@ -84,10 +84,36 @@ static const WfdResolution hh_resolutions[] = {
   {848, 480, 60, FALSE},
 };
 
+/* MS-WFDPE section 2.7.1.2.1: microsoft_video_formats resolutions (3:2 aspect ratio) */
+static const WfdResolution ms_resolutions[] = {
+  {1920, 1280, 30, FALSE},  /* Index 0 */
+  {1920, 1280, 60, FALSE},  /* Index 1 */
+  {1920, 1280, 24, FALSE},  /* Index 2 */
+  {2160, 1440, 30, FALSE},  /* Index 3 */
+  {2160, 1440, 60, FALSE},  /* Index 4 */
+  {2160, 1440, 24, FALSE},  /* Index 5 */
+  {2256, 1504, 30, FALSE},  /* Index 6 */
+  {2256, 1504, 60, FALSE},  /* Index 7 */
+  {2256, 1504, 24, FALSE},  /* Index 8 */
+  {2736, 1824, 30, FALSE},  /* Index 9 */
+  {2736, 1824, 60, FALSE},  /* Index 10 */
+  {2736, 1824, 24, FALSE},  /* Index 11 */
+  {3000, 2000, 30, FALSE},  /* Index 12 */
+  {3000, 2000, 60, FALSE},  /* Index 13 */
+  {3000, 2000, 24, FALSE},  /* Index 14 */
+  {3240, 2160, 30, FALSE},  /* Index 15 */
+  {3240, 2160, 60, FALSE},  /* Index 16 */
+  {3240, 2160, 24, FALSE},  /* Index 17 */
+  {4500, 3000, 30, FALSE},  /* Index 18 */
+  {4500, 3000, 60, FALSE},  /* Index 19 */
+  {4500, 3000, 24, FALSE},  /* Index 20 */
+};
+
 enum {
   RESOLUTION_TABLE_CEA   = 0x00,
   RESOLUTION_TABLE_HH    = 0x01,
   RESOLUTION_TABLE_VESA  = 0x02,
+  RESOLUTION_TABLE_MS    = 0x03,
 };
 
 const WfdResolution *
@@ -110,6 +136,11 @@ resolution_table_lookup (gint table, guint offset)
     {
       resolutions = vesa_resolutions;
       length = G_N_ELEMENTS (vesa_resolutions);
+    }
+  else if (table == RESOLUTION_TABLE_MS)
+    {
+      resolutions = ms_resolutions;
+      length = G_N_ELEMENTS (ms_resolutions);
     }
   else
     g_return_val_if_reached (NULL);
@@ -140,6 +171,11 @@ sup_for_resolution (gint table, const WfdResolution *resolution)
     {
       resolutions = vesa_resolutions;
       length = G_N_ELEMENTS (vesa_resolutions);
+    }
+  else if (table == RESOLUTION_TABLE_MS)
+    {
+      resolutions = ms_resolutions;
+      length = G_N_ELEMENTS (ms_resolutions);
     }
   else
     g_return_val_if_reached (0);
@@ -202,6 +238,14 @@ wfd_video_codec_copy (WfdVideoCodec *self)
   copy->level   = self->level;
   copy->latency = self->latency;
   copy->native = wfd_resolution_copy (self->native);
+  copy->cea_sup = self->cea_sup;
+  copy->vesa_sup = self->vesa_sup;
+  copy->hh_sup = self->hh_sup;
+  copy->ms_sup = self->ms_sup;
+  copy->min_slice_size = self->min_slice_size;
+  copy->max_slice_num = self->max_slice_num;
+  copy->max_slice_size_ratio = self->max_slice_size_ratio;
+  copy->frame_skipping_allowed = self->frame_skipping_allowed;
 
   return copy;
 }
@@ -376,6 +420,7 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
   WfdResolution *resolution;
 
   g_autoptr(GList) res = NULL;
+  guint64 bits64;
   guint32 bits, i;
 
   i = 0;
@@ -420,8 +465,24 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
       i++;
     }
 
+  /* MS-WFDPE section 2.7.1.2: microsoft_video_formats (3:2 aspect ratio resolutions) */
+  i = 0;
+  for (bits64 = self->ms_sup; bits64; bits64 = bits64 >> 1)
+    {
+      if (bits64 & 0x1)
+        {
+          resolution = (gpointer) resolution_table_lookup (RESOLUTION_TABLE_MS, i);
+          if (resolution)
+            res = g_list_append (res, resolution);
+          else
+            g_warning ("Resolution %d not found in table MS, but was in suppliments 0x%" G_GINT64_MODIFIER "X\n", i, self->ms_sup);
+        }
+      i++;
+    }
+
   return g_steal_pointer (&res);
 }
+
 
 /**
  * wfd_video_codec_get_descriptor_for_resolution:

@@ -30,6 +30,7 @@ struct _WfdVideoCodec
   guint32        cea_sup;
   guint32        vesa_sup;
   guint32        hh_sup;
+  guint64        ms_sup;
 
   guint32        min_slice_size;
   gint           max_slice_num        : 10;
