@@ -108,6 +108,17 @@ gnome_nd_stream_sources += gnome_nd_common_sources
 gnome_nd_stream_deps = []
 gnome_nd_stream_deps += gnome_nd_common_deps
 
+# Pipewire sink sources and dependencies
+gnome_nd_pw_sink_sources = [
+  'pw-sink/main.c',
+  'pw-sink/nd-pw-sink.c',
+]
+
+gnome_nd_pw_sink_sources += gnome_nd_common_sources
+
+gnome_nd_pw_sink_deps = []
+gnome_nd_pw_sink_deps += gnome_nd_common_deps
+
 # App sources and dependencies
 gnome_nd_app_sources = [
   'app/main.c',
@@ -138,6 +149,16 @@ if build_daemon
   executable('gnome-network-displays-stream',
     gnome_nd_stream_sources,
     dependencies: gnome_nd_stream_deps,
+    install: true,
+    link_with: [wfd_server, cc_cast_channel],
+    install_dir: join_paths(get_option('prefix'), 'libexec')
+  )
+endif
+
+if build_pw_sink
+  executable('gnome-network-displays-pw-sink',
+    gnome_nd_pw_sink_sources,
+    dependencies: gnome_nd_pw_sink_deps,
     install: true,
     link_with: [wfd_server, cc_cast_channel],
     install_dir: join_paths(get_option('prefix'), 'libexec')

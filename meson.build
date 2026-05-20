@@ -31,6 +31,7 @@ add_project_arguments([
 
 enable_firewalld_zone = get_option('firewalld_zone')
 build_daemon = get_option('build_daemon')
+build_pw_sink = get_option('build_pw_sink')
 build_app = get_option('build_app')
 
 subdir('data')
