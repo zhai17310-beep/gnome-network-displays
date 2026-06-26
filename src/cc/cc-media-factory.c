@@ -41,6 +41,33 @@ enum {
 
 static guint signals[NR_SIGNALS];
 
+static void
+set_encoder_rate_control_fallback (GstElement *encoder)
+{
+  static const gchar *fallbacks[] = { "cqp", "vbr", "cbr", NULL };
+  GParamSpec *pspec;
+  GEnumClass *enum_class;
+  guint i;
+
+  pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "rate-control");
+  if (!pspec || !G_IS_PARAM_SPEC_ENUM (pspec))
+    return;
+
+  enum_class = G_PARAM_SPEC_ENUM (pspec)->enum_class;
+  for (i = 0; fallbacks[i] != NULL; i++)
+    {
+      GEnumValue *value = g_enum_get_value_by_nick (enum_class, fallbacks[i]);
+
+      if (!value)
+        continue;
+
+      g_object_set (encoder,
+                    "rate-control", value->value,
+                    NULL);
+      return;
+    }
+}
+
 GstBin *
 cc_media_factory_create_video_element (CcMediaFactory *self)
 {
@@ -122,9 +149,7 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAH264:
       encoder = gst_element_factory_make ("vah264enc", "cc-video-encoder");
-      g_object_set (encoder,
-                    "rate-control", 2,
-                    NULL);
+      set_encoder_rate_control_fallback (encoder);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -132,9 +157,9 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAAPIH264:
       encoder = gst_element_factory_make ("vaapih264enc", "cc-video-encoder");
+      set_encoder_rate_control_fallback (encoder);
       g_object_set (encoder,
                     "prediction-type", 1,
-                    "rate-control", 2,
                     "compliance-mode", 0,
                     NULL);
 

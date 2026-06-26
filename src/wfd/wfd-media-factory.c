@@ -41,6 +41,35 @@ enum {
 
 static guint signals[NR_SIGNALS];
 
+static const gchar *
+set_encoder_rate_control_fallback (GstElement *encoder)
+{
+  static const gchar *fallbacks[] = { "cqp", "vbr", "cbr", NULL };
+  GParamSpec *pspec;
+  GEnumClass *enum_class;
+  guint i;
+
+  pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "rate-control");
+  if (!pspec || !G_IS_PARAM_SPEC_ENUM (pspec))
+    return NULL;
+
+  enum_class = G_PARAM_SPEC_ENUM (pspec)->enum_class;
+  for (i = 0; fallbacks[i] != NULL; i++)
+    {
+      GEnumValue *value = g_enum_get_value_by_nick (enum_class, fallbacks[i]);
+
+      if (!value)
+        continue;
+
+      g_object_set (encoder,
+                    "rate-control", value->value,
+                    NULL);
+      return fallbacks[i];
+    }
+
+  return NULL;
+}
+
 static void
 encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
 {
@@ -219,28 +248,40 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
       break;
 
     case ELEMENT_VAH264:
-      encoder = gst_element_factory_make ("vah264enc", "wfd-encoder");
-      encoder_elem = encoder;
-      success &= gst_bin_add (bin, encoder);
-      g_object_set (encoder,
-                    "qos", TRUE,
-                    "key-int-max", 30,
-                    "num-slices", 1,
-                    "cabac", FALSE,
-                    "dct8x8", FALSE,
-                    NULL);
+      {
+        const gchar *rate_control;
 
-      break;
+        encoder = gst_element_factory_make ("vah264enc", "wfd-encoder");
+        encoder_elem = encoder;
+        success &= gst_bin_add (bin, encoder);
+        g_object_set (encoder,
+                      "qos", TRUE,
+                      "key-int-max", 30,
+                      "num-slices", 1,
+                      "cabac", FALSE,
+                      "dct8x8", FALSE,
+                      NULL);
+
+        rate_control = set_encoder_rate_control_fallback (encoder);
+        g_object_set_data (G_OBJECT (encoder),
+                           "wfd-rate-control-cqp",
+                           GINT_TO_POINTER (g_strcmp0 (rate_control, "cqp") == 0));
+
+        break;
+      }
 
     case ELEMENT_VAAPIH264:
       {
+        const gchar *rate_control;
         GstElement *vaapi_encoder;
         GstElement *vaapi_convert;
+        GstElement *encoder_sink;
 
         encoder = gst_bin_new ("wfd-encoder-bin");
 
         vaapi_convert = gst_element_factory_make ("vaapipostproc", "wfd-vaapi-convert");
-        success &= gst_bin_add (GST_BIN (encoder), vaapi_convert);
+        if (vaapi_convert)
+          success &= gst_bin_add (GST_BIN (encoder), vaapi_convert);
 
         vaapi_encoder = gst_element_factory_make ("vaapih264enc", "wfd-encoder");
         encoder_elem = vaapi_encoder;
@@ -248,7 +289,6 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
         g_object_set (vaapi_encoder,
                       "qos", TRUE,
-                      "rate-control", 2, /* constant bitrate */
                       "keyframe-period", 30,
                       "max-bframes", 0,
                       "refs", 1,
@@ -258,13 +298,24 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                       "compliance-mode", 0, /* strict */
                       NULL);
 
-        gst_element_link (vaapi_convert, vaapi_encoder);
+        rate_control = set_encoder_rate_control_fallback (vaapi_encoder);
+        g_object_set_data (G_OBJECT (vaapi_encoder),
+                           "wfd-rate-control-cqp",
+                           GINT_TO_POINTER (g_strcmp0 (rate_control, "cqp") == 0));
 
+        if (vaapi_convert)
+          {
+            success &= gst_element_link (vaapi_convert, vaapi_encoder);
+            encoder_sink = vaapi_convert;
+          }
+        else
+          encoder_sink = vaapi_encoder;
 
-        gst_element_add_pad (encoder,
-                             gst_ghost_pad_new ("sink",
-                                                gst_element_get_static_pad (vaapi_convert,
-                                                                            "sink")));
+        {
+          g_autoptr(GstPad) encoder_sink_pad = gst_element_get_static_pad (encoder_sink, "sink");
+
+          gst_element_add_pad (encoder, gst_ghost_pad_new ("sink", encoder_sink_pad));
+        }
         gst_element_add_pad (encoder,
                              gst_ghost_pad_new ("src",
                                                 gst_element_get_static_pad (vaapi_encoder,
@@ -651,10 +702,19 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       else
         profile = WFD_H264_PROFILE_BASE;
 
-      g_object_set (encoder,
-                    "key-int-max", (guint) gop_size,
-                    "bitrate",  bitrate_kbit,
-                    NULL);
+      if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (encoder), "wfd-rate-control-cqp")))
+        {
+          g_object_set (encoder,
+                        "key-int-max", (guint) gop_size,
+                        NULL);
+        }
+      else
+        {
+          g_object_set (encoder,
+                        "key-int-max", (guint) gop_size,
+                        "bitrate", bitrate_kbit,
+                        NULL);
+        }
       break;
 
     case ELEMENT_VAAPIH264:
@@ -663,10 +723,19 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       else
         profile = WFD_H264_PROFILE_BASE;
 
-      g_object_set (encoder,
-                    "keyframe-period", (guint) gop_size,
-                    "bitrate",  bitrate_kbit,
-                    NULL);
+      if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (encoder), "wfd-rate-control-cqp")))
+        {
+          g_object_set (encoder,
+                        "keyframe-period", (guint) gop_size,
+                        NULL);
+        }
+      else
+        {
+          g_object_set (encoder,
+                        "keyframe-period", (guint) gop_size,
+                        "bitrate", bitrate_kbit,
+                        NULL);
+        }
       break;
 
     default:
