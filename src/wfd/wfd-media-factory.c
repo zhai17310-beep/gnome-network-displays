@@ -1,5 +1,6 @@
 #include "gnome-network-displays-config.h"
 #include "wfd-media-factory.h"
+#include "../nd-media-encoders.h"
 #include "wfd-media.h"
 
 static const gchar * wfd_gst_elements[ELEMENT_NONE + 1] = {
@@ -40,35 +41,6 @@ enum {
 };
 
 static guint signals[NR_SIGNALS];
-
-static const gchar *
-set_encoder_rate_control_fallback (GstElement *encoder)
-{
-  static const gchar *fallbacks[] = { "cqp", "vbr", "cbr", NULL };
-  GParamSpec *pspec;
-  GEnumClass *enum_class;
-  guint i;
-
-  pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "rate-control");
-  if (!pspec || !G_IS_PARAM_SPEC_ENUM (pspec))
-    return NULL;
-
-  enum_class = G_PARAM_SPEC_ENUM (pspec)->enum_class;
-  for (i = 0; fallbacks[i] != NULL; i++)
-    {
-      GEnumValue *value = g_enum_get_value_by_nick (enum_class, fallbacks[i]);
-
-      if (!value)
-        continue;
-
-      g_object_set (encoder,
-                    "rate-control", value->value,
-                    NULL);
-      return fallbacks[i];
-    }
-
-  return NULL;
-}
 
 static void
 encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
@@ -249,7 +221,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
     case ELEMENT_VAH264:
       {
-        const gchar *rate_control;
+        NdMediaRateControl rate_control;
 
         encoder = gst_element_factory_make ("vah264enc", "wfd-encoder");
         encoder_elem = encoder;
@@ -262,17 +234,16 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                       "dct8x8", FALSE,
                       NULL);
 
-        rate_control = set_encoder_rate_control_fallback (encoder);
+        rate_control = nd_media_encoder_apply_rate_control (encoder);
         g_object_set_data (G_OBJECT (encoder),
                            "wfd-rate-control-cqp",
-                           GINT_TO_POINTER (g_strcmp0 (rate_control, "cqp") == 0));
+                           GINT_TO_POINTER (!nd_media_rate_control_uses_bitrate (rate_control)));
 
         break;
       }
 
     case ELEMENT_VAAPIH264:
       {
-        const gchar *rate_control;
         GstElement *vaapi_encoder;
         GstElement *vaapi_convert;
         GstElement *encoder_sink;
@@ -298,10 +269,14 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                       "compliance-mode", 0, /* strict */
                       NULL);
 
-        rate_control = set_encoder_rate_control_fallback (vaapi_encoder);
+        /* The gstreamer-vaapi rate-control enum is not filtered by driver
+         * support, so probing it cannot detect what actually works (see
+         * nd_media_encoder_apply_rate_control). Deliberately leave the
+         * element on its CQP default — the only mode every driver
+         * implements. */
         g_object_set_data (G_OBJECT (vaapi_encoder),
                            "wfd-rate-control-cqp",
-                           GINT_TO_POINTER (g_strcmp0 (rate_control, "cqp") == 0));
+                           GINT_TO_POINTER (TRUE));
 
         if (vaapi_convert)
           {
@@ -849,31 +824,10 @@ wfd_media_factory_class_init (WfdMediaFactoryClass *klass)
 static gboolean
 wfd_gst_element_present (WfdGstElement element)
 {
-  g_autoptr(GstElementFactory) encoder_factory = NULL;
-
-  /* -1 = not found
-   *  0 = not checked
-   *  1 = found
-   */
-  static gint8 found_elements[ELEMENT_NONE] = {0};
-
   if (element == ELEMENT_VIDEO_NONE || element == ELEMENT_AUDIO_NONE)
     return TRUE; /* is "nothing" found? yes! */
 
-  if (found_elements[element] != 0)
-    return found_elements[element] == 1;
-
-  encoder_factory = gst_element_factory_find (wfd_gst_elements[element]);
-
-  if (encoder_factory != NULL)
-    {
-      g_debug ("WfdMediaFactory: Found %s gst element.", wfd_gst_elements[element]);
-      found_elements[element] = 1;
-      return TRUE;
-    }
-
-  found_elements[element] = -1;
-  return FALSE;
+  return nd_media_element_present (wfd_gst_elements[element]);
 }
 
 static gint

@@ -33,6 +33,7 @@ wfd_server = static_library(
 qos_segment_test = executable(
   'test-wfd-qos-segment',
   '../../tests/test-wfd-qos-segment.c',
+  '../nd-media-encoders.c',
   dependencies: wfd_server_deps,
   link_with: wfd_server,
   build_by_default: false,

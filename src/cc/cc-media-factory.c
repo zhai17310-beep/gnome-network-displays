@@ -1,5 +1,6 @@
 #include "gnome-network-displays-config.h"
 #include "cc-media-factory.h"
+#include "../nd-media-encoders.h"
 
 G_DEFINE_TYPE (CcMediaFactory, cc_media_factory, G_TYPE_OBJECT)
 
@@ -40,33 +41,6 @@ enum {
 };
 
 static guint signals[NR_SIGNALS];
-
-static void
-set_encoder_rate_control_fallback (GstElement *encoder)
-{
-  static const gchar *fallbacks[] = { "cqp", "vbr", "cbr", NULL };
-  GParamSpec *pspec;
-  GEnumClass *enum_class;
-  guint i;
-
-  pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "rate-control");
-  if (!pspec || !G_IS_PARAM_SPEC_ENUM (pspec))
-    return;
-
-  enum_class = G_PARAM_SPEC_ENUM (pspec)->enum_class;
-  for (i = 0; fallbacks[i] != NULL; i++)
-    {
-      GEnumValue *value = g_enum_get_value_by_nick (enum_class, fallbacks[i]);
-
-      if (!value)
-        continue;
-
-      g_object_set (encoder,
-                    "rate-control", value->value,
-                    NULL);
-      return;
-    }
-}
 
 GstBin *
 cc_media_factory_create_video_element (CcMediaFactory *self)
@@ -149,7 +123,7 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAH264:
       encoder = gst_element_factory_make ("vah264enc", "cc-video-encoder");
-      set_encoder_rate_control_fallback (encoder);
+      nd_media_encoder_apply_rate_control (encoder);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -157,7 +131,11 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAAPIH264:
       encoder = gst_element_factory_make ("vaapih264enc", "cc-video-encoder");
-      set_encoder_rate_control_fallback (encoder);
+      /* The gstreamer-vaapi rate-control enum is not filtered by driver
+       * support, so probing it cannot detect what actually works (see
+       * nd_media_encoder_apply_rate_control). Deliberately leave the
+       * element on its CQP default — the only mode every driver
+       * implements. */
       g_object_set (encoder,
                     "prediction-type", 1,
                     "compliance-mode", 0,
@@ -691,31 +669,10 @@ cc_media_factory_finalize (GObject *object)
 static gboolean
 cc_gst_element_present (CcGstElement element)
 {
-  g_autoptr(GstElementFactory) encoder_factory = NULL;
-
-  /* -1 = not found
-   *  0 = not checked
-   *  1 = found
-   */
-  static gint8 found_elements[ELEMENT_NONE] = {0};
-
   if (element == ELEMENT_VIDEO_NONE || element == ELEMENT_AUDIO_NONE)
     return TRUE; /* is "nothing" found? yes! */
 
-  if (found_elements[element] != 0)
-    return found_elements[element] == 1;
-
-  encoder_factory = gst_element_factory_find (cc_gst_elements[element]);
-
-  if (encoder_factory != NULL)
-    {
-      g_debug ("CcMediaFactory: Found %s gst element.", cc_gst_elements[element]);
-      found_elements[element] = 1;
-      return TRUE;
-    }
-
-  found_elements[element] = -1;
-  return FALSE;
+  return nd_media_element_present (cc_gst_elements[element]);
 }
 
 static gint
