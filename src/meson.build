@@ -1,6 +1,7 @@
 
 subdir('wfd')
 subdir('cc')
+subdir('ap')
 
 gnome_nd_common_sources = [
   'nd-firewalld.c',
@@ -14,6 +15,7 @@ gnome_nd_common_sources = [
   'nd-meta-provider.c',
   'nd-wfd-mice-sink.c',
   'nd-cc-sink.c',
+  'nd-ap-sink.c',
   'nd-wfd-p2p-sink.c',
   'nd-wfd-p2p-provider.c',
   'nd-nm-device-registry.c',
@@ -32,6 +34,7 @@ systemd_sources = [
 avahi_sources = [
   'nd-wfd-mice-provider.c',
   'nd-cc-provider.c',
+  'nd-ap-provider.c',
 ]
 
 if get_option('systemd_resolved')
@@ -59,6 +62,7 @@ gnome_nd_common_deps = [
   dependency('libportal-gtk4', version: '>= 0.7'),
   dependency('libpulse-mainloop-glib'),
   dependency('libadwaita-1', version: '>= 1.6.0'),
+  dependency('libsecret-1'),
 ]
 
 if get_option('systemd_resolved')
@@ -74,6 +78,7 @@ endif
 
 gnome_nd_common_deps += wfd_server_deps
 gnome_nd_common_deps += cc_deps
+gnome_nd_common_deps += ap_deps
 
 gnome_nd_dbus_manager_sources = gnome.gdbus_codegen(
   'nd-dbus-manager',
@@ -178,13 +183,13 @@ if build_daemon
     gnome_nd_daemon_sources,
     dependencies: gnome_nd_daemon_deps,
     install: true,
-    link_with: [wfd_server, cc_cast_channel],
+    link_with: [wfd_server, cc_cast_channel, ap_lib],
   )
   executable('network-displays-stream',
     gnome_nd_stream_sources,
     dependencies: gnome_nd_stream_deps,
     install: true,
-    link_with: [wfd_server, cc_cast_channel],
+    link_with: [wfd_server, cc_cast_channel, ap_lib],
     install_dir: get_option('libexecdir')
   )
   executable('network-displays-client',
@@ -199,7 +204,7 @@ if build_app
     gnome_nd_app_sources,
     dependencies: gnome_nd_app_deps,
     install: true,
-    link_with: [wfd_server, cc_cast_channel],
+    link_with: [wfd_server, cc_cast_channel, ap_lib],
   )
 endif
 

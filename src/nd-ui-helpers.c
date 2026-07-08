@@ -26,6 +26,9 @@ nd_pretty_protocol_name (NdSinkProtocol protocol)
     case ND_SINK_PROTOCOL_CC:
       return _("Chromecast");
 
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      return _("AirPlay protocol");
+
     default:
       return _("Unknown");
     }

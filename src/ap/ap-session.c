@@ -1,0 +1,754 @@
+/* ap-session.c — AirPlay 2 screen-mirror session orchestration
+ *
+ * See ap-session.h. The control flow is a direct port of the validated
+ * mirror test harness: connect -> pair -> cipher -> session SETUP (+ NTP timing)
+ * -> event channel -> stream SETUP -> RECORD -> ChaCha20-Poly1305 data channel
+ * -> /feedback keepalive.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include <string.h>
+#include <time.h>
+#include "ap-session.h"
+#include "ap-rtsp-client.h"
+#include "ap-cipher.h"
+#include "ap-crypto.h"
+#include "ap-plist.h"
+#include "ap-mirror-transport.h"
+
+struct _ApSession
+{
+  /* Kept alive by each in-flight push_au job (which runs on the encoder thread
+   * and marshals to the main context), so a Stop that frees the session while
+   * jobs are still queued cannot use-after-free. */
+  gatomicrefcount    refcount;
+
+  gchar             *host;
+  guint16            port;
+
+  ApRtspClient      *rtsp;
+  ApPairing         *pairing;
+  ApMirrorTransport *transport;
+
+  ApSessionState     state;
+
+  guint64            scid;    /* streamConnectionID we choose */
+  gchar              device_id[24]; /* SETUP deviceID (MAC form) */
+  guint16            width, height;
+  guint16            data_port; /* from the stream SETUP reply, used once RECORD succeeds */
+
+  guint8             shared_secret[64]; /* pair-verify ECDH secret (mirror key source) */
+  gsize              shared_secret_len;
+
+  gboolean           have_identity; /* re-auth via stored identity (no pair-setup) */
+  ApPairIdentity     identity;
+
+  /* NTP timing responder (the receiver clock-syncs against this). */
+  GSocket            *timing_sock;
+  GSource            *timing_source;
+  guint16             timing_port;
+
+  GSocketConnection  *event_conn;  /* event channel (idle, but must be opened) */
+  GCancellable       *event_cancellable; /* the event channel's connect */
+  GMainContext       *context; /* where its sources live, and where it is torn down */
+  guint               feedback_id; /* /feedback keepalive timeout */
+
+  ApSessionReadyFunc  ready_cb;
+  ApSessionErrorFunc  error_cb;
+  ApSessionPinFunc    pin_cb;
+  ApSessionPairedFunc paired_cb;
+  gpointer            user_data;
+
+  /* Video frames on their way from the encoder thread. */
+  ApSessionKeyframeFunc keyframe_cb;
+  gpointer              keyframe_ud;
+  gint                  pending_au;  /* frame jobs queued to the main context (atomic) */
+  gint                  au_overflow; /* frames were dropped at push time (atomic) */
+
+  gboolean              stopping;
+};
+
+/* ---- mirror / NTP clock (2^32 ticks per second on CLOCK_MONOTONIC) ---- */
+static guint64
+mono_ntp (void)
+{
+  struct timespec t;
+  guint64 frac;
+
+  clock_gettime (CLOCK_MONOTONIC, &t);
+  frac = (guint64) ((double) t.tv_nsec * 4294967296.0 / 1e9);
+  return ((guint64) t.tv_sec << 32) | frac;
+}
+
+static void
+put64be (guint8 *p, guint64 v)
+{
+  for (int i = 0; i < 8; i++)
+    p[i] = (guint8) (v >> (56 - 8 * i));
+}
+static guint64
+get64be (const guint8 *p)
+{
+  guint64 v = 0;
+
+  for (int i = 0; i < 8; i++)
+    v = (v << 8) | p[i];
+  return v;
+}
+
+static void
+fail (ApSession *self, const gchar *msg)
+{
+  if (self->stopping || self->state == AP_SESSION_ERROR)
+    return;
+  self->state = AP_SESSION_ERROR;
+  if (self->error_cb)
+    self->error_cb (self->user_data, msg);
+}
+
+/* Mirror data-channel failure (connect refused/timed out, or a write error). */
+static void
+on_transport_error (gpointer user_data, const gchar *message)
+{
+  ApSession *self = user_data;
+
+  if (self->stopping)
+    return;
+  fail (self, message ? message : "mirror data channel error");
+}
+
+/* ---- NTP timing responder ---- */
+static gboolean
+on_timing_readable (GSocket *sock, GIOCondition cond, gpointer u)
+{
+  guint8 pkt[64];
+  GSocketAddress *from = NULL;
+  gssize n;
+  guint64 received = mono_ntp ();
+
+  (void) cond;
+  (void) u;
+  n = g_socket_receive_from (sock, &from, (gchar *) pkt, sizeof (pkt), NULL, NULL);
+  if (n == 32 && pkt[0] == 0x80 && pkt[1] == 0xd2)
+    {
+      guint64 remote = get64be (pkt + 24); /* the request's transmit ts */
+      guint8 resp[32];
+      memset (resp, 0, sizeof (resp));
+      resp[0] = 0x80;
+      resp[1] = 0xd3;                       /* v=2, m=1, pt=83 */
+      put64be (resp + 8, remote);
+      put64be (resp + 16, received);
+      put64be (resp + 24, mono_ntp ());
+      if (from)
+        g_socket_send_to (sock, from, (const gchar *) resp, sizeof (resp), NULL, NULL);
+    }
+  g_clear_object (&from);
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+start_timing_responder (ApSession *self)
+{
+  GInetAddress *any;
+  GSocketAddress *sa, *la;
+  GError *e = NULL;
+
+  if (self->timing_sock)
+    return TRUE;
+
+  self->timing_sock = g_socket_new (G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
+                                    G_SOCKET_PROTOCOL_UDP, &e);
+  if (!self->timing_sock)
+    {
+      g_warning ("ApSession: timing socket: %s", e ? e->message : "?");
+      g_clear_error (&e);
+      return FALSE;
+    }
+
+  any = g_inet_address_new_any (G_SOCKET_FAMILY_IPV4);
+  sa = g_inet_socket_address_new (any, 0);
+  g_socket_bind (self->timing_sock, sa, TRUE, &e);
+  g_object_unref (sa);
+  g_object_unref (any);
+  if (e)
+    {
+      g_warning ("ApSession: timing bind: %s", e->message);
+      g_clear_error (&e);
+      return FALSE;
+    }
+
+  la = g_socket_get_local_address (self->timing_sock, NULL);
+  self->timing_port = g_inet_socket_address_get_port (G_INET_SOCKET_ADDRESS (la));
+  g_object_unref (la);
+
+  self->timing_source = g_socket_create_source (self->timing_sock, G_IO_IN, NULL);
+  g_source_set_callback (self->timing_source, (GSourceFunc) on_timing_readable, self, NULL);
+  g_source_attach (self->timing_source, g_main_context_get_thread_default ());
+
+  g_debug ("ApSession: NTP timing responder on UDP :%u", self->timing_port);
+  return TRUE;
+}
+
+/* ---- frame push (thread-safe) ---- */
+typedef struct
+{
+  ApSession *self;
+  guint8    *data;
+  gsize      len;
+  guint64    ts;
+} AuJob;
+
+static void session_unref (ApSession *self);
+
+/* About a second of video waiting for the main context. */
+#define AP_MAX_PENDING_AU 30
+
+static gboolean
+push_au_idle (gpointer data)
+{
+  AuJob *j = data;
+  ApSession *self = j->self;
+
+  g_atomic_int_add (&self->pending_au, -1);
+
+  if (!self->stopping && self->transport &&
+      ap_mirror_transport_is_ready (self->transport))
+    {
+      if (g_atomic_int_compare_and_exchange (&self->au_overflow, TRUE, FALSE))
+        ap_mirror_transport_resync (self->transport);
+      /* Dropped frames end at an IDR; ask the encoder not to wait for its own. */
+      if (!ap_mirror_transport_send_au (self->transport, j->data, j->len, j->ts) &&
+          self->keyframe_cb)
+        self->keyframe_cb (self->keyframe_ud);
+    }
+
+  g_free (j->data);
+  g_free (j);
+  session_unref (self);   /* release the ref taken in ap_session_push_au */
+  return G_SOURCE_REMOVE;
+}
+
+void
+ap_session_push_au (ApSession *self, const guint8 *annexb, gsize len)
+{
+  AuJob *j;
+
+  if (self->stopping || len == 0)
+    return;
+
+  /* A main context that can't keep up drops frames here rather than queueing
+   * them without bound; the transport then resumes at an IDR. */
+  if (g_atomic_int_get (&self->pending_au) >= AP_MAX_PENDING_AU)
+    {
+      g_atomic_int_set (&self->au_overflow, TRUE);
+      return;
+    }
+
+  /* Stamp on the mirror clock (the same one the timing responder reports) now,
+   * on the calling (encoder) thread, then hand off to the main context so the
+   * transport's socket writes never race the encoder thread. */
+  j = g_new (AuJob, 1);
+  j->self = self;
+  j->data = g_memdup2 (annexb, len);
+  j->len = len;
+  j->ts = mono_ntp ();
+  g_atomic_ref_count_inc (&self->refcount);   /* released in push_au_idle */
+  g_atomic_int_inc (&self->pending_au);
+  g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT, push_au_idle, j, NULL);
+}
+
+/* ---- RTSP helpers ---- */
+static GHashTable *
+ua_headers (void)
+{
+  GHashTable *h = g_hash_table_new (g_str_hash, g_str_equal);
+
+  g_hash_table_insert (h, (gpointer) "User-Agent", (gpointer) "AirPlay/381.13");
+  return h;
+}
+
+static gboolean
+send_feedback (gpointer u)
+{
+  ApSession *self = u;
+  GHashTable *h;
+
+  if (self->stopping || !self->rtsp)
+    return G_SOURCE_REMOVE;
+
+  h = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "POST", "/feedback", h, NULL, NULL, 0, NULL, NULL);
+  g_hash_table_unref (h);
+  return G_SOURCE_CONTINUE;
+}
+
+/* ---- stream SETUP + RECORD ---- */
+static void
+on_record (gpointer u, int status, GHashTable *h, const guint8 *b, gsize l)
+{
+  ApSession *self = u;
+
+  (void) h;
+  (void) b;
+  (void) l;
+  g_debug ("ApSession: RECORD -> %d", status);
+
+  if (self->stopping)
+    return;
+  if (status != 200)
+    {
+      fail (self, "RECORD failed");
+      return;
+    }
+
+  /* Open the ChaCha20-Poly1305 mirror data channel. */
+  self->transport = ap_mirror_transport_new (self->host, self->data_port, self->scid,
+                                             AP_MIRROR_ENC_CHACHA_DATASTREAM,
+                                             self->shared_secret, self->shared_secret_len);
+  ap_mirror_transport_set_error_cb (self->transport, on_transport_error, self);
+  ap_mirror_transport_set_resolution (self->transport, self->width, self->height);
+  ap_mirror_transport_connect (self->transport);
+
+  self->feedback_id = g_timeout_add (1000, send_feedback, self);
+
+  self->state = AP_SESSION_STREAMING;
+  g_debug ("ApSession: streaming (dataPort=%u, scid=%" G_GUINT64_FORMAT ")",
+           self->data_port, self->scid);
+
+  if (self->ready_cb)
+    self->ready_cb (self->user_data);
+}
+
+static void
+on_stream_setup (gpointer u, int status, GHashTable *h, const guint8 *body, gsize len)
+{
+  ApSession *self = u;
+  plist_t d = NULL;
+  guint64 data_port = 0;
+  GHashTable *rh;
+
+  if (self->stopping)
+    return;
+
+  (void) h;
+  if (status != 200)
+    {
+      fail (self, "stream SETUP failed");
+      return;
+    }
+
+  if (ap_plist_from_bin (&d, body, len) == 0 && d)
+    {
+      plist_t streams = plist_dict_get_item (d, "streams");
+      if (streams && plist_array_get_size (streams) > 0)
+        {
+          plist_t s0 = plist_array_get_item (streams, 0);
+          plist_get_uint_val (plist_dict_get_item (s0, "dataPort"), &data_port);
+        }
+      plist_free (d);
+    }
+  if (!data_port)
+    {
+      fail (self, "stream SETUP returned no dataPort");
+      return;
+    }
+
+  self->data_port = (guint16) data_port;
+
+  /* The data channel opens once RECORD succeeds. */
+  rh = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "RECORD", ap_rtsp_client_get_url (self->rtsp),
+                          rh, NULL, NULL, 0, on_record, self);
+  g_hash_table_unref (rh);
+}
+
+static void
+do_stream_setup (ApSession *self)
+{
+  plist_t root = plist_new_dict ();
+  plist_t streams = plist_new_array ();
+  plist_t s = plist_new_dict ();
+  uint8_t *bin = NULL;
+  size_t bl = 0;
+  GHashTable *h;
+
+  ap_plist_dict_add_uint (s, "type", 110);   /* screen */
+  ap_plist_dict_add_uint (s, "streamConnectionID", self->scid);
+  plist_array_append_item (streams, s);
+  plist_dict_set_item (root, "streams", streams);
+
+  ap_plist_to_bin (&bin, &bl, root);
+  plist_free (root);
+
+  h = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "SETUP", ap_rtsp_client_get_url (self->rtsp),
+                          h, "application/x-apple-binary-plist", bin, bl, on_stream_setup, self);
+  g_hash_table_unref (h);
+  free (bin);
+}
+
+/* ---- session SETUP ---- */
+static void
+event_connected_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  ApSession *self = user_data;
+  GError *e = NULL;
+
+  GSocketConnection *conn = g_socket_client_connect_to_host_finish (G_SOCKET_CLIENT (source), res, &e);
+
+  if (!conn && !g_error_matches (e, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_debug ("ApSession: event channel connect failed: %s", e ? e->message : "?");
+  g_clear_error (&e);
+
+  /* Connected after the session stopped: nothing may use it any more. */
+  if (conn && self->stopping)
+    {
+      g_io_stream_close (G_IO_STREAM (conn), NULL, NULL);
+      g_clear_object (&conn);
+    }
+  self->event_conn = conn;
+
+  session_unref (self);
+  g_object_unref (source);
+}
+
+/* The event channel is opened but otherwise idle; do it asynchronously so a slow
+ * receiver never blocks the main loop mid-session. */
+static void
+connect_event_channel (ApSession *self, guint16 port)
+{
+  GSocketClient *c = g_socket_client_new ();
+
+  g_atomic_ref_count_inc (&self->refcount);
+  g_socket_client_connect_to_host_async (c, self->host, port, self->event_cancellable,
+                                         event_connected_cb, self);
+}
+
+static void
+on_session_setup (gpointer u, int status, GHashTable *h, const guint8 *body, gsize len)
+{
+  ApSession *self = u;
+  plist_t d = NULL;
+  guint64 event_port = 0;
+
+  if (self->stopping)
+    return;
+
+  (void) h;
+  if (status != 200)
+    {
+      fail (self, "session SETUP failed");
+      return;
+    }
+
+  if (ap_plist_from_bin (&d, body, len) == 0 && d)
+    {
+      ap_plist_dict_get_uint (d, "eventPort", &event_port);
+      plist_free (d);
+    }
+  if (event_port)
+    connect_event_channel (self, (guint16) event_port);
+
+  do_stream_setup (self);
+}
+
+static void
+start_session_setup (ApSession *self)
+{
+  gchar uuid[40];
+  plist_t root = plist_new_dict ();
+  uint8_t *bin = NULL;
+  size_t bl = 0;
+  GHashTable *h;
+
+  self->state = AP_SESSION_SETUP;
+
+  g_snprintf (uuid, sizeof (uuid), "%08X-1234-5678-9ABC-DEF012345678", g_random_int ());
+  ap_plist_dict_add_string (root, "deviceID", self->device_id);
+  ap_plist_dict_add_string (root, "sessionUUID", uuid);
+
+  if (start_timing_responder (self))
+    {
+      ap_plist_dict_add_string (root, "timingProtocol", "NTP");
+      ap_plist_dict_add_uint (root, "timingPort", self->timing_port);
+    }
+  else
+    ap_plist_dict_add_string (root, "timingProtocol", "None");
+
+  ap_plist_dict_add_string (root, "model", "GNOME-NetworkDisplays");
+  ap_plist_dict_add_string (root, "name", "GND");
+  ap_plist_dict_add_bool (root, "isScreenMirroringSession", 1);
+
+  ap_plist_to_bin (&bin, &bl, root);
+  plist_free (root);
+
+  h = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "SETUP", ap_rtsp_client_get_url (self->rtsp),
+                          h, "application/x-apple-binary-plist", bin, bl, on_session_setup, self);
+  g_hash_table_unref (h);
+  free (bin);
+}
+
+/* ---- pairing ---- */
+static void
+on_pair_done (gpointer u, gboolean ok, const guint8 *ss, gsize ssl, const gchar *err)
+{
+  ApSession *self = u;
+
+  if (self->stopping)
+    return;
+
+  if (!ok)
+    {
+      fail (self, err ? err : "pairing failed");
+      return;
+    }
+
+  self->shared_secret_len = MIN (ssl, sizeof (self->shared_secret));
+  memcpy (self->shared_secret, ss, self->shared_secret_len);
+
+  /* First-time full pairing: export the identity so the caller can persist it
+   * and reconnect without a code next time. */
+  if (!self->have_identity && self->paired_cb)
+    {
+      ApPairIdentity id;
+      ap_pairing_export_identity (self->pairing, &id);
+      self->paired_cb (self->user_data, &id);
+    }
+
+  /* Install the control-channel AEAD cipher; subsequent requests are encrypted. */
+  ap_rtsp_client_set_cipher (self->rtsp,
+                             ap_cipher_new (ss, ssl,
+                                            AP_CONTROL_SALT, AP_CONTROL_ENC_INFO,
+                                            AP_CONTROL_SALT, AP_CONTROL_DEC_INFO));
+
+  start_session_setup (self);
+}
+
+static void
+on_rtsp_connected (gpointer u)
+{
+  ApSession *self = u;
+
+  if (self->stopping)
+    return;
+
+  self->pairing = ap_pairing_new (self->rtsp);
+
+  if (self->have_identity)
+    {
+      self->state = AP_SESSION_PAIRING;
+      ap_pairing_start_verify (self->pairing, &self->identity, on_pair_done, self);
+      return;
+    }
+
+  /* Persistent pairing whose code the receiver shows on screen: runs
+   * /pair-pin-start and holds after M2 until provide_pin() supplies the code. */
+  self->state = AP_SESSION_PAIR_WAIT_PIN;
+  ap_pairing_start (self->pairing, on_pair_done, self);
+  if (self->pin_cb)
+    self->pin_cb (self->user_data);
+}
+
+static void
+on_rtsp_error (gpointer u, const gchar *message)
+{
+  fail (u, message ? message : "RTSP error");
+}
+
+/* ---- public API ---- */
+ApSession *
+ap_session_new (const gchar *host, guint16 port)
+{
+  ApSession *self = g_new0 (ApSession, 1);
+
+  g_atomic_ref_count_init (&self->refcount);
+  self->context = g_main_context_ref_thread_default ();
+  self->event_cancellable = g_cancellable_new ();
+  self->host = g_strdup (host);
+  self->port = port;
+  self->state = AP_SESSION_INIT;
+  self->width = 1920;
+  self->height = 1080;
+  self->feedback_id = 0;
+
+  /* A positive 63-bit streamConnectionID: the receiver formats it as an unsigned
+   * decimal in the mirror key salt, so keeping the sign bit clear makes our
+   * G_GUINT64_FORMAT and its %llu agree. */
+  self->scid = (((guint64) g_random_int () << 32) | g_random_int ())
+               & G_GUINT64_CONSTANT (0x7FFFFFFFFFFFFFFF);
+
+  g_snprintf (self->device_id, sizeof (self->device_id), "%02X:%02X:%02X:%02X:%02X:%02X",
+              g_random_int_range (0, 256), g_random_int_range (0, 256),
+              g_random_int_range (0, 256), g_random_int_range (0, 256),
+              g_random_int_range (0, 256), g_random_int_range (0, 256));
+
+  return self;
+}
+
+void
+ap_session_set_callbacks (ApSession          *self,
+                          ApSessionReadyFunc  ready,
+                          ApSessionErrorFunc  error,
+                          ApSessionPinFunc    pin_required,
+                          ApSessionPairedFunc paired,
+                          gpointer            user_data)
+{
+  self->ready_cb = ready;
+  self->error_cb = error;
+  self->pin_cb = pin_required;
+  self->paired_cb = paired;
+  self->user_data = user_data;
+}
+
+void
+ap_session_set_keyframe_cb (ApSession            *self,
+                            ApSessionKeyframeFunc cb,
+                            gpointer              user_data)
+{
+  g_return_if_fail (self != NULL);
+
+  self->keyframe_cb = cb;
+  self->keyframe_ud = user_data;
+}
+
+void
+ap_session_set_resolution (ApSession *self, guint16 width, guint16 height)
+{
+  if (width)
+    self->width = width;
+  if (height)
+    self->height = height;
+  /* A live change: the next codec-data frame carries the new size. */
+  if (self->transport)
+    ap_mirror_transport_set_resolution (self->transport, self->width, self->height);
+}
+
+void
+ap_session_set_identity (ApSession *self, const ApPairIdentity *identity)
+{
+  if (identity && identity->valid)
+    {
+      self->identity = *identity;
+      self->have_identity = TRUE;
+    }
+  else
+    self->have_identity = FALSE;
+}
+
+void
+ap_session_start (ApSession *self)
+{
+  self->state = AP_SESSION_CONNECTING;
+  self->rtsp = ap_rtsp_client_new (self->host, self->port);
+  ap_rtsp_client_set_callbacks (self->rtsp, on_rtsp_connected, on_rtsp_error, self);
+  ap_rtsp_client_connect (self->rtsp);
+}
+
+void
+ap_session_provide_pin (ApSession *self, const gchar *pin)
+{
+  if (!self->pairing || !pin)
+    return;
+  self->state = AP_SESSION_PAIRING;
+  ap_pairing_provide_pin (self->pairing, pin);
+}
+
+ApSessionState
+ap_session_get_state (ApSession *self)
+{
+  return self->state;
+}
+
+gboolean
+ap_session_is_ready (ApSession *self)
+{
+  return self->transport && ap_mirror_transport_is_ready (self->transport);
+}
+
+/* Final teardown, once the creator and every in-flight AU/event job have let go. */
+static void
+session_teardown (ApSession *self)
+{
+  if (self->transport)
+    ap_mirror_transport_free (self->transport);
+  if (self->pairing)
+    ap_pairing_free (self->pairing);
+  if (self->rtsp)
+    ap_rtsp_client_free (self->rtsp);
+  g_clear_object (&self->event_conn);
+  g_clear_object (&self->event_cancellable);
+  g_clear_pointer (&self->context, g_main_context_unref);
+
+  explicit_bzero (self->shared_secret, sizeof (self->shared_secret));
+  explicit_bzero (&self->identity, sizeof (self->identity));
+  g_free (self->host);
+  g_free (self);
+}
+
+static gboolean
+session_teardown_cb (gpointer data)
+{
+  session_teardown (data);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+session_unref (ApSession *self)
+{
+  /* A streaming thread can hold the last reference: tear down on the context
+   * the session's sources and sockets belong to (inline when already there). */
+  if (g_atomic_ref_count_dec (&self->refcount))
+    g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT,
+                                session_teardown_cb, self, NULL);
+}
+
+ApSession *
+ap_session_ref (ApSession *self)
+{
+  g_atomic_ref_count_inc (&self->refcount);
+  return self;
+}
+
+void
+ap_session_unref (ApSession *self)
+{
+  session_unref (self);
+}
+
+void
+ap_session_free (ApSession *self)
+{
+  if (!self)
+    return;
+
+  /* Stop the session now: nothing calls back into the creator any more. The
+   * RTSP client, pairing and transports go with the last reference (a queued
+   * frame job), as this may run inside one of their own callbacks. */
+  self->stopping = TRUE;
+  self->ready_cb = NULL;
+  self->error_cb = NULL;
+  self->pin_cb = NULL;
+  self->paired_cb = NULL;
+  self->keyframe_cb = NULL;
+
+  if (self->feedback_id)
+    {
+      g_source_remove (self->feedback_id);
+      self->feedback_id = 0;
+    }
+  if (self->timing_source)
+    {
+      g_source_destroy (self->timing_source);
+      g_clear_pointer (&self->timing_source, g_source_unref);
+    }
+  g_clear_object (&self->timing_sock);
+
+  g_cancellable_cancel (self->event_cancellable);
+  if (self->event_conn)
+    g_io_stream_close (G_IO_STREAM (self->event_conn), NULL, NULL);
+  g_clear_object (&self->event_conn);
+
+  session_unref (self);   /* drop the creator's reference */
+}

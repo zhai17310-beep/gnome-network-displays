@@ -58,6 +58,7 @@ typedef enum {
   ND_SINK_PROTOCOL_WFD_P2P,
   ND_SINK_PROTOCOL_WFD_MICE,
   ND_SINK_PROTOCOL_CC,
+  ND_SINK_PROTOCOL_AIRPLAY,
 } NdSinkProtocol;
 
 struct _NdSinkIface

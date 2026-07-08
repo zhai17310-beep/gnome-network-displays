@@ -1,0 +1,459 @@
+/* ap-media-factory.c
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* ApMediaFactory: owns a GStreamer pipeline that captures the desktop
+ * (source supplied via the create-source signal, same as the WFD/CC sinks) and
+ * H.264-encodes it into an Annex-B byte stream tapped by an appsink. Each
+ * encoded access unit is re-emitted as a "new-frame" signal carrying the
+ * GstSample; the AirPlay protocol sink frames + encrypts those NALUs onto the mirror
+ * data channel (a later phase). Modelled on CcMediaFactory, minus the muxer and
+ * audio bin. */
+
+#include "gnome-network-displays-config.h"
+#include "ap-media-factory.h"
+#include "../nd-media-encoders.h"
+
+#include <gst/app/gstappsink.h>
+#include <gst/video/video.h>
+
+struct _ApMediaFactory
+{
+  GObject      parent_instance;
+
+  GstElement  *pipeline;
+  ApGstElement video_encoder;
+
+  /* Requested output resolution (0 = automatic; capped to the receiver's
+   * advertised display). */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_framerate;
+
+  gint64  last_key_unit_us;
+  guint   key_unit_count;
+};
+
+G_DEFINE_TYPE (ApMediaFactory, ap_media_factory, G_TYPE_OBJECT)
+
+enum {
+  SIGNAL_CREATE_SOURCE,
+  SIGNAL_NEW_FRAME,
+  SIGNAL_END_STREAM,
+  NR_SIGNALS,
+};
+
+static guint signals[NR_SIGNALS];
+
+static const gchar *ap_gst_elements[] = {
+  [AP_ELEMENT_VAH264]    = "vah264enc",
+  [AP_ELEMENT_VAAPIH264] = "vaapih264enc",
+  [AP_ELEMENT_X264]      = "x264enc",
+  [AP_ELEMENT_OPENH264]  = "openh264enc",
+  [AP_ELEMENT_VIDEO_NONE] = NULL,
+};
+
+/* appsink handed us an encoded access unit: re-emit it for the sink to frame
+ * and encrypt onto the mirror data channel. */
+static GstFlowReturn
+on_new_sample (GstAppSink *appsink, gpointer user_data)
+{
+  ApMediaFactory *self = user_data;
+
+  g_autoptr(GstSample) sample = gst_app_sink_pull_sample (appsink);
+
+  if (sample == NULL)
+    return GST_FLOW_OK;
+
+  g_signal_emit (self, signals[SIGNAL_NEW_FRAME], 0, sample);
+  return GST_FLOW_OK;
+}
+
+static GstBin *
+ap_media_factory_create_video_element (ApMediaFactory *self)
+{
+  g_autoptr(GstBin) bin = NULL;
+  g_autoptr(GstCaps) caps = NULL;
+  /* Plain pointer, not g_autoptr: gst_bin_add() below is transfer-full and
+   * takes ownership of the (floating) ref the create-source handler returns.
+   * An autoptr here would drop a second ref and dispose the source. */
+  GstElement *source = NULL;
+
+  GstElement *scale, *sinkfilter, *convert, *queue_pre_encoder;
+  GstElement *encoder, *parser, *codecfilter, *appsink;
+  gboolean success = TRUE;
+
+  if (self->video_encoder == AP_ELEMENT_VIDEO_NONE)
+    return NULL;
+
+  g_signal_emit (self, signals[SIGNAL_CREATE_SOURCE], 0, &source);
+  if (!source)
+    return NULL;
+
+  bin = GST_BIN (gst_bin_new ("ap-video-bin"));
+  success &= gst_bin_add (bin, source);
+
+  scale = gst_element_factory_make ("videoscale", "ap-scale");
+  success &= gst_bin_add (bin, scale);
+
+  {
+    guint width = self->requested_width ? self->requested_width : 1920;
+    guint height = self->requested_height ? self->requested_height : 1080;
+    gint framerate = self->requested_framerate > 0.0 ?
+                     (gint) (self->requested_framerate + 0.5) : 30;
+
+    caps = gst_caps_new_simple ("video/x-raw",
+                                "framerate", GST_TYPE_FRACTION, framerate, 1,
+                                "width", G_TYPE_INT, width,
+                                "height", G_TYPE_INT, height,
+                                NULL);
+  }
+  sinkfilter = gst_element_factory_make ("capsfilter", "ap-sinkfilter");
+  g_object_set (sinkfilter, "caps", caps, NULL);
+  g_clear_pointer (&caps, gst_caps_unref);
+  success &= gst_bin_add (bin, sinkfilter);
+
+  convert = gst_element_factory_make ("videoconvert", "ap-videoconvert");
+  success &= gst_bin_add (bin, convert);
+
+  queue_pre_encoder = gst_element_factory_make ("queue", "ap-pre-encoder-queue");
+  success &= gst_bin_add (bin, queue_pre_encoder);
+
+  switch (self->video_encoder)
+    {
+    case AP_ELEMENT_X264:
+      encoder = gst_element_factory_make ("x264enc", "ap-video-encoder");
+      gst_preset_load_preset (GST_PRESET (encoder), "Zero Latency");
+      gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
+      g_object_set (encoder,
+                    "ref", (guint) 1,
+                    "speed-preset", (guint) 1,      /* ultrafast */
+                    "tune", 0x00000004,             /* zerolatency */
+                    "key-int-max", (guint) 60,
+                    NULL);
+      break;
+
+    case AP_ELEMENT_VAH264:
+      encoder = gst_element_factory_make ("vah264enc", "ap-video-encoder");
+      nd_media_encoder_apply_rate_control (encoder);
+      g_object_set (encoder, "key-int-max", (guint) 60, NULL);
+      break;
+
+    case AP_ELEMENT_VAAPIH264:
+      encoder = gst_element_factory_make ("vaapih264enc", "ap-video-encoder");
+      /* Left on CQP, the only mode every VAAPI driver implements (see the CC
+       * media factory's note). */
+      g_object_set (encoder,
+                    "prediction-type", 1,
+                    "compliance-mode", 0,
+                    "keyframe-period", (guint) 60,
+                    NULL);
+      break;
+
+    case AP_ELEMENT_OPENH264:
+      encoder = gst_element_factory_make ("openh264enc", "ap-video-encoder");
+      g_object_set (encoder,
+                    "usage-type", 1,          /* screen content */
+                    "rate-control", 1,        /* bitrate */
+                    "bitrate", (guint) 8000000,
+                    "gop-size", (guint) 60,
+                    "complexity", 0,          /* low, for latency */
+                    NULL);
+      break;
+
+    default:
+      g_assert_not_reached ();
+    }
+  success &= gst_bin_add (bin, encoder);
+
+  /* config-interval=-1 repeats SPS/PPS with every IDR so the receiver can pick
+   * up the stream parameters; the sink extracts them for the AirPlay protocol codec-data
+   * packet. Output Annex-B (byte-stream) access units. */
+  parser = gst_element_factory_make ("h264parse", "ap-h264parse");
+  g_object_set (parser, "config-interval", (gint) - 1, NULL);
+  success &= gst_bin_add (bin, parser);
+
+  codecfilter = gst_element_factory_make ("capsfilter", "ap-codecfilter");
+  /* Require Annex-B access units for the mirror framing. Do not pin the H.264
+   * profile: encoders differ (x264/va -> high, openh264 -> constrained-high),
+   * and AirPlay protocol receivers accept the common profiles. */
+  caps = gst_caps_from_string ("video/x-h264,stream-format=byte-stream,alignment=au");
+  g_object_set (codecfilter, "caps", caps, NULL);
+  g_clear_pointer (&caps, gst_caps_unref);
+  success &= gst_bin_add (bin, codecfilter);
+
+  appsink = gst_element_factory_make ("appsink", "ap-appsink");
+  g_object_set (appsink,
+                "emit-signals", FALSE,   /* we use the callback API */
+                "sync", FALSE,
+                "max-buffers", (guint) 3,
+                "drop", FALSE,
+                NULL);
+  {
+    GstAppSinkCallbacks cbs = { 0 };
+    cbs.new_sample = on_new_sample;
+    gst_app_sink_set_callbacks (GST_APP_SINK (appsink), &cbs, self, NULL);
+  }
+  success &= gst_bin_add (bin, appsink);
+
+  success &= gst_element_link_many (source, scale, sinkfilter, convert,
+                                    queue_pre_encoder, encoder, parser,
+                                    codecfilter, appsink, NULL);
+
+  GST_DEBUG_BIN_TO_DOT_FILE (bin, GST_DEBUG_GRAPH_SHOW_ALL, "ap-video-encoder-bin");
+  if (!success)
+    g_error ("ApMediaFactory: failed to build the video encoding bin. "
+             "With GST_DEBUG_DUMP_DOT_DIR set the graph is dumped as "
+             "\"ap-video-encoder-bin\".");
+
+  return (GstBin *) g_steal_pointer (&bin);
+}
+
+gboolean
+ap_media_factory_set_resolution (ApMediaFactory *self,
+                                 guint           width,
+                                 guint           height,
+                                 gdouble         framerate)
+{
+  g_autoptr(GstCaps) caps = NULL;
+  g_autoptr(GstElement) sinkfilter = NULL;
+  g_autoptr(GstElement) encoder = NULL;
+  guint caps_width = width ? width : 1920;
+  guint caps_height = height ? height : 1080;
+  gint caps_framerate = framerate > 0.0 ? (gint) (framerate + 0.5) : 30;
+
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_framerate = framerate;
+
+  if (!self->pipeline)
+    {
+      g_debug ("ApMediaFactory: no pipeline yet, resolution %ux%u@%.2f stored",
+               width, height, framerate);
+      return TRUE;
+    }
+
+  sinkfilter = gst_bin_get_by_name (GST_BIN (self->pipeline), "ap-sinkfilter");
+  if (!sinkfilter)
+    {
+      g_warning ("ApMediaFactory: ap-sinkfilter not found when applying resolution");
+      return FALSE;
+    }
+
+  caps = gst_caps_new_simple ("video/x-raw",
+                              "framerate", GST_TYPE_FRACTION, caps_framerate, 1,
+                              "width", G_TYPE_INT, caps_width,
+                              "height", G_TYPE_INT, caps_height,
+                              NULL);
+  g_object_set (sinkfilter, "caps", caps, NULL);
+
+  encoder = gst_bin_get_by_name (GST_BIN (self->pipeline), "ap-video-encoder");
+  if (encoder)
+    gst_element_send_event (encoder, gst_event_new_reconfigure ());
+
+  g_debug ("ApMediaFactory: applied resolution %ux%u@%d",
+           caps_width, caps_height, caps_framerate);
+  return TRUE;
+}
+
+gboolean
+ap_media_factory_set_pipeline_state (ApMediaFactory *self, GstState state)
+{
+  gboolean success;
+
+  if (!self->pipeline)
+    {
+      g_warning ("ApMediaFactory: pipeline state change requested with no pipeline");
+      return FALSE;
+    }
+
+  success = gst_element_set_state (self->pipeline, state) != GST_STATE_CHANGE_FAILURE;
+  if (!success)
+    {
+      g_autoptr(GError) error = g_error_new (GST_CORE_ERROR, GST_CORE_ERROR_STATE_CHANGE,
+                                             "Unable to set the pipeline to %s state.",
+                                             gst_element_state_get_name (state));
+      g_warning ("ApMediaFactory: %s", error->message);
+      g_signal_emit (self, signals[SIGNAL_END_STREAM], 0, error);
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+ap_media_factory_gst_bus_message_cb (GstBus *bus, GstMessage *msg, ApMediaFactory *self)
+{
+  switch (GST_MESSAGE_TYPE (msg))
+    {
+    case GST_MESSAGE_EOS:
+      g_debug ("ApMediaFactory: EOS, halting pipeline");
+      ap_media_factory_set_pipeline_state (self, GST_STATE_NULL);
+      break;
+
+    case GST_MESSAGE_ERROR:
+      {
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *debug_info = NULL;
+        gst_message_parse_error (msg, &error, &debug_info);
+        g_warning ("ApMediaFactory: pipeline error: %s (%s)",
+                   error ? error->message : "?", debug_info ? debug_info : "");
+        {
+          g_autoptr(GError) e = g_error_new (GST_CORE_ERROR, GST_CORE_ERROR_FAILED,
+                                             "Pipeline fault: %s",
+                                             error ? error->message : "none");
+          ap_media_factory_set_pipeline_state (self, GST_STATE_NULL);
+          g_signal_emit (self, signals[SIGNAL_END_STREAM], 0, e);
+        }
+        break;
+      }
+
+    case GST_MESSAGE_LATENCY:
+      gst_bin_recalculate_latency (GST_BIN (self->pipeline));
+      break;
+
+    default:
+      break;
+    }
+  return TRUE;
+}
+
+gboolean
+ap_media_factory_create_pipeline (ApMediaFactory *self)
+{
+  g_autoptr(GstBin) video_bin = NULL;
+  GstBus *bus;
+
+  self->pipeline = gst_pipeline_new ("ap-pipeline");
+
+  video_bin = ap_media_factory_create_video_element (self);
+  if (video_bin == NULL)
+    {
+      g_warning ("ApMediaFactory: no video bin created");
+      return FALSE;
+    }
+  gst_bin_add (GST_BIN (self->pipeline), GST_ELEMENT (g_steal_pointer (&video_bin)));
+
+  bus = gst_element_get_bus (self->pipeline);
+  gst_bus_add_signal_watch (bus);
+  g_signal_connect (G_OBJECT (bus), "message",
+                    G_CALLBACK (ap_media_factory_gst_bus_message_cb), self);
+  gst_object_unref (bus);
+
+  return ap_media_factory_set_pipeline_state (self, GST_STATE_READY);
+}
+
+static gboolean
+ap_gst_element_present (ApGstElement element)
+{
+  if (element == AP_ELEMENT_VIDEO_NONE)
+    return TRUE;
+  return nd_media_element_present (ap_gst_elements[element]);
+}
+
+gboolean
+ap_media_factory_lookup_encoders (ApMediaFactory *self, GStrv *missing_video)
+{
+  const ApGstElement order[] = {
+    AP_ELEMENT_VAH264, AP_ELEMENT_VAAPIH264,
+    AP_ELEMENT_X264, AP_ELEMENT_OPENH264,
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (order); i++)
+    {
+      if (ap_gst_element_present (order[i]))
+        {
+          self->video_encoder = order[i];
+          g_debug ("ApMediaFactory: selected H.264 encoder \"%s\"",
+                   ap_gst_elements[order[i]]);
+          return TRUE;
+        }
+    }
+
+  self->video_encoder = AP_ELEMENT_VIDEO_NONE;
+  if (missing_video)
+    {
+      const gchar *missing[] = { ap_gst_elements[AP_ELEMENT_X264], NULL };
+      *missing_video = g_strdupv ((GStrv) missing);
+    }
+  g_warning ("ApMediaFactory: no usable H.264 encoder found");
+  return FALSE;
+}
+
+/* Ask the encoder for an IDR, at most every 500 ms: every forced one is
+ * expensive, and the caller repeats the request until one arrives. */
+void
+ap_media_factory_force_key_unit (ApMediaFactory *self)
+{
+  g_autoptr(GstElement) appsink = NULL;
+  gint64 now = g_get_monotonic_time ();
+
+  if (self->pipeline == NULL || now - self->last_key_unit_us < 500000)
+    return;
+
+  appsink = gst_bin_get_by_name (GST_BIN (self->pipeline), "ap-appsink");
+  if (appsink == NULL)
+    return;
+
+  self->last_key_unit_us = now;
+  gst_element_send_event (appsink,
+                          gst_video_event_new_upstream_force_key_unit (GST_CLOCK_TIME_NONE, TRUE,
+                                                                       ++self->key_unit_count));
+}
+
+static void
+ap_media_factory_finalize (GObject *object)
+{
+  ApMediaFactory *self = AP_MEDIA_FACTORY (object);
+
+  g_debug ("ApMediaFactory: finalizing");
+
+  if (GST_IS_ELEMENT (self->pipeline))
+    {
+      GstBus *bus = gst_element_get_bus (self->pipeline);
+      gst_bus_remove_signal_watch (bus);
+      gst_object_unref (bus);
+
+      gst_element_set_state (self->pipeline, GST_STATE_NULL);
+      gst_object_unref (self->pipeline);
+      self->pipeline = NULL;
+    }
+
+  G_OBJECT_CLASS (ap_media_factory_parent_class)->finalize (object);
+}
+
+static void
+ap_media_factory_init (ApMediaFactory *self)
+{
+  self->video_encoder = AP_ELEMENT_VIDEO_NONE;
+}
+
+static void
+ap_media_factory_class_init (ApMediaFactoryClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->finalize = ap_media_factory_finalize;
+
+  signals[SIGNAL_CREATE_SOURCE] =
+    g_signal_new ("create-source", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
+                  0, g_signal_accumulator_first_wins, NULL, NULL,
+                  GST_TYPE_ELEMENT, 0);
+
+  /* Carries a GstSample (encoded H.264 access unit + caps). */
+  signals[SIGNAL_NEW_FRAME] =
+    g_signal_new ("new-frame", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 1, GST_TYPE_SAMPLE);
+
+  signals[SIGNAL_END_STREAM] =
+    g_signal_new ("end-stream", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 1, G_TYPE_ERROR);
+}
+
+ApMediaFactory *
+ap_media_factory_new (void)
+{
+  return g_object_new (AP_TYPE_MEDIA_FACTORY, NULL);
+}

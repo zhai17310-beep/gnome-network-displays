@@ -34,8 +34,10 @@
 #include <avahi-gobject/ga-client.h>
 #include <avahi-gobject/ga-service-browser.h>
 #include "nd-cc-provider.h"
+#include "nd-ap-provider.h"
 #include "nd-wfd-mice-provider.h"
 #endif
+#include "nd-ap-sink.h"
 
 /* ------------------------------------------------------------
  * NdSinkEntry: UI row + sink reference
@@ -91,6 +93,7 @@ struct _NdWindow
 #ifdef HAVE_AVAHI
   GaClient           *avahi_client;
   NdCCProvider       *cc_provider;
+  NdApProvider       *ap_provider;
   NdWFDMiceProvider  *mice_provider;
 #endif
   NdMetaProvider     *meta_provider;
@@ -115,6 +118,7 @@ struct _NdWindow
 
   /* Protocol enabled state */
   gboolean cc_enabled;
+  gboolean ap_enabled;
   gboolean wfd_p2p_enabled;
   gboolean wfd_mice_enabled;
 
@@ -128,6 +132,7 @@ struct _NdWindow
   AdwActionRow        *placeholder_row;
 
   GtkSwitch           *cc_enabled_switch;
+  GtkSwitch           *ap_enabled_switch;
   GtkSwitch           *wfd_p2p_enabled_switch;
   GtkSwitch           *wfd_mice_enabled_switch;
 };
@@ -176,7 +181,7 @@ update_visible_page (NdWindow *self)
 
   /* Check if any protocol is enabled */
   if (!self->dummy_mode &&
-      !self->cc_enabled && !self->wfd_p2p_enabled && !self->wfd_mice_enabled)
+      !self->cc_enabled && !self->ap_enabled && !self->wfd_p2p_enabled && !self->wfd_mice_enabled)
     {
       adw_view_stack_set_visible_child_name (self->main_stack, "no-protocols");
       gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
@@ -227,6 +232,37 @@ on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
       nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
       g_clear_object (&self->cc_provider);
       g_debug ("NdWindow: Disabled Chromecast provider");
+    }
+
+  update_visible_page (self);
+}
+
+static void
+on_ap_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+{
+  gboolean enabled = gtk_switch_get_active (sw);
+
+  self->ap_enabled = enabled;
+
+  if (enabled && self->ap_provider == NULL && self->avahi_client != NULL)
+    {
+      g_autoptr(GError) error = NULL;
+      self->ap_provider = nd_ap_provider_new (self->avahi_client);
+      if (!nd_ap_provider_browse (self->ap_provider, &error))
+        {
+          g_warning ("NdWindow: AirPlay provider failed to browse: %s",
+                     error ? error->message : "unknown error");
+          g_clear_object (&self->ap_provider);
+          return;
+        }
+      nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->ap_provider));
+      g_debug ("NdWindow: Enabled AirPlay provider");
+    }
+  else if (!enabled && self->ap_provider != NULL)
+    {
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->ap_provider));
+      g_clear_object (&self->ap_provider);
+      g_debug ("NdWindow: Disabled AirPlay provider");
     }
 
   update_visible_page (self);
@@ -544,6 +580,55 @@ nd_window_show_stream_error (NdWindow *self, NdSink *sink)
                                            display_name ? display_name : "?"));
 }
 
+/* ------------------------------------------------------------
+ * AirPlay protocol on-screen PIN prompt
+ * ------------------------------------------------------------ */
+static void
+ap_pin_response_cb (AdwAlertDialog *dialog, const char *response, gpointer user_data)
+{
+  NdApSink *sink = user_data;
+
+  if (g_strcmp0 (response, "pair") == 0)
+    {
+      GtkEditable *entry = g_object_get_data (G_OBJECT (dialog), "pin-entry");
+      const char *pin = entry ? gtk_editable_get_text (entry) : NULL;
+
+      if (pin && *pin)
+        nd_ap_sink_provide_pin (sink, pin);
+    }
+
+  g_object_unref (sink);
+}
+
+static void
+on_ap_pin_required (NdApSink *sink, NdWindow *self)
+{
+  AdwDialog *dialog;
+  GtkWidget *entry;
+
+  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"),
+                                 _("Enter the code shown on the display to pair with it."));
+  entry = gtk_entry_new ();
+  gtk_entry_set_input_purpose (GTK_ENTRY (entry), GTK_INPUT_PURPOSE_DIGITS);
+  gtk_entry_set_max_length (GTK_ENTRY (entry), 16);
+  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), entry);
+
+  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
+                                  "cancel", _("Cancel"),
+                                  "pair", _("Pair"),
+                                  NULL);
+  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "pair",
+                                            ADW_RESPONSE_SUGGESTED);
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "pair");
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
+
+  g_object_set_data (G_OBJECT (dialog), "pin-entry", entry);
+  g_signal_connect (dialog, "response", G_CALLBACK (ap_pin_response_cb),
+                    g_object_ref (sink));
+
+  adw_dialog_present (dialog, GTK_WIDGET (self));
+}
+
 static void
 on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
 {
@@ -580,6 +665,11 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
       /* Only call stop_stream on error to reset state - disconnected means already stopped */
       if ((state & ND_SINK_STATE_ERROR) && entry->stream_sink)
         nd_sink_stop_stream (entry->stream_sink);
+
+      /* Connected per stream in window_start_stream; the sink outlives it. */
+      g_signal_handlers_disconnect_by_func (entry->stream_sink, sink_create_source_cb, self);
+      g_signal_handlers_disconnect_by_func (entry->stream_sink, sink_create_audio_source_cb, self);
+      g_signal_handlers_disconnect_by_func (entry->stream_sink, on_ap_pin_required, self);
 
       g_clear_object (&entry->stream_sink);
       self->streaming_entry = NULL;
@@ -932,6 +1022,14 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
                            self,
                            G_CONNECT_SWAPPED);
 
+  /* AirPlay protocol receivers that show a code on-screen ask for the PIN mid-pairing. */
+  if (ND_IS_AP_SINK (entry->stream_sink))
+    g_signal_connect_object (entry->stream_sink,
+                             "pin-required",
+                             (GCallback) on_ap_pin_required,
+                             self,
+                             0);
+
   /* Disable discovery while streaming */
   g_object_set (self->meta_provider, "discover", FALSE, NULL);
 
@@ -1206,6 +1304,9 @@ gnome_nd_window_constructed (GObject *obj)
     if (gtk_switch_get_active (self->cc_enabled_switch))
       on_cc_enabled_switch_toggled (self, NULL, self->cc_enabled_switch);
 
+    if (gtk_switch_get_active (self->ap_enabled_switch))
+      on_ap_enabled_switch_toggled (self, NULL, self->ap_enabled_switch);
+
     if (gtk_switch_get_active (self->wfd_mice_enabled_switch))
       on_mice_enabled_switch_toggled (self, NULL, self->wfd_mice_enabled_switch);
   }
@@ -1233,6 +1334,7 @@ gnome_nd_window_finalize (GObject *obj)
 
 #ifdef HAVE_AVAHI
   g_clear_object (&self->cc_provider);
+  g_clear_object (&self->ap_provider);
   g_clear_object (&self->mice_provider);
   g_clear_object (&self->avahi_client);
 #endif
@@ -1276,6 +1378,7 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, displays_group);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, placeholder_row);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, cc_enabled_switch);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, ap_enabled_switch);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_p2p_enabled_switch);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_mice_enabled_switch);
 }
@@ -1300,6 +1403,7 @@ gnome_nd_window_init (NdWindow *self)
 
   /* Set initial protocol states from switches */
   self->cc_enabled = gtk_switch_get_active (self->cc_enabled_switch);
+  self->ap_enabled = gtk_switch_get_active (self->ap_enabled_switch);
   self->wfd_p2p_enabled = gtk_switch_get_active (self->wfd_p2p_enabled_switch);
   self->wfd_mice_enabled = gtk_switch_get_active (self->wfd_mice_enabled_switch);
 
@@ -1354,6 +1458,12 @@ gnome_nd_window_init (NdWindow *self)
   g_signal_connect_object (self->cc_enabled_switch,
                            "notify::active",
                            (GCallback) on_cc_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->ap_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_ap_enabled_switch_toggled,
                            self,
                            G_CONNECT_SWAPPED);
 
