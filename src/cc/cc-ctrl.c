@@ -241,6 +241,8 @@ cc_ctrl_send_load (CcCtrl *ctrl, gchar *sessionId)
   guint port;
   CcMediaFactory *factory;
 
+  g_return_val_if_fail (ctrl->http_server != NULL, FALSE);
+
   g_object_get (ctrl->http_server, "port", &port, NULL);
   factory = (CcMediaFactory *) ctrl->http_server;
 
@@ -290,6 +292,13 @@ static gboolean
 cc_ctrl_app_init (CcCtrl *ctrl, GError **error)
 {
   g_debug ("CcCtrl: Initializing app connection for session %s", ctrl->session_id);
+
+  if (ctrl->http_server == NULL)
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_APP_COMMUNICATION_FAILED,
+                   "No HTTP server to stream from");
+      return FALSE;
+    }
 
   /* a new virtual connection for the app */
   if (!cc_ctrl_send_connect (ctrl, ctrl->session_id))
@@ -345,7 +354,7 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
   g_autoptr(JsonNode) app_status = NULL;
   g_autoptr(JsonPath) path = json_path_new ();
 
-  gchar *parsed_payload;
+  g_autofree gchar *parsed_payload = NULL;
 
   json_path_compile (path, "$.status.applications", NULL);
   app_status = json_path_match (path, json_parser_get_root (parser));

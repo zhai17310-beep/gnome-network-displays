@@ -56,6 +56,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
   PROP_IP,
   N_PROPS
@@ -150,6 +151,7 @@ nd_live_sink_get_property (GObject    *object,
 
     case PROP_MISSING_VIDEO_CODEC:
     case PROP_MISSING_AUDIO_CODEC:
+    case PROP_MISSING_MUXER_CODEC:
       g_value_set_object (value, NULL);
       break;
 
@@ -207,6 +209,7 @@ nd_live_sink_class_init (NdLiveSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 
   g_object_class_install_property (object_class,

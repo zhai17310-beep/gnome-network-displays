@@ -35,6 +35,7 @@ struct _NdDummyWFDSink
 
   GtkStringList *missing_video_codec;
   GtkStringList *missing_audio_codec;
+  GtkStringList *missing_muxer_codec;
 
   WfdServer     *server;
   WfdClient     *wfd_client;
@@ -54,6 +55,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -117,6 +119,10 @@ nd_dummy_wfd_sink_get_property (GObject    *object,
       g_value_set_object (value, sink->missing_video_codec);
       break;
 
+    case PROP_MISSING_MUXER_CODEC:
+      g_value_set_object (value, sink->missing_muxer_codec);
+      break;
+
     case PROP_MISSING_AUDIO_CODEC:
       g_value_set_object (value, sink->missing_audio_codec);
       break;
@@ -140,6 +146,7 @@ nd_dummy_wfd_sink_finalize (GObject *object)
 
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
+  g_clear_object (&sink->missing_muxer_codec);
 
   g_clear_pointer (&sink->uuid, g_free);
 
@@ -162,6 +169,7 @@ nd_dummy_wfd_sink_class_init (NdDummyWFDSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 }
 
@@ -274,7 +282,10 @@ nd_dummy_wfd_sink_sink_start_stream (NdSink *sink)
 {
   NdDummyWFDSink *self = ND_DUMMY_WFD_SINK (sink);
   gboolean have_wfd_codecs;
-  GStrv missing_video = NULL, missing_audio = NULL;
+
+  g_auto(GStrv) missing_video = NULL;
+  g_auto(GStrv) missing_audio = NULL;
+  g_auto(GStrv) missing_muxer = NULL;
 
   g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
 
@@ -283,16 +294,20 @@ nd_dummy_wfd_sink_sink_start_stream (NdSink *sink)
 
   have_wfd_codecs = wfd_server_lookup_encoders (self->server,
                                                 &missing_video,
-                                                &missing_audio);
+                                                &missing_audio,
+                                                &missing_muxer);
 
   g_clear_object (&self->missing_video_codec);
   g_clear_object (&self->missing_audio_codec);
+  g_clear_object (&self->missing_muxer_codec);
 
   self->missing_video_codec = gtk_string_list_new ((const char *const *) missing_video);
   self->missing_audio_codec = gtk_string_list_new ((const char *const *) missing_audio);
+  self->missing_muxer_codec = gtk_string_list_new ((const char *const *) missing_muxer);
 
   g_object_notify (G_OBJECT (self), "missing-video-codec");
   g_object_notify (G_OBJECT (self), "missing-audio-codec");
+  g_object_notify (G_OBJECT (self), "missing-muxer-codec");
 
   if (!have_wfd_codecs)
     {

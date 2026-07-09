@@ -97,7 +97,7 @@ cc_comm_accept_certificate (GTlsClientConnection *conn,
 static gboolean
 on_read_bytes (GPollableInputStream *istream, CcComm *comm)
 {
-  guint io_bytes;
+  gssize io_bytes;   /* signed: read_nonblocking returns -1 on WOULD_BLOCK/error */
   guint8 tmp_buffer[4096]; /* 4 KiB at a time */
   guint32 header_buffer;
 
@@ -128,9 +128,22 @@ on_read_bytes (GPollableInputStream *istream, CcComm *comm)
       if (io_bytes == 0)
         g_debug ("CcComm: Connection closed by remote (EOF on header read)");
       else if (err)
-        g_debug ("CcComm: Header read error: %s (io_bytes=%d)", err->message, io_bytes);
+        g_debug ("CcComm: Header read error: %s (io_bytes=%" G_GSSIZE_FORMAT ")", err->message, io_bytes);
       else
-        g_debug ("CcComm: Header read returned %d bytes (expected 4)", io_bytes);
+        g_debug ("CcComm: Header read returned %" G_GSSIZE_FORMAT " bytes (expected 4)", io_bytes);
+
+      /* A closed or reset connection — EOF, or any error other than a transient
+      * WOULD_BLOCK — must tear the stream down now. Just dropping the read
+      * watch would leave the session hanging until cc-ctrl's ping watchdog
+      * eventually times out. (CANCELLED is our own shutdown, handled above.) */
+      if (io_bytes == 0 ||
+          (err && !g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)))
+        {
+          GError *error_ = g_error_new (CC_ERROR, CC_ERROR_TLS_READ_FAILED,
+                                        "Header read failed: %s",
+                                        err ? err->message : "connection closed by remote");
+          cc_comm_close_connection (comm, error_);
+        }
       return FALSE;
     }
 
@@ -478,7 +491,11 @@ cc_comm_finish (CcComm *comm)
 
   g_clear_pointer (&comm->sender_id, g_free);
   g_clear_pointer (&comm->local_address, g_free);
-  g_source_destroy (comm->input_source);
+  if (comm->input_source)
+    {
+      g_source_destroy (comm->input_source);
+      g_clear_pointer (&comm->input_source, g_source_unref);
+    }
 
   /* close the socket connection */
   if (comm->con != NULL)

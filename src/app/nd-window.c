@@ -558,26 +558,46 @@ nd_window_show_stream_error (NdWindow *self, NdSink *sink)
 
   g_autoptr(GListModel) missing_video = NULL;
   g_autoptr(GListModel) missing_audio = NULL;
+  g_autoptr(GListModel) missing_muxer = NULL;
   g_autofree gchar *video_names = NULL;
   g_autofree gchar *audio_names = NULL;
+  g_autofree gchar *muxer_names = NULL;
 
   g_object_get (sink,
                 "display-name", &display_name,
                 "missing-video-codec", &missing_video,
                 "missing-audio-codec", &missing_audio,
+                "missing-muxer-codec", &missing_muxer,
                 "missing-firewall-zone", &missing_firewall_zone,
                 NULL);
 
   video_names = string_list_model_join (missing_video);
   audio_names = string_list_model_join (missing_audio);
+  muxer_names = string_list_model_join (missing_muxer);
 
-  if (video_names || audio_names)
-    nd_window_show_toast (self,
-                          g_strdup_printf (_("Streaming to “%s” failed — missing GStreamer elements: %s%s%s"),
-                                           display_name ? display_name : "?",
-                                           video_names ? video_names : "",
-                                           (video_names && audio_names) ? ", " : "",
-                                           audio_names ? audio_names : ""));
+  if (video_names || audio_names || muxer_names)
+    {
+      /* A missing muxer is treated like a missing codec: fold all three name
+       * lists into one comma-separated "missing GStreamer elements" list. */
+      const gchar *parts[4];
+      guint n = 0;
+      g_autofree gchar *all_names = NULL;
+
+      if (video_names)
+        parts[n++] = video_names;
+      if (audio_names)
+        parts[n++] = audio_names;
+      if (muxer_names)
+        parts[n++] = muxer_names;
+      parts[n] = NULL;
+
+      all_names = g_strjoinv (", ", (gchar **) parts);
+
+      nd_window_show_toast (self,
+                            g_strdup_printf (_("Streaming to “%s” failed — missing GStreamer elements: %s"),
+                                             display_name ? display_name : "?",
+                                             all_names));
+    }
   else if (missing_firewall_zone && *missing_firewall_zone)
     nd_window_show_toast (self,
                           g_strdup_printf (_("Streaming to “%s” failed — firewalld zone “%s” is not available"),

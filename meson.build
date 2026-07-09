@@ -56,6 +56,7 @@ build_extension = get_option('build_extension')
 
 subdir('data')
 subdir('src')
+subdir('tests')
 subdir('po')
 
 if build_extension

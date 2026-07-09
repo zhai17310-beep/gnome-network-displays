@@ -157,12 +157,14 @@ wfd_server_client_connected (GstRTSPServer *server, GstRTSPClient *client)
 gboolean
 wfd_server_lookup_encoders (WfdServer *self,
                             GStrv     *missing_video,
-                            GStrv     *missing_audio)
+                            GStrv     *missing_audio,
+                            GStrv     *missing_muxer)
 {
   return wfd_media_factory_lookup_encoders (self->factory,
                                             PROFILE_LAST,
                                             missing_video,
-                                            missing_audio);
+                                            missing_audio,
+                                            missing_muxer);
 }
 
 /* Called when the factory constructs a new WfdMedia */

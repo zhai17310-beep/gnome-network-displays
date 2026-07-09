@@ -271,12 +271,14 @@ cc_http_server_finalize (GObject *object)
 gboolean
 cc_http_server_lookup_encoders (CcHttpServer *self,
                                 GStrv        *missing_video,
-                                GStrv        *missing_audio)
+                                GStrv        *missing_audio,
+                                GStrv        *missing_muxer)
 {
   return cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (self),
                                            PROFILE_LAST,
                                            missing_video,
-                                           missing_audio);
+                                           missing_audio,
+                                           missing_muxer);
 }
 
 static void

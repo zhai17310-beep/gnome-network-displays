@@ -16,14 +16,17 @@ static gboolean
 parse_mac (const gchar *mac, guint8 out[6])
 {
   guint values[6];
+  char extra;
   gint n;
 
   if (!mac)
     return FALSE;
 
-  n = sscanf (mac, "%x:%x:%x:%x:%x:%x",
+  /* The trailing %c catches a 7th group / junk: a clean MAC leaves nothing to
+   * read, so sscanf returns exactly 6. */
+  n = sscanf (mac, "%x:%x:%x:%x:%x:%x%c",
               &values[0], &values[1], &values[2],
-              &values[3], &values[4], &values[5]);
+              &values[3], &values[4], &values[5], &extra);
   if (n != 6)
     return FALSE;
 
@@ -37,25 +40,34 @@ parse_mac (const gchar *mac, guint8 out[6])
 }
 
 gboolean
-nd_wol_wake (const gchar *mac, GError **error)
+nd_wol_build_magic_packet (const gchar *mac, guint8 out[ND_WOL_PACKET_LEN])
 {
   guint8 hw[6];
-  guint8 packet[6 + 16 * 6];
+
+  if (!parse_mac (mac, hw))
+    return FALSE;
+
+  memset (out, 0xff, 6);
+  for (gint i = 0; i < 16; i++)
+    memcpy (out + 6 + i * 6, hw, 6);
+  return TRUE;
+}
+
+gboolean
+nd_wol_wake (const gchar *mac, GError **error)
+{
+  guint8 packet[ND_WOL_PACKET_LEN];
 
   g_autoptr(GSocket) socket = NULL;
   g_autoptr(GInetAddress) broadcast = NULL;
   g_autoptr(GSocketAddress) address = NULL;
 
-  if (!parse_mac (mac, hw))
+  if (!nd_wol_build_magic_packet (mac, packet))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                    "Invalid MAC address '%s'", mac ? mac : "(null)");
       return FALSE;
     }
-
-  memset (packet, 0xff, 6);
-  for (gint i = 0; i < 16; i++)
-    memcpy (packet + 6 + i * 6, hw, 6);
 
   socket = g_socket_new (G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
                          G_SOCKET_PROTOCOL_UDP, error);

@@ -115,6 +115,7 @@ wfd_client_check_requirements (GstRTSPClient *client, GstRTSPContext *ctx, gchar
   if (!unsupported)
     return g_strdup ("");
 
+  g_ptr_array_add (unsupported, NULL);   /* g_strjoinv needs a NULL-terminated vector */
   res = g_strjoinv (", ", (GStrv) unsupported->pdata);
   g_warning ("WfdClient: Cannot support the following requested features: %s", res);
 

@@ -859,12 +859,14 @@ gboolean
 wfd_media_factory_lookup_encoders (WfdMediaFactory *self,
                                    WfdMediaProfile  media_profile,
                                    GStrv           *missing_video,
-                                   GStrv           *missing_audio)
+                                   GStrv           *missing_audio,
+                                   GStrv           *missing_muxer)
 {
   gint factory_profile;
 
   *missing_video = NULL;
   *missing_audio = NULL;
+  *missing_muxer = NULL;
 
   /* check for particular profile */
   if (media_profile != PROFILE_LAST)
@@ -908,11 +910,10 @@ missing_elements:
                                 NULL };
           *missing_video = (GStrv) g_strdupv (missing);
         }
-      /* use missing_video for muxer as well (legacy reasons) */
       else if (!wfd_gst_element_present (ELEMENT_MPEGTS))
         {
           gchar *missing[2] = { (gchar *) wfd_gst_elements[ELEMENT_MPEGTS], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;
@@ -928,11 +929,10 @@ missing_elements:
                                 NULL };
           *missing_video = (GStrv) g_strdupv (missing);
         }
-      /* use missing_video for muxer as well (legacy reasons) */
       else if (!wfd_gst_element_present (ELEMENT_MPEGTS))
         {
           gchar *missing[2] = { (gchar *) wfd_gst_elements[ELEMENT_MPEGTS], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;

@@ -32,6 +32,7 @@ struct _NdApSink
 
   GtkStringList *missing_video_codec;
   GtkStringList *missing_audio_codec;
+  GtkStringList *missing_muxer_codec;
   char          *missing_firewall_zone;
 
   gchar         *uuid;
@@ -73,6 +74,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -165,6 +167,10 @@ nd_ap_sink_get_property (GObject    * object,
       g_value_set_object (value, self->missing_video_codec);
       break;
 
+    case PROP_MISSING_MUXER_CODEC:
+      g_value_set_object (value, self->missing_muxer_codec);
+      break;
+
     case PROP_MISSING_AUDIO_CODEC:
       g_value_set_object (value, self->missing_audio_codec);
       break;
@@ -233,6 +239,7 @@ nd_ap_sink_finalize (GObject *object)
 
   g_clear_object (&self->missing_video_codec);
   g_clear_object (&self->missing_audio_codec);
+  g_clear_object (&self->missing_muxer_codec);
   g_clear_pointer (&self->missing_firewall_zone, g_free);
 
   g_clear_pointer (&self->uuid, g_free);
@@ -327,6 +334,7 @@ nd_ap_sink_class_init (NdApSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 
   /* Emitted for first-time pairing when the receiver shows a code on its own

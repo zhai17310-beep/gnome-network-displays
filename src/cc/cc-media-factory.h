@@ -141,7 +141,8 @@ CcMediaFactory * cc_media_factory_new (void);
 gboolean cc_media_factory_lookup_encoders (CcMediaFactory *self,
                                            CcMediaProfile  media_profile,
                                            GStrv          *missing_video,
-                                           GStrv          *missing_audio);
+                                           GStrv          *missing_audio,
+                                           GStrv          *missing_muxer);
 
 gboolean cc_media_factory_set_pipeline_state (CcMediaFactory *self,
                                               GstState        state);

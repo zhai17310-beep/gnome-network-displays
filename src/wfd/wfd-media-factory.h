@@ -83,7 +83,8 @@ WfdMediaFactory * wfd_media_factory_new (void);
 gboolean wfd_media_factory_lookup_encoders (WfdMediaFactory *self,
                                             WfdMediaProfile  media_profile,
                                             GStrv           *missing_video,
-                                            GStrv           *missing_audio);
+                                            GStrv           *missing_audio,
+                                            GStrv           *missing_muxer);
 
 /* Just because it is convenient to have next to the pipeline creation code */
 GstElement * wfd_media_factory_create_element (GstRTSPMediaFactory *factory,

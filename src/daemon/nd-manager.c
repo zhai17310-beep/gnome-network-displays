@@ -491,6 +491,7 @@ nd_manager_update_displays_property (NdManager *manager)
       g_autofree gchar *missing_firewall_zone = NULL;
       g_autoptr(GListModel) missing_video = NULL;
       g_autoptr(GListModel) missing_audio = NULL;
+      g_autoptr(GListModel) missing_muxer = NULL;
       NdSinkState state = ND_SINK_STATE_DISCONNECTED;
       guint priority = 0;
       guint protocol = 0;
@@ -504,6 +505,7 @@ nd_manager_update_displays_property (NdManager *manager)
                     "protocol", &protocol,
                     "missing-video-codec", &missing_video,
                     "missing-audio-codec", &missing_audio,
+                    "missing-muxer-codec", &missing_muxer,
                     "missing-firewall-zone", &missing_firewall_zone,
                     NULL);
 
@@ -551,6 +553,11 @@ nd_manager_update_displays_property (NdManager *manager)
       if (missing_audio_v)
         g_variant_builder_add (&dict_builder, "{sv}", "missing-audio-codecs",
                                missing_audio_v);
+
+      GVariant *missing_muxer_v = string_list_model_to_variant (missing_muxer);
+      if (missing_muxer_v)
+        g_variant_builder_add (&dict_builder, "{sv}", "missing-muxer-codecs",
+                               missing_muxer_v);
 
       if (missing_firewall_zone && *missing_firewall_zone)
         g_variant_builder_add (&dict_builder, "{sv}", "missing-firewall-zone",

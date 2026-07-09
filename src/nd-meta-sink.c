@@ -42,6 +42,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -175,6 +176,7 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
   g_object_notify (G_OBJECT (meta_sink), "protocol");
   g_object_notify (G_OBJECT (meta_sink), "missing-video-codec");
   g_object_notify (G_OBJECT (meta_sink), "missing-audio-codec");
+  g_object_notify (G_OBJECT (meta_sink), "missing-muxer-codec");
   g_object_notify (G_OBJECT (meta_sink), "missing-firewall-zone");
 }
 
@@ -252,6 +254,7 @@ nd_meta_sink_get_property (GObject    *object,
 
     case PROP_MISSING_VIDEO_CODEC:
     case PROP_MISSING_AUDIO_CODEC:
+    case PROP_MISSING_MUXER_CODEC:
       if (meta_sink->current_sink)
         g_object_get_property (G_OBJECT (meta_sink->current_sink), pspec->name, value);
       else
@@ -338,6 +341,7 @@ nd_meta_sink_class_init (NdMetaSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 }
 

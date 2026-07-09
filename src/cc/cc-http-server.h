@@ -35,7 +35,8 @@ CcHttpServer * cc_http_server_new (gchar * remote_address);
 
 gboolean cc_http_server_lookup_encoders (CcHttpServer *self,
                                          GStrv        *missing_video,
-                                         GStrv        *missing_audio);
+                                         GStrv        *missing_audio,
+                                         GStrv        *missing_muxer);
 
 void cc_http_server_set_pipeline_state (CcHttpServer *self,
                                         GstState      state);

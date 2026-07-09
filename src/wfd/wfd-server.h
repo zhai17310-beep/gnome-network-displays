@@ -14,7 +14,8 @@ G_DECLARE_FINAL_TYPE (WfdServer, wfd_server, WFD, SERVER, GstRTSPServer)
 WfdServer * wfd_server_new (void);
 gboolean wfd_server_lookup_encoders (WfdServer *self,
                                      GStrv     *missing_video,
-                                     GStrv     *missing_audio);
+                                     GStrv     *missing_audio,
+                                     GStrv     *missing_muxer);
 void wfd_server_purge (WfdServer *self);
 
 /* Apply a new output resolution to the currently streaming media.

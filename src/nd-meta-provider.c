@@ -83,9 +83,13 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
 
       while (meta_sinks->len > 0)
         {
-          NdMetaSink *merge_meta;
+          /* meta_sinks borrows (no free func); hold our own ref across the merge
+           * because removing merge_meta from meta_provider->sinks drops the ref
+           * that array owns, which would otherwise free it mid-use. */
+          g_autoptr(NdMetaSink) merge_meta = g_object_ref (g_ptr_array_index (meta_sinks, 0));
           NdSink *merge_sink;
-          merge_meta = g_ptr_array_remove_index_fast (meta_sinks, 0);
+
+          g_ptr_array_remove_index_fast (meta_sinks, 0);
           g_debug ("NdMetaProvider: Removing previous meta sink from internal list");
           if (!g_ptr_array_remove (meta_provider->sinks, merge_meta))
             g_warning ("NdMetaProvider: Could not remove previous meta sink from internal list!");
@@ -93,8 +97,9 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
 
           while ((merge_sink = nd_meta_sink_get_sink (merge_meta)))
             {
-              nd_meta_sink_remove_sink (merge_meta, merge_sink);
-              nd_meta_sink_add_sink (meta_sink, merge_sink);
+              g_autoptr(NdSink) held = g_object_ref (merge_sink);
+              nd_meta_sink_remove_sink (merge_meta, held);
+              nd_meta_sink_add_sink (meta_sink, held);
             }
         }
 

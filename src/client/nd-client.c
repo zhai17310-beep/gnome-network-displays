@@ -43,6 +43,7 @@ typedef struct
   /* Diagnostics exported by the daemon (may be NULL) */
   char *missing_video_codecs;
   char *missing_audio_codecs;
+  char *missing_muxer_codecs;
   char *missing_firewall_zone;
 } DisplayInfo;
 
@@ -59,6 +60,7 @@ display_info_free (gpointer data)
   g_free (s->ip);
   g_free (s->missing_video_codecs);
   g_free (s->missing_audio_codecs);
+  g_free (s->missing_muxer_codecs);
   g_free (s->missing_firewall_zone);
   g_free (s);
 }
@@ -289,14 +291,26 @@ render_display_from_entry (NdClient *self, NdDisplayEntry *entry)
   /* Surface the daemon's diagnostics so an "Error" row tells the user
   * what is actually wrong (missing encoders, firewalld zone, ...). */
   g_autofree char *diagnostic = NULL;
-  if (entry->info->missing_video_codecs || entry->info->missing_audio_codecs)
-    diagnostic = g_strdup_printf (_("Missing codecs: %s%s%s"),
-                                  entry->info->missing_video_codecs ?
-                                  entry->info->missing_video_codecs : "",
-                                  (entry->info->missing_video_codecs &&
-                                   entry->info->missing_audio_codecs) ? ", " : "",
-                                  entry->info->missing_audio_codecs ?
-                                  entry->info->missing_audio_codecs : "");
+  if (entry->info->missing_video_codecs || entry->info->missing_audio_codecs ||
+      entry->info->missing_muxer_codecs)
+    {
+      /* A missing muxer is treated like a missing codec: fold all three lists
+       * into one comma-separated diagnostic. */
+      const char *parts[4];
+      guint n = 0;
+      g_autofree char *all_codecs = NULL;
+
+      if (entry->info->missing_video_codecs)
+        parts[n++] = entry->info->missing_video_codecs;
+      if (entry->info->missing_audio_codecs)
+        parts[n++] = entry->info->missing_audio_codecs;
+      if (entry->info->missing_muxer_codecs)
+        parts[n++] = entry->info->missing_muxer_codecs;
+      parts[n] = NULL;
+
+      all_codecs = g_strjoinv (", ", (char **) parts);
+      diagnostic = g_strdup_printf (_("Missing codecs: %s"), all_codecs);
+    }
   else if (entry->info->missing_firewall_zone)
     diagnostic = g_strdup_printf (_("Missing firewalld zone: %s"),
                                   entry->info->missing_firewall_zone);
@@ -548,7 +562,7 @@ on_resolution_action_activated (GSimpleAction *action,
                                                   width,
                                                   height,
                                                   frequency,
-                                                  NULL,
+                                                  self->cancellable,
                                                   on_set_resolution_finished,
                                                   ctx);
     }
@@ -1012,6 +1026,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       const gchar *stream_unit_name = NULL;
       g_auto(GStrv) missing_video = NULL;
       g_auto(GStrv) missing_audio = NULL;
+      g_auto(GStrv) missing_muxer = NULL;
       const gchar *missing_firewall_zone = NULL;
 
       /* Only present when the display is reachable by more than one protocol
@@ -1028,6 +1043,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "stream-unit-name", "&s", &stream_unit_name);
       g_variant_lookup (display_dict, "missing-video-codecs", "^as", &missing_video);
       g_variant_lookup (display_dict, "missing-audio-codecs", "^as", &missing_audio);
+      g_variant_lookup (display_dict, "missing-muxer-codecs", "^as", &missing_muxer);
       g_variant_lookup (display_dict, "missing-firewall-zone", "&s", &missing_firewall_zone);
       g_variant_lookup (display_dict, "protocols-available", "ai", &protocols_iter);
       g_variant_lookup (display_dict, "preferred-protocol", "i", &preferred_protocol);
@@ -1090,11 +1106,14 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       /* Refresh diagnostics (may appear or clear between updates) */
       g_clear_pointer (&entry->info->missing_video_codecs, g_free);
       g_clear_pointer (&entry->info->missing_audio_codecs, g_free);
+      g_clear_pointer (&entry->info->missing_muxer_codecs, g_free);
       g_clear_pointer (&entry->info->missing_firewall_zone, g_free);
       if (missing_video && missing_video[0])
         entry->info->missing_video_codecs = g_strjoinv (", ", missing_video);
       if (missing_audio && missing_audio[0])
         entry->info->missing_audio_codecs = g_strjoinv (", ", missing_audio);
+      if (missing_muxer && missing_muxer[0])
+        entry->info->missing_muxer_codecs = g_strjoinv (", ", missing_muxer);
       if (missing_firewall_zone && *missing_firewall_zone)
         entry->info->missing_firewall_zone = g_strdup (missing_firewall_zone);
 

@@ -701,9 +701,12 @@ gboolean
 cc_media_factory_lookup_encoders (CcMediaFactory *self,
                                   CcMediaProfile  media_profile,
                                   GStrv          *missing_video,
-                                  GStrv          *missing_audio)
+                                  GStrv          *missing_audio,
+                                  GStrv          *missing_muxer)
 {
   gint factory_profile;
+
+  *missing_muxer = NULL;
 
   /* check for particular profile */
   if (media_profile != PROFILE_LAST)
@@ -770,7 +773,7 @@ missing_elements:
       else if (!cc_gst_element_present (ELEMENT_MATROSKA))
         {
           gchar *missing[2] = { (gchar *) cc_gst_elements[ELEMENT_MATROSKA], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;
@@ -784,7 +787,7 @@ missing_elements:
       else if (!cc_gst_element_present (ELEMENT_WEBM))
         {
           gchar *missing[2] = { (gchar *) cc_gst_elements[ELEMENT_WEBM], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;

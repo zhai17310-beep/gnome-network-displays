@@ -106,6 +106,13 @@ nd_sink_default_init (NdSinkIface *iface)
                                                             G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
   g_object_interface_install_property (iface,
+                                       g_param_spec_object ("missing-muxer-codec",
+                                                            "Missing Muxer",
+                                                            "The container muxer element (e.g. mpegtsmux/webmmux) is required but not installed.",
+                                                            G_TYPE_LIST_MODEL,
+                                                            G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+  g_object_interface_install_property (iface,
                                        g_param_spec_string ("missing-firewall-zone",
                                                             "Missing Firewall Zone",
                                                             "Operation requires a specific firewall zone.",
