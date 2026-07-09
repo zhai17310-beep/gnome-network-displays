@@ -37,4 +37,10 @@ gboolean              nd_meta_sink_has_sink (NdMetaSink *meta_sink,
 gboolean              nd_meta_sink_matches_sink (NdMetaSink *meta_sink,
                                                  NdSink     *sink);
 
+/* Prefer a specific protocol (an NdSinkProtocol value) over the priority-based
+ * default when the display is reachable by several. -1 restores automatic. */
+void                  nd_meta_sink_set_preferred_protocol (NdMetaSink *meta_sink,
+                                                           gint        protocol);
+gint                  nd_meta_sink_get_preferred_protocol (NdMetaSink *meta_sink);
+
 G_END_DECLS

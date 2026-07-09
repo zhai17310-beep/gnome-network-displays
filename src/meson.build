@@ -13,6 +13,8 @@ gnome_nd_common_sources = [
   'nd-ui-helpers.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
+  'nd-display-store.c',
+  'nd-wol.c',
   'nd-wfd-mice-sink.c',
   'nd-cc-sink.c',
   'nd-ap-sink.c',
@@ -145,6 +147,8 @@ gnome_nd_client_sources = [
   'client/main.c',
   'client/nd-client.c',
   'nd-ui-helpers.c',
+  'nd-display-store.c',
+  'nd-wol.c',
 ]
 gnome_nd_client_sources += gnome_nd_dbus_manager_sources
 

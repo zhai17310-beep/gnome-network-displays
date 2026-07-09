@@ -52,6 +52,8 @@ enum {
 
 G_DEFINE_TYPE (NdManager, nd_manager, G_TYPE_OBJECT)
 
+static void nd_manager_resync_displays (NdManager *manager);
+
 static GParamSpec * props[PROP_LAST] = { NULL, };
 
 /* Discovery follows the clients' standing request. Meta-provider insertion
@@ -377,6 +379,33 @@ handle_set_stream_resolution_cb (NdDBusManager         *manager_proxy,
   return TRUE;
 }
 
+/* Pin (or clear) the preferred protocol for a display reachable by several. */
+static gboolean
+handle_set_display_protocol_cb (NdDBusManager         *manager_proxy,
+                                GDBusMethodInvocation *invocation,
+                                const gchar           *sink_uuid,
+                                gint                   protocol,
+                                gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+  NdSink *sink = nd_manager_find_sink_by_uuid (manager, sink_uuid);
+
+  if (sink && ND_IS_META_SINK (sink))
+    {
+      nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink), protocol);
+      /* preferred-protocol changed even if the selected sink did not. */
+      nd_manager_resync_displays (manager);
+      g_debug ("NdManager: SetDisplayProtocol %s -> %d", sink_uuid, protocol);
+      nd_dbus_manager_complete_set_display_protocol (manager_proxy, invocation, TRUE);
+    }
+  else
+    {
+      g_warning ("NdManager: SetDisplayProtocol - no meta sink for %s", sink_uuid ? sink_uuid : "(null)");
+      nd_dbus_manager_complete_set_display_protocol (manager_proxy, invocation, FALSE);
+    }
+  return TRUE;
+}
+
 
 /* ---------------------------------------------------------------------- */
 /* Resync logic                                                            */
@@ -526,6 +555,47 @@ nd_manager_update_displays_property (NdManager *manager)
       if (missing_firewall_zone && *missing_firewall_zone)
         g_variant_builder_add (&dict_builder, "{sv}", "missing-firewall-zone",
                                g_variant_new_string (missing_firewall_zone));
+
+      /* Expose the protocols this display is reachable by (so a client can offer
+       * a choice) and the currently-pinned preference, plus the address (so a
+       * client can learn the MAC for Wake-on-LAN). */
+      if (ND_IS_META_SINK (sink))
+        {
+          g_autoptr(GPtrArray) child_sinks = NULL;
+          NdSink *current = nd_meta_sink_get_sink (ND_META_SINK (sink));
+
+          g_object_get (sink, "sinks", &child_sinks, NULL);
+          if (child_sinks && child_sinks->len > 1)
+            {
+              GVariantBuilder pb;
+              g_variant_builder_init (&pb, G_VARIANT_TYPE ("ai"));
+              for (guint k = 0; k < child_sinks->len; k++)
+                {
+                  NdSink *child = g_ptr_array_index (child_sinks, k);
+                  NdSinkProtocol p = 0;
+
+                  /* The live sink mirrors the streamed child's protocol; listing
+                   * it would duplicate the entry. */
+                  if (ND_IS_LIVE_SINK (child))
+                    continue;
+
+                  g_object_get (child, "protocol", &p, NULL);
+                  g_variant_builder_add (&pb, "i", (gint) p);
+                }
+              g_variant_builder_add (&dict_builder, "{sv}", "protocols-available",
+                                     g_variant_builder_end (&pb));
+              g_variant_builder_add (&dict_builder, "{sv}", "preferred-protocol",
+                                     g_variant_new_int32 (nd_meta_sink_get_preferred_protocol (ND_META_SINK (sink))));
+            }
+
+          if (current && g_object_class_find_property (G_OBJECT_GET_CLASS (current), "ip"))
+            {
+              g_autofree gchar *ip = NULL;
+              g_object_get (current, "ip", &ip, NULL);
+              if (ip && *ip)
+                g_variant_builder_add (&dict_builder, "{sv}", "ip", g_variant_new_string (ip));
+            }
+        }
 
       /* Include stream-unit-name for live sinks so clients can stop them.
        * The sink may be wrapped in an NdMetaSink, so we need to look inside. */
@@ -1161,6 +1231,11 @@ on_bus_acquired (GDBusConnection *connection,
   g_signal_connect (manager_proxy,
                     "handle-set-stream-resolution",
                     G_CALLBACK (handle_set_stream_resolution_cb),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "handle-set-display-protocol",
+                    G_CALLBACK (handle_set_display_protocol_cb),
                     manager);
 
   /* Set initial protocol enabled states and connect change handlers */

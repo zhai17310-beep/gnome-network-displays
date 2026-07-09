@@ -17,6 +17,8 @@
 #include "nd-client.h"
 #include "nd-sink.h"
 #include "nd-ui-helpers.h"
+#include "nd-display-store.h"
+#include "nd-wol.h"
 
 /* ------------------------------------------------------------
  * DisplayInfo: local representation of a display
@@ -28,6 +30,15 @@ typedef struct
   guint32 priority;
   guint32 state;
   guint32 protocol;
+
+  /* Protocols this display is reachable by (elements are gint / NdSinkProtocol)
+   * and the daemon's currently-preferred one (-1 = automatic). Only populated
+   * when the display is reachable by more than one protocol. */
+  GArray *protocols_available;
+  gint    preferred_protocol;
+
+  /* Last-seen IP address, used to learn the MAC for Wake-on-LAN (may be NULL) */
+  char *ip;
 
   /* Diagnostics exported by the daemon (may be NULL) */
   char *missing_video_codecs;
@@ -44,6 +55,8 @@ display_info_free (gpointer data)
     return;
   g_free (s->uuid);
   g_free (s->display_name);
+  g_clear_pointer (&s->protocols_available, g_array_unref);
+  g_free (s->ip);
   g_free (s->missing_video_codecs);
   g_free (s->missing_audio_codecs);
   g_free (s->missing_firewall_zone);
@@ -130,17 +143,22 @@ struct _NdClient
   AdwActionRow        *placeholder_row;
 
   /* Protocol enable switches */
-  GtkSwitch     *cc_enabled_switch;
-  GtkSwitch     *wfd_p2p_enabled_switch;
-  GtkSwitch     *wfd_mice_enabled_switch;
+  GtkSwitch      *cc_enabled_switch;
+  GtkSwitch      *wfd_p2p_enabled_switch;
+  GtkSwitch      *wfd_mice_enabled_switch;
 
-  GHashTable    *displays;             /* uuid → NdDisplayEntry* */
-  NdDBusManager *manager;              /* Manager interface */
+  GHashTable     *displays;            /* uuid → NdDisplayEntry* */
+  NdDBusManager  *manager;             /* Manager interface */
 
-  guint          name_watch_id;
-  GCancellable  *cancellable;
-  gboolean       disposing;
-  guint          manager_generation;
+  NdDisplayStore *display_store;       /* remembered per-display resolution */
+
+  /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
+  GPtrArray    *offline_rows;
+
+  guint         name_watch_id;
+  GCancellable *cancellable;
+  gboolean      disposing;
+  guint         manager_generation;
 };
 
 
@@ -503,6 +521,11 @@ on_resolution_action_activated (GSimpleAction *action,
   entry->height = height;
   entry->frequency = frequency;
 
+  /* Remember it across runs, keyed by the stable display name. */
+  if (entry->info && entry->info->display_name && *entry->info->display_name)
+    nd_display_store_save_resolution (self->display_store, entry->info->display_name,
+                                      width, height, frequency);
+
   g_debug ("NdClient: Set resolution for %s → %ux%u@%.0f (stored)",
            entry_uuid, width, height, frequency);
 
@@ -529,6 +552,83 @@ on_resolution_action_activated (GSimpleAction *action,
                                                   on_set_resolution_finished,
                                                   ctx);
     }
+}
+
+/* ------------------------------------------------------------
+ * Protocol menu action handler
+ * ------------------------------------------------------------ */
+
+/* Async completion for SetDisplayProtocol: the daemon echoes the applied
+ * preference back via the Displays property, so here we only log the outcome. */
+static void
+on_set_protocol_finished (GObject      *source_object,
+                          GAsyncResult *res,
+                          gpointer      user_data)
+{
+  g_autoptr(GError) error = NULL;
+  gboolean success = FALSE;
+
+  if (!nd_dbus_manager_call_set_display_protocol_finish (ND_DBUS_MANAGER (source_object),
+                                                         &success,
+                                                         res,
+                                                         &error))
+    {
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("NdClient: SetDisplayProtocol call failed: %s",
+                   error ? error->message : "no error");
+      return;
+    }
+
+  g_debug ("NdClient: SetDisplayProtocol %s",
+           success ? "succeeded" : "returned FALSE");
+}
+
+static void
+on_protocol_action_activated (GSimpleAction *action,
+                              GVariant      *parameter,
+                              gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (!parameter || !self->manager)
+    return;
+
+  const gchar *entry_uuid = NULL;
+  gint protocol = -1;
+
+  g_variant_get (parameter, "(&si)", &entry_uuid, &protocol);
+
+  if (!entry_uuid || !*entry_uuid)
+    return;
+
+  NdDisplayEntry *entry = g_hash_table_lookup (self->displays, entry_uuid);
+  if (!entry || !entry->info)
+    {
+      g_warning ("NdClient: Protocol action for unknown entry %s", entry_uuid);
+      return;
+    }
+
+  /* Reflect the choice locally so the checkmark updates immediately; the daemon
+   * confirms it on the next Displays update. */
+  entry->info->preferred_protocol = protocol;
+
+  nd_dbus_manager_call_set_display_protocol (self->manager,
+                                             entry_uuid,
+                                             protocol,
+                                             self->cancellable,
+                                             on_set_protocol_finished,
+                                             NULL);
+
+  /* Remember it across runs, keyed by the stable display name. */
+  if (entry->info->display_name && *entry->info->display_name)
+    nd_display_store_save_protocol (self->display_store,
+                                    entry->info->display_name, protocol);
+
+  g_debug ("NdClient: Set preferred protocol for %s → %d (stored)",
+           entry_uuid, protocol);
+
+  /* Update the menu to move the checkmark. */
+  update_resolution_menu (self, entry);
 }
 
 /* ------------------------------------------------------------
@@ -614,8 +714,49 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
       g_menu_item_set_action_and_target_value (item, "win.set-resolution", target);
       g_menu_append_item (res_menu, item);
     }
-  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
+
+  GMenu *top = g_menu_new ();
+  g_menu_append_section (top, _("Resolution"), G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
+
+  /* Protocol section: offered only when the display is reachable by more than
+   * one protocol, so the user can pin (and persist) their choice. */
+  if (entry->info->protocols_available && entry->info->protocols_available->len > 1)
+    {
+      gint preferred = entry->info->preferred_protocol;
+      GMenu *proto_menu = g_menu_new ();
+
+      g_autofree gchar *auto_label = (preferred < 0) ?
+                                     g_strdup_printf ("%s ✓", _("Automatic")) :
+                                     g_strdup (_("Automatic"));
+      g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
+      g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
+                                               g_variant_new ("(si)", entry->info->uuid, -1));
+      g_menu_append_item (proto_menu, auto_item);
+
+      for (guint i = 0; i < entry->info->protocols_available->len; i++)
+        {
+          gint proto = g_array_index (entry->info->protocols_available, gint, i);
+          g_autofree gchar *label = NULL;
+          g_autoptr(GMenuItem) item = NULL;
+
+          if (proto == preferred)
+            label = g_strdup_printf ("%s ✓", nd_pretty_protocol_name ((NdSinkProtocol) proto));
+          else
+            label = g_strdup (nd_pretty_protocol_name ((NdSinkProtocol) proto));
+
+          item = g_menu_item_new (label, NULL);
+          g_menu_item_set_action_and_target_value (item, "win.set-protocol",
+                                                   g_variant_new ("(si)", entry->info->uuid, proto));
+          g_menu_append_item (proto_menu, item);
+        }
+
+      g_menu_append_section (top, _("Protocol"), G_MENU_MODEL (proto_menu));
+      g_object_unref (proto_menu);
+    }
+
+  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (top));
+  g_object_unref (top);
 
   /* Make the popover scrollable for the long resolution list */
   GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
@@ -653,6 +794,32 @@ create_display_entry (NdClient *self, DisplayInfo *info)
   g_ref_count_init (&entry->ref_count);
   entry->info  = info;
   entry->group = self->displays_group;
+
+  /* Restore this display's remembered resolution (keyed by its stable name). */
+  if (info->display_name && *info->display_name)
+    {
+      NdDisplaySettings s = { 0, };
+      if (nd_display_store_load (self->display_store, info->display_name, &s))
+        {
+          entry->width = s.width;
+          entry->height = s.height;
+          entry->frequency = s.framerate;
+
+          /* Re-apply the saved protocol preference so the daemon honors it on
+           * reconnect (its meta-sink otherwise defaults to Automatic). */
+          if (s.preferred_protocol >= 0 && self->manager)
+            {
+              info->preferred_protocol = s.preferred_protocol;
+              nd_dbus_manager_call_set_display_protocol (self->manager,
+                                                         info->uuid,
+                                                         s.preferred_protocol,
+                                                         self->cancellable,
+                                                         on_set_protocol_finished,
+                                                         NULL);
+            }
+          nd_display_settings_clear (&s);
+        }
+    }
 
   /* Create the row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
@@ -725,6 +892,98 @@ create_display_entry (NdClient *self, DisplayInfo *info)
 }
 
 /* ------------------------------------------------------------
+ * Saved-but-offline displays (Wake-on-LAN)
+ * ------------------------------------------------------------ */
+static void
+on_wake_button_clicked (GtkButton *button, gpointer user_data)
+{
+  G_GNUC_UNUSED NdClient *self = ND_CLIENT (user_data);
+  const gchar *mac = g_object_get_data (G_OBJECT (button), "nd-wol-mac");
+
+  g_autoptr(GError) error = NULL;
+
+  if (!mac)
+    return;
+
+  if (nd_wol_wake (mac, &error))
+    g_debug ("NdClient: Sent a Wake-on-LAN request to %s", mac);
+  else
+    g_warning ("NdClient: Could not wake the display (%s): %s", mac,
+               error ? error->message : "unknown error");
+}
+
+/* Show a dimmed row with a Wake button for each remembered display that has a
+ * known MAC and is not currently online, so the user can power it on. Rebuilt on
+ * every resync. */
+static void
+sync_offline_displays (NdClient *self)
+{
+  g_auto(GStrv) saved = NULL;
+  g_autoptr(GHashTable) online = NULL;
+  GHashTableIter iter;
+  gpointer value;
+
+  if (!self->offline_rows || !self->displays_group)
+    return;
+
+  for (guint i = 0; i < self->offline_rows->len; i++)
+    adw_preferences_group_remove (self->displays_group,
+                                  GTK_WIDGET (g_ptr_array_index (self->offline_rows, i)));
+  g_ptr_array_set_size (self->offline_rows, 0);
+
+  /* Names of displays that are online right now. */
+  online = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_hash_table_iter_init (&iter, self->displays);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      NdDisplayEntry *entry = value;
+
+      if (entry->info && entry->info->display_name && *entry->info->display_name)
+        g_hash_table_add (online, g_strdup (entry->info->display_name));
+    }
+
+  saved = nd_display_store_list (self->display_store);
+  for (guint i = 0; saved && saved[i]; i++)
+    {
+      NdDisplaySettings settings = { 0, };
+      AdwActionRow *row;
+      GtkButton *wake;
+
+      if (g_hash_table_contains (online, saved[i]))
+        continue;
+      if (!nd_display_store_load (self->display_store, saved[i], &settings) || !settings.mac)
+        {
+          nd_display_settings_clear (&settings);
+          continue;
+        }
+
+      row = ADW_ACTION_ROW (adw_action_row_new ());
+      adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
+      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), saved[i]);
+      adw_action_row_set_subtitle (row, _("Offline — saved display"));
+      /* NOT sensitive=FALSE on the row: sensitivity propagates to its children,
+       * which would render the wake button unclickable. Make it
+       * non-activatable and dim the label instead — it reads as offline while
+       * its action stays usable. */
+      gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
+      gtk_widget_add_css_class (GTK_WIDGET (row), "dim-label");
+
+      wake = GTK_BUTTON (gtk_button_new_from_icon_name ("weather-clear-symbolic"));
+      gtk_widget_add_css_class (GTK_WIDGET (wake), "flat");
+      gtk_widget_set_valign (GTK_WIDGET (wake), GTK_ALIGN_CENTER);
+      gtk_widget_set_tooltip_text (GTK_WIDGET (wake), _("Wake this display"));
+      g_object_set_data_full (G_OBJECT (wake), "nd-wol-mac", g_strdup (settings.mac), g_free);
+      g_signal_connect (wake, "clicked", G_CALLBACK (on_wake_button_clicked), self);
+      adw_action_row_add_suffix (row, GTK_WIDGET (wake));
+
+      adw_preferences_group_add (self->displays_group, GTK_WIDGET (row));
+      g_ptr_array_add (self->offline_rows, row);
+
+      nd_display_settings_clear (&settings);
+    }
+}
+
+/* ------------------------------------------------------------
  * Update displays from Manager.Displays property
  * ------------------------------------------------------------ */
 static void
@@ -755,6 +1014,12 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_auto(GStrv) missing_audio = NULL;
       const gchar *missing_firewall_zone = NULL;
 
+      /* Only present when the display is reachable by more than one protocol
+       * (protocols-available / preferred-protocol) or when it has an IP. */
+      g_autoptr(GVariantIter) protocols_iter = NULL;
+      gint preferred_protocol = -1;
+      const gchar *ip = NULL;
+
       g_variant_lookup (display_dict, "uuid", "&s", &uuid);
       g_variant_lookup (display_dict, "display-name", "&s", &display_name);
       g_variant_lookup (display_dict, "priority", "u", &priority);
@@ -764,6 +1029,9 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "missing-video-codecs", "^as", &missing_video);
       g_variant_lookup (display_dict, "missing-audio-codecs", "^as", &missing_audio);
       g_variant_lookup (display_dict, "missing-firewall-zone", "&s", &missing_firewall_zone);
+      g_variant_lookup (display_dict, "protocols-available", "ai", &protocols_iter);
+      g_variant_lookup (display_dict, "preferred-protocol", "i", &preferred_protocol);
+      g_variant_lookup (display_dict, "ip", "&s", &ip);
 
       if (!uuid || !*uuid)
         {
@@ -784,6 +1052,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
           info->priority = priority;
           info->state = state;
           info->protocol = protocol;
+          info->preferred_protocol = -1;
 
           entry = create_display_entry (self, info);
           g_hash_table_insert (self->displays, g_strdup (uuid), entry);
@@ -829,6 +1098,34 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       if (missing_firewall_zone && *missing_firewall_zone)
         entry->info->missing_firewall_zone = g_strdup (missing_firewall_zone);
 
+      /* Refresh protocol availability + the daemon's preferred protocol (they
+       * appear/change as more sinks for the same display are discovered). */
+      if (entry->info->protocols_available)
+        g_array_set_size (entry->info->protocols_available, 0);
+      else
+        entry->info->protocols_available = g_array_new (FALSE, FALSE, sizeof (gint));
+      if (protocols_iter)
+        {
+          gint p;
+          while (g_variant_iter_loop (protocols_iter, "i", &p))
+            g_array_append_val (entry->info->protocols_available, p);
+        }
+      entry->info->preferred_protocol = preferred_protocol;
+
+      /* Learn the MAC (for Wake-on-LAN) whenever a display is present with a new
+       * or changed IP; being in the Displays table means it is online now. */
+      if (ip && *ip && g_strcmp0 (ip, entry->info->ip) != 0 &&
+          entry->info->display_name && *entry->info->display_name)
+        nd_display_store_note_online (self->display_store,
+                                      entry->info->display_name, ip);
+      g_clear_pointer (&entry->info->ip, g_free);
+      if (ip && *ip)
+        entry->info->ip = g_strdup (ip);
+
+      /* Rebuild the menu so the Protocol section and checkmarks track the
+       * current availability/preference. */
+      update_resolution_menu (self, entry);
+
       render_display_from_entry (self, entry);
 
       g_variant_unref (display_dict);
@@ -861,6 +1158,10 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 
   g_list_free_full (to_remove, g_free);
   g_hash_table_unref (seen_uuids);
+
+  /* Rebuild the dimmed rows for saved-but-offline displays now that the online
+   * set has settled. */
+  sync_offline_displays (self);
 }
 
 /* ------------------------------------------------------------
@@ -1171,6 +1472,10 @@ nd_client_dispose (GObject *object)
       self->displays = NULL;
     }
 
+  g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
+
+  g_clear_object (&self->display_store);
+
   G_OBJECT_CLASS (nd_client_parent_class)->dispose (object);
 }
 
@@ -1205,6 +1510,9 @@ nd_client_init (NdClient *self)
     _nd_display_entry_removed
                                          );
 
+  self->display_store = nd_display_store_new ();
+  self->offline_rows = g_ptr_array_new ();
+
   self->cancellable = g_cancellable_new ();
 
   gtk_widget_init_template (GTK_WIDGET (self));
@@ -1221,6 +1529,16 @@ nd_client_init (NdClient *self)
                     self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (res_action));
   g_object_unref (res_action);
+
+  /* Add per-display protocol-selection action */
+  GSimpleAction *proto_action = g_simple_action_new ("set-protocol",
+                                                     G_VARIANT_TYPE ("(si)"));
+  g_signal_connect (proto_action,
+                    "activate",
+                    G_CALLBACK (on_protocol_action_activated),
+                    self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
+  g_object_unref (proto_action);
 
   /* Initially show the "no daemon" page */
   adw_view_stack_set_visible_child_name (self->main_stack, "no-daemon");

@@ -101,6 +101,21 @@
     </method>
 
     <!--
+        SetDisplayProtocol:
+        @short_description: Pin the streaming protocol for a display reachable by
+                            several, overriding the automatic (priority) choice.
+
+        @sink_uuid: UUID of the display
+        @protocol: An NdSinkProtocol value to prefer, or -1 for automatic
+        @success: Boolean indicating if the preference was applied
+    -->
+    <method name="SetDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
         CcEnabled:
         @short_description: Whether Chromecast (mDNS) discovery is enabled
     -->

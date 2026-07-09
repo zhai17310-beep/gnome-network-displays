@@ -27,6 +27,7 @@ struct _NdMetaSink
   gchar     *uuid;
   NdSink    *current_sink;
   GPtrArray *sinks;
+  gint       preferred_protocol;   /* NdSinkProtocol, or -1 for automatic */
 };
 
 enum {
@@ -50,6 +51,8 @@ static void nd_meta_sink_sink_iface_init (NdSinkIface *iface);
 static NdSink * nd_meta_sink_sink_start_stream (NdSink *sink);
 static void nd_meta_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_meta_sink_sink_to_uri (NdSink *sink);
+static void nd_meta_sink_update (NdMetaSink *meta_sink);
+static gboolean sink_is_engaged (NdSink *sink);
 
 G_DEFINE_TYPE_EXTENDED (NdMetaSink, nd_meta_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
@@ -67,6 +70,30 @@ nd_meta_sink_notify_sink_cb (NdMetaSink *meta_sink, GParamSpec *pspec, NdSink *s
       g_debug ("MetaSink: propagating notify::%s from current_sink to meta_sink", pspec->name);
       g_object_notify (G_OBJECT (meta_sink), pspec->name);
     }
+
+  /* The live-sink pin held selection while this sink was engaged. When it goes
+   * idle (or errors) in place, re-run selection so a change deferred during the
+   * stream — a newly discovered higher-priority peer, or a preference change —
+   * takes effect now instead of waiting for an unrelated sink add/remove. */
+  if (g_strcmp0 (pspec->name, "state") == 0 &&
+      sink == meta_sink->current_sink &&
+      !sink_is_engaged (sink))
+    nd_meta_sink_update (meta_sink);
+}
+
+/* TRUE while @sink is engaged in a stream (connecting through streaming), i.e.
+ * anything but idle or errored. The engaged sink is pinned by the selector. */
+static gboolean
+sink_is_engaged (NdSink *sink)
+{
+  NdSinkState state;
+
+  if (sink == NULL)
+    return FALSE;
+
+  g_object_get (sink, "state", &state, NULL);
+
+  return state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR);
 }
 
 static void
@@ -75,6 +102,16 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
   gint i;
   gint best_priority = G_MININT;
   NdSink *best_sink = NULL;
+  NdSink *preferred_sink = NULL;
+
+  /* The live sink always wins: once a stream is under way, never re-select while
+   * that sink is still present. Switching current_sink mid-stream (a newly
+   * discovered higher-priority peer, a preference change) would re-point this
+   * meta sink's state/property propagation at an idle sink and disrupt the
+   * running session. It is released to normal selection once it goes idle. */
+  if (sink_is_engaged (meta_sink->current_sink) &&
+      nd_meta_sink_has_sink (meta_sink, meta_sink->current_sink))
+    return;
 
   for (i = 0; i < meta_sink->sinks->len; i++)
     {
@@ -91,7 +128,19 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
           best_sink = sink;
           best_priority = priority;
         }
+
+      if (meta_sink->preferred_protocol >= 0)
+        {
+          NdSinkProtocol protocol;
+          g_object_get (sink, "protocol", &protocol, NULL);
+          if ((gint) protocol == meta_sink->preferred_protocol)
+            preferred_sink = sink;
+        }
     }
+
+  /* A user-chosen protocol wins over the priority default when available. */
+  if (preferred_sink)
+    best_sink = preferred_sink;
 
   /* Nothing has changed */
   if (best_sink == meta_sink->current_sink)
@@ -297,6 +346,27 @@ nd_meta_sink_init (NdMetaSink *meta_sink)
 {
   meta_sink->uuid = g_uuid_string_random ();
   meta_sink->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  meta_sink->preferred_protocol = -1;
+}
+
+void
+nd_meta_sink_set_preferred_protocol (NdMetaSink *meta_sink, gint protocol)
+{
+  g_return_if_fail (ND_IS_META_SINK (meta_sink));
+
+  if (meta_sink->preferred_protocol == protocol)
+    return;
+
+  meta_sink->preferred_protocol = protocol;
+  nd_meta_sink_update (meta_sink);
+}
+
+gint
+nd_meta_sink_get_preferred_protocol (NdMetaSink *meta_sink)
+{
+  g_return_val_if_fail (ND_IS_META_SINK (meta_sink), -1);
+
+  return meta_sink->preferred_protocol;
 }
 
 static gchar *

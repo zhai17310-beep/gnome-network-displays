@@ -38,6 +38,9 @@
 #include "nd-wfd-mice-provider.h"
 #endif
 #include "nd-ap-sink.h"
+#include "nd-meta-sink.h"
+#include "nd-display-store.h"
+#include "nd-wol.h"
 
 /* ------------------------------------------------------------
  * NdSinkEntry: UI row + sink reference
@@ -112,6 +115,12 @@ struct _NdWindow
 
   /* Hash table of sink entries: uuid → NdSinkEntry* */
   GHashTable *sink_entries;
+
+  /* Persistent per-display settings (resolution, preferred protocol, WoL MAC) */
+  NdDisplayStore *display_store;
+
+  /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
+  GPtrArray *offline_rows;
 
   /* Currently streaming entry (if any) */
   NdSinkEntry *streaming_entry;
@@ -576,7 +585,8 @@ nd_window_show_stream_error (NdWindow *self, NdSink *sink)
                                            missing_firewall_zone));
   else
     nd_window_show_toast (self,
-                          g_strdup_printf (_("Streaming to “%s” failed"),
+                          g_strdup_printf (_("Streaming to “%s” failed — make sure the display is on, "
+                                             "reachable, and accepts this connection"),
                                            display_name ? display_name : "?"));
 }
 
@@ -854,6 +864,56 @@ on_resolution_action_activated (GSimpleAction *action,
 
   g_debug ("NdWindow: Set resolution for sink → %ux%u@%.0f", width, height, frequency);
 
+  /* Remember this choice for the display across runs. */
+  {
+    g_autofree gchar *key = NULL;
+    g_object_get (entry->sink, "display-name", &key, NULL);
+    if (key && *key)
+      nd_display_store_save_resolution (self->display_store, key, width, height, frequency);
+  }
+
+  /* If the display is streaming, apply the change live where the sink supports
+   * it, and tell the user it may only take full effect on the next connection. */
+  if (entry->stream_sink)
+    {
+      nd_sink_set_resolution (entry->stream_sink, width, height, frequency);
+      nd_window_show_toast (self,
+                            g_strdup (_("Resolution updated; it may take full effect after reconnecting")));
+    }
+
+  update_resolution_menu (self, entry);
+}
+
+static void
+on_protocol_action_activated (GSimpleAction *action,
+                              GVariant      *parameter,
+                              gpointer       user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  const gchar *sink_uuid = NULL;
+  gint protocol = -1;
+
+  if (!parameter)
+    return;
+
+  g_variant_get (parameter, "(&si)", &sink_uuid, &protocol);
+  if (!sink_uuid || !*sink_uuid)
+    return;
+
+  NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, sink_uuid);
+  if (!entry || !ND_IS_META_SINK (entry->sink))
+    return;
+
+  nd_meta_sink_set_preferred_protocol (ND_META_SINK (entry->sink), protocol);
+
+  {
+    g_autofree gchar *key = NULL;
+    g_object_get (entry->sink, "display-name", &key, NULL);
+    if (key && *key)
+      nd_display_store_save_protocol (self->display_store, key, protocol);
+  }
+
+  g_debug ("NdWindow: Set preferred protocol for %s → %d", sink_uuid, protocol);
   update_resolution_menu (self, entry);
 }
 
@@ -893,8 +953,52 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
       g_menu_item_set_action_and_target_value (item, "win.set-resolution", target);
       g_menu_append_item (res_menu, item);
     }
-  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
+  GMenu *top = g_menu_new ();
+  g_menu_append_section (top, _("Resolution"), G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
+
+  /* Protocol section: offered only when the display is reachable by more than
+   * one protocol, so the user can pin (and persist) their choice. */
+  if (ND_IS_META_SINK (entry->sink))
+    {
+      g_autoptr(GPtrArray) child_sinks = NULL;
+      g_object_get (entry->sink, "sinks", &child_sinks, NULL);
+
+      if (child_sinks && child_sinks->len > 1)
+        {
+          gint preferred = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
+          GMenu *proto_menu = g_menu_new ();
+          g_autofree gchar *auto_label = g_strdup_printf ("%s%s", _("Automatic"),
+                                                          preferred < 0 ? " ✓" : "");
+          g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
+
+          g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
+                                                   g_variant_new ("(si)", uuid, -1));
+          g_menu_append_item (proto_menu, auto_item);
+
+          for (guint i = 0; i < child_sinks->len; i++)
+            {
+              NdSink *child = g_ptr_array_index (child_sinks, i);
+              NdSinkProtocol proto;
+              g_autofree gchar *label = NULL;
+              g_autoptr(GMenuItem) item = NULL;
+
+              g_object_get (child, "protocol", &proto, NULL);
+              label = g_strdup_printf ("%s%s", nd_pretty_protocol_name (proto),
+                                       ((gint) proto == preferred) ? " ✓" : "");
+              item = g_menu_item_new (label, NULL);
+              g_menu_item_set_action_and_target_value (item, "win.set-protocol",
+                                                       g_variant_new ("(si)", uuid, (gint) proto));
+              g_menu_append_item (proto_menu, item);
+            }
+
+          g_menu_append_section (top, _("Protocol"), G_MENU_MODEL (proto_menu));
+          g_object_unref (proto_menu);
+        }
+    }
+
+  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (top));
+  g_object_unref (top);
 
   /* Make popover scrollable */
   GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
@@ -1062,6 +1166,21 @@ on_sink_display_name_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
 /* ------------------------------------------------------------
  * Create sink entry with UI
  * ------------------------------------------------------------ */
+/* The current underlying sink's IP, if any (a meta-sink forwards to its selected
+ * protocol sink). Used to learn the MAC for Wake-on-LAN. */
+static gchar *
+sink_get_ip (NdSink *sink)
+{
+  NdSink *real = sink;
+  gchar *ip = NULL;
+
+  if (ND_IS_META_SINK (sink))
+    real = nd_meta_sink_get_sink (ND_META_SINK (sink));
+  if (real && g_object_class_find_property (G_OBJECT_GET_CLASS (real), "ip"))
+    g_object_get (real, "ip", &ip, NULL);
+  return ip;
+}
+
 static NdSinkEntry *
 create_sink_entry (NdWindow *self, NdSink *sink)
 {
@@ -1069,6 +1188,31 @@ create_sink_entry (NdWindow *self, NdSink *sink)
 
   entry->sink = g_object_ref (sink);
   entry->group = self->displays_group;
+
+  /* Restore this display's remembered settings and note it reachable now (so it
+   * can be woken later). Keyed by the stable display name. */
+  {
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *ip = NULL;
+    NdDisplaySettings settings = { 0, };
+
+    g_object_get (sink, "display-name", &key, NULL);
+    if (key && *key)
+      {
+        if (nd_display_store_load (self->display_store, key, &settings))
+          {
+            entry->width = settings.width;
+            entry->height = settings.height;
+            entry->frequency = settings.framerate;
+            if (settings.preferred_protocol >= 0 && ND_IS_META_SINK (sink))
+              nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink),
+                                                   settings.preferred_protocol);
+            nd_display_settings_clear (&settings);
+          }
+        ip = sink_get_ip (sink);
+        nd_display_store_note_online (self->display_store, key, ip);
+      }
+  }
 
   /* Create row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
@@ -1088,7 +1232,7 @@ create_sink_entry (NdWindow *self, NdSink *sink)
   gtk_menu_button_set_icon_name (entry->resolution_button, "video-display-symbolic");
   gtk_widget_add_css_class (GTK_WIDGET (entry->resolution_button), "flat");
   gtk_widget_set_valign (GTK_WIDGET (entry->resolution_button), GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Select resolution"));
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Display settings"));
   update_resolution_menu (self, entry);
   adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->resolution_button));
 
@@ -1129,6 +1273,99 @@ create_sink_entry (NdWindow *self, NdSink *sink)
   update_sink_row (self, entry);
 
   return entry;
+}
+
+/* ------------------------------------------------------------
+ * Saved-but-offline displays (Wake-on-LAN)
+ * ------------------------------------------------------------ */
+static void
+on_wake_button_clicked (GtkButton *button, NdWindow *self)
+{
+  const gchar *mac = g_object_get_data (G_OBJECT (button), "nd-wol-mac");
+
+  g_autoptr(GError) error = NULL;
+
+  if (!mac)
+    return;
+
+  if (nd_wol_wake (mac, &error))
+    nd_window_show_toast (self, g_strdup (_("Sent a wake-up request")));
+  else
+    nd_window_show_toast (self, g_strdup_printf (_("Could not wake the display: %s"),
+                                                 error->message));
+}
+
+/* Show a dimmed row with a Wake button for each remembered display that has a
+ * known MAC and is not currently online, so the user can power it on. Rebuilt on
+ * every resync. */
+static void
+sync_offline_displays (NdWindow *self)
+{
+  g_auto(GStrv) saved = NULL;
+  g_autoptr(GHashTable) online = NULL;
+  GHashTableIter iter;
+  gpointer value;
+
+  if (!self->offline_rows || !self->displays_group)
+    return;
+
+  for (guint i = 0; i < self->offline_rows->len; i++)
+    adw_preferences_group_remove (self->displays_group,
+                                  GTK_WIDGET (g_ptr_array_index (self->offline_rows, i)));
+  g_ptr_array_set_size (self->offline_rows, 0);
+
+  /* Names of displays that are online right now. */
+  online = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_hash_table_iter_init (&iter, self->sink_entries);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      NdSinkEntry *entry = value;
+      gchar *name = NULL;
+
+      g_object_get (entry->sink, "display-name", &name, NULL);
+      if (name)
+        g_hash_table_add (online, name);
+    }
+
+  saved = nd_display_store_list (self->display_store);
+  for (guint i = 0; saved && saved[i]; i++)
+    {
+      NdDisplaySettings settings = { 0, };
+      AdwActionRow *row;
+      GtkButton *wake;
+
+      if (g_hash_table_contains (online, saved[i]))
+        continue;
+      if (!nd_display_store_load (self->display_store, saved[i], &settings) || !settings.mac)
+        {
+          nd_display_settings_clear (&settings);
+          continue;
+        }
+
+      row = ADW_ACTION_ROW (adw_action_row_new ());
+      adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
+      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), saved[i]);
+      adw_action_row_set_subtitle (row, _("Offline — saved display"));
+      /* NOT sensitive=FALSE on the row: sensitivity propagates to its children,
+       * which would render the wake button unclickable. Make it
+       * non-activatable and dim the label instead — it reads as offline while
+       * its action stays usable. */
+      gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
+      gtk_widget_add_css_class (GTK_WIDGET (row), "dim-label");
+
+      wake = GTK_BUTTON (gtk_button_new_from_icon_name ("weather-clear-symbolic"));
+      gtk_widget_add_css_class (GTK_WIDGET (wake), "flat");
+      gtk_widget_set_valign (GTK_WIDGET (wake), GTK_ALIGN_CENTER);
+      gtk_widget_set_tooltip_text (GTK_WIDGET (wake), _("Wake this display"));
+      g_object_set_data_full (G_OBJECT (wake), "nd-wol-mac", g_strdup (settings.mac), g_free);
+      g_signal_connect (wake, "clicked", G_CALLBACK (on_wake_button_clicked), self);
+      adw_action_row_add_suffix (row, GTK_WIDGET (wake));
+
+      adw_preferences_group_add (self->displays_group, GTK_WIDGET (row));
+      g_ptr_array_add (self->offline_rows, row);
+
+      nd_display_settings_clear (&settings);
+    }
 }
 
 /* ------------------------------------------------------------
@@ -1214,6 +1451,8 @@ nd_window_resync_sinks (NdWindow *self)
           g_hash_table_insert (self->sink_entries, g_strdup (uuid), entry);
         }
     }
+
+  sync_offline_displays (self);
 
   update_visible_page (self);
 }
@@ -1328,6 +1567,8 @@ gnome_nd_window_finalize (GObject *obj)
   g_clear_object (&self->portal);
 
   g_clear_pointer (&self->sink_entries, g_hash_table_unref);
+  g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
+  g_clear_object (&self->display_store);
 
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
@@ -1401,6 +1642,10 @@ gnome_nd_window_init (NdWindow *self)
   self->sink_entries = g_hash_table_new_full (g_str_hash, g_str_equal,
                                               g_free, nd_sink_entry_free);
 
+  /* Remembered per-display settings (resolution, preferred protocol, WoL). */
+  self->display_store = nd_display_store_new ();
+  self->offline_rows = g_ptr_array_new ();
+
   /* Set initial protocol states from switches */
   self->cc_enabled = gtk_switch_get_active (self->cc_enabled_switch);
   self->ap_enabled = gtk_switch_get_active (self->ap_enabled_switch);
@@ -1452,6 +1697,12 @@ gnome_nd_window_init (NdWindow *self)
   g_signal_connect (res_action, "activate", G_CALLBACK (on_resolution_action_activated), self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (res_action));
   g_object_unref (res_action);
+
+  /* Add per-display protocol-selection action */
+  GSimpleAction *proto_action = g_simple_action_new ("set-protocol", G_VARIANT_TYPE ("(si)"));
+  g_signal_connect (proto_action, "activate", G_CALLBACK (on_protocol_action_activated), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
+  g_object_unref (proto_action);
 
   /* Connect protocol switch handlers */
 #ifdef HAVE_AVAHI
