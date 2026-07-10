@@ -144,10 +144,11 @@ struct _NdClient
   AdwPreferencesGroup *displays_group;
   AdwActionRow        *placeholder_row;
 
-  /* Protocol enable switches */
-  GtkSwitch      *cc_enabled_switch;
-  GtkSwitch      *wfd_p2p_enabled_switch;
-  GtkSwitch      *wfd_mice_enabled_switch;
+  /* Protocol enable switches (rows in the preferences dialog, built in C) */
+  AdwSwitchRow   *cc_enabled_switch;
+  AdwSwitchRow   *wfd_p2p_enabled_switch;
+  AdwSwitchRow   *wfd_mice_enabled_switch;
+  AdwDialog      *preferences_dialog;
 
   GHashTable     *displays;            /* uuid → NdDisplayEntry* */
   NdDBusManager  *manager;             /* Manager interface */
@@ -1218,19 +1219,19 @@ on_manager_properties_changed (GDBusProxy *proxy,
   if ((v = g_variant_lookup_value (changed_properties, "CcEnabled", NULL)))
     {
       /* The switches follow a change made by another client too. */
-      gtk_switch_set_active (self->cc_enabled_switch, g_variant_get_boolean (v));
+      adw_switch_row_set_active (self->cc_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "WfdP2pEnabled", NULL)))
     {
-      gtk_switch_set_active (self->wfd_p2p_enabled_switch, g_variant_get_boolean (v));
+      adw_switch_row_set_active (self->wfd_p2p_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "WfdMiceEnabled", NULL)))
     {
-      gtk_switch_set_active (self->wfd_mice_enabled_switch, g_variant_get_boolean (v));
+      adw_switch_row_set_active (self->wfd_mice_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
     }
@@ -1248,34 +1249,34 @@ on_manager_properties_changed (GDBusProxy *proxy,
  * Protocol enable switch handlers
  * ------------------------------------------------------------ */
 static void
-on_cc_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+on_cc_enabled_switch_toggled (AdwSwitchRow *row, GParamSpec *pspec, NdClient *self)
 {
   if (!self->manager)
     return;
 
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
   nd_dbus_manager_set_cc_enabled (self->manager, enabled);
   g_debug ("NdClient: Set Chromecast enabled = %s", enabled ? "true" : "false");
 }
 
 static void
-on_wfd_p2p_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+on_wfd_p2p_enabled_switch_toggled (AdwSwitchRow *row, GParamSpec *pspec, NdClient *self)
 {
   if (!self->manager)
     return;
 
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
   nd_dbus_manager_set_wfd_p2p_enabled (self->manager, enabled);
   g_debug ("NdClient: Set Miracast Wi-Fi P2P enabled = %s", enabled ? "true" : "false");
 }
 
 static void
-on_wfd_mice_enabled_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, NdClient *self)
+on_wfd_mice_enabled_switch_toggled (AdwSwitchRow *row, GParamSpec *pspec, NdClient *self)
 {
   if (!self->manager)
     return;
 
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
   nd_dbus_manager_set_wfd_mice_enabled (self->manager, enabled);
   g_debug ("NdClient: Set Miracast mDNS enabled = %s", enabled ? "true" : "false");
 }
@@ -1495,12 +1496,12 @@ on_manager_ready (GObject      *source,
                            self, 0);
 
   /* Sync protocol enable switches from daemon state */
-  gtk_switch_set_active (self->cc_enabled_switch,
-                         nd_dbus_manager_get_cc_enabled (mgr));
-  gtk_switch_set_active (self->wfd_p2p_enabled_switch,
-                         nd_dbus_manager_get_wfd_p2p_enabled (mgr));
-  gtk_switch_set_active (self->wfd_mice_enabled_switch,
-                         nd_dbus_manager_get_wfd_mice_enabled (mgr));
+  adw_switch_row_set_active (self->cc_enabled_switch,
+                             nd_dbus_manager_get_cc_enabled (mgr));
+  adw_switch_row_set_active (self->wfd_p2p_enabled_switch,
+                             nd_dbus_manager_get_wfd_p2p_enabled (mgr));
+  adw_switch_row_set_active (self->wfd_mice_enabled_switch,
+                             nd_dbus_manager_get_wfd_mice_enabled (mgr));
 
   /* Enable discovery if window is currently active and visible */
   gboolean is_active = gtk_window_is_active (GTK_WINDOW (self));
@@ -1607,6 +1608,7 @@ nd_client_dispose (GObject *object)
   g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
 
   g_clear_object (&self->display_store);
+  g_clear_object (&self->preferences_dialog);
 
   G_OBJECT_CLASS (nd_client_parent_class)->dispose (object);
 }
@@ -1625,9 +1627,75 @@ nd_client_class_init (NdClientClass *klass)
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, preferences_page);
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, displays_group);
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, placeholder_row);
-  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, cc_enabled_switch);
-  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, wfd_p2p_enabled_switch);
-  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, wfd_mice_enabled_switch);
+}
+
+/* ------------------------------------------------------------
+ * Preferences dialog + primary-menu actions
+ * ------------------------------------------------------------ */
+static void
+nd_client_build_preferences (NdClient *self)
+{
+  AdwPreferencesPage *page;
+  AdwPreferencesGroup *group;
+
+  self->preferences_dialog = ADW_DIALOG (adw_preferences_dialog_new ());
+
+  page = ADW_PREFERENCES_PAGE (adw_preferences_page_new ());
+
+  group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+  adw_preferences_group_set_title (group, _("Discovery Protocols"));
+  adw_preferences_group_set_description (
+    group, _("Choose which protocols to use when searching for displays."));
+
+  self->wfd_p2p_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->wfd_p2p_enabled_switch),
+                                 _("Miracast (Wi-Fi Direct)"));
+  adw_switch_row_set_active (self->wfd_p2p_enabled_switch, TRUE);
+  adw_preferences_group_add (group, GTK_WIDGET (self->wfd_p2p_enabled_switch));
+
+  self->wfd_mice_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->wfd_mice_enabled_switch),
+                                 _("Miracast (mDNS)"));
+  adw_switch_row_set_active (self->wfd_mice_enabled_switch, TRUE);
+  adw_preferences_group_add (group, GTK_WIDGET (self->wfd_mice_enabled_switch));
+
+  self->cc_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->cc_enabled_switch),
+                                 _("Chromecast (mDNS)"));
+  adw_switch_row_set_active (self->cc_enabled_switch, TRUE);
+  adw_preferences_group_add (group, GTK_WIDGET (self->cc_enabled_switch));
+
+  adw_preferences_page_add (page, group);
+  adw_preferences_dialog_add (ADW_PREFERENCES_DIALOG (self->preferences_dialog), page);
+
+  /* Held by the client so it can be presented repeatedly. */
+  g_object_ref_sink (self->preferences_dialog);
+}
+
+static void
+on_preferences_action (GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (self->preferences_dialog)
+    adw_dialog_present (self->preferences_dialog, GTK_WIDGET (self));
+}
+
+static void
+on_about_action (GSimpleAction *action, GVariant *param, gpointer user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+  AdwDialog *about = adw_about_dialog_new ();
+
+  adw_about_dialog_set_application_name (ADW_ABOUT_DIALOG (about), _("Network Displays"));
+  adw_about_dialog_set_application_icon (ADW_ABOUT_DIALOG (about), "org.gnome.NetworkDisplays");
+  adw_about_dialog_set_developer_name (ADW_ABOUT_DIALOG (about), _("The GNOME Project"));
+  adw_about_dialog_set_license_type (ADW_ABOUT_DIALOG (about), GTK_LICENSE_GPL_3_0);
+  adw_about_dialog_set_website (ADW_ABOUT_DIALOG (about),
+                                "https://gitlab.gnome.org/GNOME/gnome-network-displays");
+  adw_about_dialog_set_issue_url (ADW_ABOUT_DIALOG (about),
+                                  "https://gitlab.gnome.org/GNOME/gnome-network-displays/-/work_items");
+  adw_dialog_present (about, GTK_WIDGET (self));
 }
 
 static void
@@ -1671,6 +1739,20 @@ nd_client_init (NdClient *self)
                     self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
   g_object_unref (proto_action);
+
+  /* Build the preferences dialog (this creates the protocol switch rows) */
+  nd_client_build_preferences (self);
+
+  /* Primary-menu actions */
+  GSimpleAction *prefs_action = g_simple_action_new ("preferences", NULL);
+  g_signal_connect (prefs_action, "activate", G_CALLBACK (on_preferences_action), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (prefs_action));
+  g_object_unref (prefs_action);
+
+  GSimpleAction *about_action = g_simple_action_new ("about", NULL);
+  g_signal_connect (about_action, "activate", G_CALLBACK (on_about_action), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (about_action));
+  g_object_unref (about_action);
 
   /* Initially show the "no daemon" page */
   adw_view_stack_set_visible_child_name (self->main_stack, "no-daemon");
