@@ -105,6 +105,14 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
   /* TODO: play with the queue max buffers */
   success &= gst_bin_add (bin, queue_pre_encoder);
 
+  /* Bound the GOP to ~1 s (as the WFD and AirPlay protocol factories do). Without this
+   * the encoders keep their large default keyframe interval (x264 defaults to
+   * ~250 frames ≈ 8 s), and because multisocketsink serves a newly-connected
+   * Chromecast from the latest keyframe, that whole GOP becomes baked-in
+   * playback latency for the session (upstream #359). */
+  guint gop = self->requested_framerate > 0.0 ?
+              (guint) (self->requested_framerate + 0.5) : 30;
+
   switch (cc_media_factory_profiles[self->factory_profile].video_encoder)
     {
     case ELEMENT_X264:
@@ -115,6 +123,7 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                     "ref", (guint) 5,
                     "speed-preset", (guint) 1,
                     "tune", 0x00000004,
+                    "key-int-max", gop,
                     NULL);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
@@ -124,6 +133,7 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
     case ELEMENT_VAH264:
       encoder = gst_element_factory_make ("vah264enc", "cc-video-encoder");
       nd_media_encoder_apply_rate_control (encoder);
+      g_object_set (encoder, "key-int-max", gop, NULL);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -139,6 +149,7 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
       g_object_set (encoder,
                     "prediction-type", 1,
                     "compliance-mode", 0,
+                    "keyframe-period", gop,
                     NULL);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
@@ -156,7 +167,8 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                     "auto-alt-ref", TRUE, /* Automatically generate AltRef frames */
                     "cpu-used", -16, /* CPU used: maximum quality */
                     "end-usage", 1, /* Rate control mode: Constant Bit Rate (CBR) */
-                    "keyframe-mode", 1, /* Keyframe placement: disabled */
+                    "keyframe-mode", 1, /* Keyframe placement: auto (bounded below) */
+                    "keyframe-max-dist", (gint) gop, /* ~1 s GOP for low latency */
                     "static-threshold", 100, /* Motion detection threshold for screen sharing: 100 */
                     "target-bitrate", 3000000, /* Target bitrate: 3 Mbps */
                     /* TODO: this is not working, looks like a bug in gstreamer

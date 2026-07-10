@@ -182,13 +182,39 @@ cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *a
   return TRUE;
 }
 
+/* Best-effort BCP-47 language tag from the user's locale (e.g. "en_US.UTF-8" ->
+ * "en-US") for the Cast LAUNCH "language" field, so the receiver app can match
+ * the user's language. Falls back to "en-US". */
+static gchar *
+cc_ctrl_language_tag (void)
+{
+  const gchar * const *names = g_get_language_names ();
+
+  for (guint i = 0; names && names[i]; i++)
+    {
+      if (g_strcmp0 (names[i], "C") == 0 || g_strcmp0 (names[i], "POSIX") == 0)
+        continue;
+
+      /* Drop any ".encoding"/"@modifier" suffix and normalise "_" -> "-". */
+      g_auto(GStrv) parts = g_strsplit_set (names[i], ".@", 2);
+      gchar *tag = g_strdelimit (g_strdup (parts[0]), "_", '-');
+
+      if (*tag)
+        return tag;
+      g_free (tag);
+    }
+
+  return g_strdup ("en-US");
+}
+
 static gboolean
 cc_ctrl_send_launch_app (CcCtrl *ctrl, gchar *appId)
 {
   g_debug ("CcCtrl: Sending LAUNCH for app %s", appId);
+  g_autofree gchar *language = cc_ctrl_language_tag ();
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "LAUNCH",
-    "launguage", CC_JSON_TYPE_STRING, "en-US",
+    "language", CC_JSON_TYPE_STRING, language,
     "appId", CC_JSON_TYPE_STRING, appId,
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
     NULL);
