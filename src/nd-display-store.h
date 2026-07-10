@@ -3,8 +3,15 @@
  * Remembers displays the user has interacted with and their preferences across
  * runs: chosen resolution, preferred streaming protocol, and the hardware
  * address (for Wake-on-LAN). Backed by a GKeyFile under the user config dir,
- * matching the daemon's NdConfig persistence. Displays are keyed by their stable
- * human-readable name (the per-session sink UUID is not stable across runs).
+ * matching the daemon's NdConfig persistence.
+ *
+ * A single physical display can be reached over several protocols (Chromecast,
+ * AirPlay protocol, Miracast), each advertising a different name, so entries are keyed by
+ * a stable cross-protocol identity — the MAC address resolved from the display's
+ * IP — with the human-readable name kept as an attribute. A caller still passes
+ * whatever name it currently knows; the store resolves it (via the MAC, or a
+ * remembered name) to the one canonical entry. Displays never seen online (no
+ * MAC yet) fall back to being keyed by name.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -26,6 +33,9 @@ typedef struct
   gint    preferred_protocol;   /* NdSinkProtocol, or -1 for automatic (highest priority) */
   gchar  *mac;                  /* hardware address for Wake-on-LAN, or NULL */
   gchar  *last_ip;              /* last-seen address, or NULL */
+  gchar  *name;                 /* human-readable display name, or NULL */
+  gint   *protocols;            /* NdSinkProtocol values this display is reachable by, or NULL */
+  gsize   n_protocols;          /* length of @protocols */
 } NdDisplaySettings;
 
 void nd_display_settings_clear (NdDisplaySettings *settings);
@@ -53,15 +63,29 @@ void nd_display_store_save_resolution (NdDisplayStore *self,
 void nd_display_store_save_protocol (NdDisplayStore *self,
                                      const gchar    *key,
                                      gint            protocol);
+/* Record the set of protocols this display is reachable by (its abilities), so a
+ * remembered display keeps its full capability set even while offline. */
+void nd_display_store_save_protocols (NdDisplayStore *self,
+                                      const gchar    *key,
+                                      const gint     *protocols,
+                                      gsize           n_protocols);
 /* Record that the display is currently reachable at @ip (and resolve+store its
  * MAC from the system neighbour table, for later Wake-on-LAN). */
 void nd_display_store_note_online (NdDisplayStore *self,
                                    const gchar    *key,
                                    const gchar    *ip);
 
-/* All remembered display keys (newly-allocated GStrv, NULL-terminated). */
+/* All remembered display keys (newly-allocated GStrv, NULL-terminated). A key is
+ * opaque — use nd_display_store_load()'s @out->name for a human-readable title. */
 GStrv nd_display_store_list (NdDisplayStore *self);
 void nd_display_store_remove (NdDisplayStore *self,
                               const gchar    *key);
+
+/* The canonical entry key a currently-online display (@name at @ip) maps to,
+ * resolved by MAC (then remembered name), for matching against the keys from
+ * nd_display_store_list(). Newly allocated; never creates an entry. */
+gchar *nd_display_store_online_key (NdDisplayStore *self,
+                                    const gchar    *name,
+                                    const gchar    *ip);
 
 G_END_DECLS

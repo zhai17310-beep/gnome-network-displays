@@ -694,12 +694,23 @@ nd_manager_update_displays_property (NdManager *manager)
                                      g_variant_new_int32 (nd_meta_sink_get_preferred_protocol (ND_META_SINK (sink))));
             }
 
-          if (current && g_object_class_find_property (G_OBJECT_GET_CLASS (current), "ip"))
+          /* The address for Wake-on-LAN / identity: scan all child sinks, not
+           * just the highest-priority one. A Wi-Fi Direct P2P child has no
+           * routable IP (and its P2P interface MAC is not the WoL-usable one),
+           * so prefer any child that exposes an infrastructure IP. */
+          for (guint k = 0; child_sinks && k < child_sinks->len; k++)
             {
+              NdSink *child = g_ptr_array_index (child_sinks, k);
               g_autofree gchar *ip = NULL;
-              g_object_get (current, "ip", &ip, NULL);
+
+              if (!g_object_class_find_property (G_OBJECT_GET_CLASS (child), "ip"))
+                continue;
+              g_object_get (child, "ip", &ip, NULL);
               if (ip && *ip)
-                g_variant_builder_add (&dict_builder, "{sv}", "ip", g_variant_new_string (ip));
+                {
+                  g_variant_builder_add (&dict_builder, "{sv}", "ip", g_variant_new_string (ip));
+                  break;
+                }
             }
 
           /* Whether the stream is holding for an on-screen pairing code, so a

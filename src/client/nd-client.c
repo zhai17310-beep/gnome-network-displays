@@ -77,6 +77,7 @@ typedef struct
   /* Suffix widgets */
   GtkStack      *suffix_stack;           /* "idle" / "streaming" */
   GtkMenuButton *resolution_button;
+  GtkMenuButton *protocol_button;   /* shown only for multi-protocol displays */
   GtkButton     *stop_button;
 
   /* Selected resolution (0 = auto) */
@@ -774,48 +775,52 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
       g_menu_append_item (res_menu, item);
     }
 
-  GMenu *top = g_menu_new ();
-  g_menu_append_section (top, _("Resolution"), G_MENU_MODEL (res_menu));
+  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
 
-  /* Protocol section: offered only when the display is reachable by more than
-   * one protocol, so the user can pin (and persist) their choice. */
-  if (entry->info->protocols_available && entry->info->protocols_available->len > 1)
+  /* Protocol selector: its own button, shown only when the display is reachable
+   * by more than one protocol, so the user can pin (and persist) their choice. */
+  if (entry->protocol_button)
     {
-      gint preferred = entry->info->preferred_protocol;
-      GMenu *proto_menu = g_menu_new ();
+      gboolean multi = entry->info->protocols_available &&
+                       entry->info->protocols_available->len > 1;
 
-      g_autofree gchar *auto_label = (preferred < 0) ?
-                                     g_strdup_printf ("%s ✓", _("Automatic")) :
-                                     g_strdup (_("Automatic"));
-      g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
-      g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
-                                               g_variant_new ("(si)", entry->info->uuid, -1));
-      g_menu_append_item (proto_menu, auto_item);
-
-      for (guint i = 0; i < entry->info->protocols_available->len; i++)
+      if (multi)
         {
-          gint proto = g_array_index (entry->info->protocols_available, gint, i);
-          g_autofree gchar *label = NULL;
-          g_autoptr(GMenuItem) item = NULL;
+          gint preferred = entry->info->preferred_protocol;
+          GMenu *proto_menu = g_menu_new ();
+          g_autofree gchar *auto_label = (preferred < 0) ?
+                                         g_strdup_printf ("%s ✓", _("Automatic")) :
+                                         g_strdup (_("Automatic"));
+          g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
 
-          if (proto == preferred)
-            label = g_strdup_printf ("%s ✓", nd_pretty_protocol_name ((NdSinkProtocol) proto));
-          else
-            label = g_strdup (nd_pretty_protocol_name ((NdSinkProtocol) proto));
+          g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
+                                                   g_variant_new ("(si)", entry->info->uuid, -1));
+          g_menu_append_item (proto_menu, auto_item);
 
-          item = g_menu_item_new (label, NULL);
-          g_menu_item_set_action_and_target_value (item, "win.set-protocol",
-                                                   g_variant_new ("(si)", entry->info->uuid, proto));
-          g_menu_append_item (proto_menu, item);
+          for (guint i = 0; i < entry->info->protocols_available->len; i++)
+            {
+              gint proto = g_array_index (entry->info->protocols_available, gint, i);
+              g_autofree gchar *label = NULL;
+              g_autoptr(GMenuItem) item = NULL;
+
+              if (proto == preferred)
+                label = g_strdup_printf ("%s ✓", nd_pretty_protocol_name ((NdSinkProtocol) proto));
+              else
+                label = g_strdup (nd_pretty_protocol_name ((NdSinkProtocol) proto));
+
+              item = g_menu_item_new (label, NULL);
+              g_menu_item_set_action_and_target_value (item, "win.set-protocol",
+                                                       g_variant_new ("(si)", entry->info->uuid, proto));
+              g_menu_append_item (proto_menu, item);
+            }
+
+          gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (proto_menu));
+          g_object_unref (proto_menu);
         }
 
-      g_menu_append_section (top, _("Protocol"), G_MENU_MODEL (proto_menu));
-      g_object_unref (proto_menu);
+      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), multi);
     }
-
-  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (top));
-  g_object_unref (top);
 
   /* Make the popover scrollable for the long resolution list */
   GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
@@ -842,6 +847,39 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
     }
 }
 
+/* Apply a display's remembered resolution + protocol preference to @entry (and
+ * ask the daemon to honor the protocol). Called when the entry is created and
+ * again once its IP/MAC first becomes resolvable, so settings saved under a
+ * different protocol name for the same display still take effect. */
+static void
+apply_saved_settings (NdClient *self, NdDisplayEntry *entry)
+{
+  NdDisplaySettings s = { 0, };
+
+  if (!entry->info || !entry->info->display_name || !*entry->info->display_name)
+    return;
+  if (!nd_display_store_load (self->display_store, entry->info->display_name, &s))
+    return;
+
+  entry->width = s.width;
+  entry->height = s.height;
+  entry->frequency = s.framerate;
+
+  /* Re-apply the saved protocol preference so the daemon honors it on reconnect
+   * (its meta-sink otherwise defaults to Automatic). */
+  if (s.preferred_protocol >= 0 && self->manager)
+    {
+      entry->info->preferred_protocol = s.preferred_protocol;
+      nd_dbus_manager_call_set_display_protocol (self->manager,
+                                                 entry->info->uuid,
+                                                 s.preferred_protocol,
+                                                 self->cancellable,
+                                                 on_set_protocol_finished,
+                                                 NULL);
+    }
+  nd_display_settings_clear (&s);
+}
+
 /* ------------------------------------------------------------
  * Create a new display entry with UI
  * ------------------------------------------------------------ */
@@ -854,31 +892,7 @@ create_display_entry (NdClient *self, DisplayInfo *info)
   entry->info  = info;
   entry->group = self->displays_group;
 
-  /* Restore this display's remembered resolution (keyed by its stable name). */
-  if (info->display_name && *info->display_name)
-    {
-      NdDisplaySettings s = { 0, };
-      if (nd_display_store_load (self->display_store, info->display_name, &s))
-        {
-          entry->width = s.width;
-          entry->height = s.height;
-          entry->frequency = s.framerate;
-
-          /* Re-apply the saved protocol preference so the daemon honors it on
-           * reconnect (its meta-sink otherwise defaults to Automatic). */
-          if (s.preferred_protocol >= 0 && self->manager)
-            {
-              info->preferred_protocol = s.preferred_protocol;
-              nd_dbus_manager_call_set_display_protocol (self->manager,
-                                                         info->uuid,
-                                                         s.preferred_protocol,
-                                                         self->cancellable,
-                                                         on_set_protocol_finished,
-                                                         NULL);
-            }
-          nd_display_settings_clear (&s);
-        }
-    }
+  apply_saved_settings (self, entry);
 
   /* Create the row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
@@ -899,12 +913,22 @@ create_display_entry (NdClient *self, DisplayInfo *info)
                     G_CALLBACK (on_row_activated),
                     self);
 
+  /* Per-display protocol selector (its own dropdown), shown only when the
+   * display is reachable by more than one protocol. */
+  entry->protocol_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  gtk_menu_button_set_icon_name (entry->protocol_button, "network-transmit-symbolic");
+  gtk_widget_add_css_class (GTK_WIDGET (entry->protocol_button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (entry->protocol_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->protocol_button), _("Streaming protocol"));
+  gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), FALSE);
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->protocol_button));
+
   /* Resolution menu button (always visible) */
   entry->resolution_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
   gtk_menu_button_set_icon_name (entry->resolution_button, "video-display-symbolic");
   gtk_widget_add_css_class (GTK_WIDGET (entry->resolution_button), "flat");
   gtk_widget_set_valign (GTK_WIDGET (entry->resolution_button), GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Select resolution"));
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Resolution"));
 
   /* Build the resolution menu (entry->width/height/frequency default to 0 = Auto) */
   update_resolution_menu (self, entry);
@@ -986,6 +1010,7 @@ sync_offline_displays (NdClient *self)
 {
   g_auto(GStrv) saved = NULL;
   g_autoptr(GHashTable) online = NULL;
+  g_autoptr(GHashTable) seen = NULL;
   GHashTableIter iter;
   gpointer value;
 
@@ -997,16 +1022,27 @@ sync_offline_displays (NdClient *self)
                                   GTK_WIDGET (g_ptr_array_index (self->offline_rows, i)));
   g_ptr_array_set_size (self->offline_rows, 0);
 
-  /* Names of displays that are online right now. */
+  /* Canonical identity keys of the displays online right now (matched against
+   * saved entry keys), so a display reachable under any protocol is not also
+   * shown as an offline saved entry. */
   online = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   g_hash_table_iter_init (&iter, self->displays);
   while (g_hash_table_iter_next (&iter, NULL, &value))
     {
       NdDisplayEntry *entry = value;
+      gchar *key;
 
-      if (entry->info && entry->info->display_name && *entry->info->display_name)
-        g_hash_table_add (online, g_strdup (entry->info->display_name));
+      if (!entry->info || !entry->info->display_name || !*entry->info->display_name)
+        continue;
+      key = nd_display_store_online_key (self->display_store,
+                                         entry->info->display_name, entry->info->ip);
+      if (key)
+        g_hash_table_add (online, key);
     }
+
+  /* Canonical keys already shown, so stale duplicate groups for one display
+   * (e.g. a leftover name-keyed entry) collapse to a single offline row. */
+  seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
   saved = nd_display_store_list (self->display_store);
   for (guint i = 0; saved && saved[i]; i++)
@@ -1014,10 +1050,19 @@ sync_offline_displays (NdClient *self)
       NdDisplaySettings settings = { 0, };
       AdwActionRow *row;
       GtkButton *wake;
+      g_autofree gchar *canonical = NULL;
 
-      if (g_hash_table_contains (online, saved[i]))
-        continue;
       if (!nd_display_store_load (self->display_store, saved[i], &settings) || !settings.mac)
+        {
+          nd_display_settings_clear (&settings);
+          continue;
+        }
+
+      /* Resolve this (possibly stale name-keyed) entry to its canonical identity;
+       * skip if that display is online, or was already listed. */
+      canonical = nd_display_store_online_key (self->display_store, saved[i], NULL);
+      if (!canonical || g_hash_table_contains (online, canonical) ||
+          !g_hash_table_add (seen, g_strdup (canonical)))
         {
           nd_display_settings_clear (&settings);
           continue;
@@ -1025,8 +1070,19 @@ sync_offline_displays (NdClient *self)
 
       row = ADW_ACTION_ROW (adw_action_row_new ());
       adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
-      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), saved[i]);
-      adw_action_row_set_subtitle (row, _("Offline — saved display"));
+      adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row),
+                                     settings.name ? settings.name : saved[i]);
+      {
+        g_autofree gchar *abilities =
+          nd_format_protocol_abilities (settings.protocols, settings.n_protocols);
+        /* Every row here comes from the store, so it IS saved: say so whether or
+         * not we also know its abilities. Making "saved display" the no-abilities
+         * fallback instead read as if only those entries were saved. */
+        g_autofree gchar *subtitle = abilities ?
+                                     g_strdup_printf (_("Offline — saved display • %s"), abilities) :
+                                     g_strdup (_("Offline — saved display"));
+        adw_action_row_set_subtitle (row, subtitle);
+      }
       /* NOT sensitive=FALSE on the row: sensitivity propagates to its children,
        * which would render the wake button unclickable. Make it
        * non-activatable and dim the label instead — it reads as offline while
@@ -1120,6 +1176,15 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 
       NdDisplayEntry *entry = g_hash_table_lookup (self->displays, uuid);
       guint32 old_state = (entry && entry->info) ? entry->info->state : ND_SINK_STATE_DISCONNECTED;
+      const gchar *old_ip = (entry && entry->info) ? entry->info->ip : NULL;
+      gboolean ip_first_learned = entry && (!old_ip || !*old_ip) && ip && *ip;
+
+      /* Record the display reachable at @ip (learning its MAC) before creating or
+       * loading its entry, so saved settings resolve to the canonical (MAC-keyed)
+       * entry even under a different protocol's name. Idempotent and only writes
+       * on a real change, so it runs on every update to track a name flip. */
+      if (ip && *ip && display_name && *display_name)
+        nd_display_store_note_online (self->display_store, display_name, ip);
 
       if (!entry)
         {
@@ -1196,6 +1261,25 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
         }
       entry->info->preferred_protocol = preferred_protocol;
 
+      /* Persist the display's protocol abilities (its meta-sink's protocol set),
+       * so a remembered display keeps its full capability set while offline.
+       * Only write when the set actually changed, to avoid churning the file. */
+      if (entry->info->display_name && *entry->info->display_name &&
+          entry->info->protocols_available && entry->info->protocols_available->len > 0)
+        {
+          NdDisplaySettings s = { 0, };
+          const gint *cur = (const gint *) entry->info->protocols_available->data;
+          gsize n_cur = entry->info->protocols_available->len;
+          gboolean changed = TRUE;
+
+          if (nd_display_store_load (self->display_store, entry->info->display_name, &s))
+            changed = !nd_protocol_lists_equal (s.protocols, s.n_protocols, cur, n_cur);
+          nd_display_settings_clear (&s);
+          if (changed)
+            nd_display_store_save_protocols (self->display_store,
+                                             entry->info->display_name, cur, n_cur);
+        }
+
       /* Surface a generic streaming failure via a toast. Missing-codec and
        * firewall-zone errors already show inline in the row subtitle, so only
        * toast a fresh transition into ERROR that has no such specific diagnostic. */
@@ -1207,15 +1291,18 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
                                                (entry->info->display_name && *entry->info->display_name) ?
                                                entry->info->display_name : _("the display")));
 
-      /* Learn the MAC (for Wake-on-LAN) whenever a display is present with a new
-       * or changed IP; being in the Displays table means it is online now. */
-      if (ip && *ip && g_strcmp0 (ip, entry->info->ip) != 0 &&
-          entry->info->display_name && *entry->info->display_name)
-        nd_display_store_note_online (self->display_store,
-                                      entry->info->display_name, ip);
+      /* Remember the current IP on the entry (the MAC was already learned via
+       * note_online above, before this entry's settings were loaded). */
       g_clear_pointer (&entry->info->ip, g_free);
       if (ip && *ip)
         entry->info->ip = g_strdup (ip);
+
+      /* If this is the first update to carry an IP for an already-created
+       * display, its canonical (MAC-keyed) settings are only now resolvable —
+       * (re-)apply them so a resolution/protocol saved under another protocol's
+       * name still takes effect this session. */
+      if (ip_first_learned)
+        apply_saved_settings (self, entry);
 
       /* Rebuild the menu so the Protocol section and checkmarks track the
        * current availability/preference. */

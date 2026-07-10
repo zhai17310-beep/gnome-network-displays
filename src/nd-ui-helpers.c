@@ -34,6 +34,43 @@ nd_pretty_protocol_name (NdSinkProtocol protocol)
     }
 }
 
+gchar *
+nd_format_protocol_abilities (const gint *protocols, gsize n_protocols)
+{
+  g_autoptr(GString) str = NULL;
+
+  if (!protocols || n_protocols == 0)
+    return NULL;
+
+  str = g_string_new (NULL);
+  for (gsize i = 0; i < n_protocols; i++)
+    {
+      if (str->len)
+        g_string_append (str, ", ");
+      g_string_append (str, nd_pretty_protocol_name ((NdSinkProtocol) protocols[i]));
+    }
+  return g_string_free (g_steal_pointer (&str), FALSE);
+}
+
+gboolean
+nd_protocol_lists_equal (const gint *a, gsize na, const gint *b, gsize nb)
+{
+  if (na != nb)
+    return FALSE;
+
+  /* Set comparison: every value in @a must appear in @b (lengths already match,
+   * and the daemon does not emit duplicate protocols). */
+  for (gsize i = 0; i < na; i++)
+    {
+      gboolean found = FALSE;
+      for (gsize j = 0; j < nb && !found; j++)
+        found = (a[i] == b[j]);
+      if (!found)
+        return FALSE;
+    }
+  return TRUE;
+}
+
 const gchar *
 nd_pretty_state_name (NdSinkState state)
 {
