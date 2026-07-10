@@ -140,11 +140,12 @@ nd_ap_sink_get_property (GObject    * object,
         g_autoptr(GPtrArray) res = NULL;
         res = g_ptr_array_new_with_free_func (g_free);
 
-        /* Prefer the device public key (stable across the _ap/_raop
-         * records); fall back to the IP. */
+        /* Match on the device id (stable across the _ap/_raop records) AND
+         * the IP, so this sink de-duplicates against the Chromecast and Miracast
+         * sinks for the same device, which match on IP. */
         if (self->device_id)
           g_ptr_array_add (res, g_strdup (self->device_id));
-        else if (self->ip)
+        if (self->ip)
           g_ptr_array_add (res, g_strdup (self->ip));
 
         g_value_take_boxed (value, g_steal_pointer (&res));
@@ -152,7 +153,10 @@ nd_ap_sink_get_property (GObject    * object,
       }
 
     case PROP_PRIORITY:
-      g_value_set_int (value, 100);
+      /* Priority orders a multi-protocol device's default: P2P-direct beats
+       * infrastructure, then by quality of support here. 300 = WFD-P2P,
+       * 200 = WFD-MICE, 150 = AirPlay protocol, 100 = Chromecast. */
+      g_value_set_int (value, 150);
       break;
 
     case PROP_STATE:

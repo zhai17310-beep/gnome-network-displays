@@ -158,7 +158,12 @@ struct _NdClient
   NdDisplayStore *display_store;       /* remembered per-display resolution */
 
   /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
-  GPtrArray    *offline_rows;
+  GPtrArray *offline_rows;
+
+  /* Stream unit names with an open pairing-code dialog (dedup). */
+  GHashTable   *pin_prompts;
+  /* Units whose prompt was dismissed: no catch-up while they still wait. */
+  GHashTable   *pin_dismissed;
 
   guint         name_watch_id;
   GCancellable *cancellable;
@@ -263,6 +268,9 @@ nd_display_state_is_active (guint state)
 {
   return state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR);
 }
+
+static void nd_client_prompt_pin (NdClient    *self,
+                                  const gchar *stream_unit_name);
 
 /* Transient in-window notification. Takes ownership of @message. */
 static void
@@ -1044,6 +1052,12 @@ sync_offline_displays (NdClient *self)
 /* ------------------------------------------------------------
  * Update displays from Manager.Displays property
  * ------------------------------------------------------------ */
+static gboolean
+not_in_set_cb (gpointer key, gpointer value, gpointer set)
+{
+  return !g_hash_table_contains (set, key);
+}
+
 static void
 update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 {
@@ -1054,6 +1068,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 
   /* Track which UUIDs we've seen */
   GHashTable *seen_uuids = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  g_autoptr(GHashTable) awaiting = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
   GVariantIter iter;
   GVariant *display_dict;
@@ -1078,6 +1093,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_autoptr(GVariantIter) protocols_iter = NULL;
       gint preferred_protocol = -1;
       const gchar *ip = NULL;
+      gboolean awaiting_pin = FALSE;
 
       g_variant_lookup (display_dict, "uuid", "&s", &uuid);
       g_variant_lookup (display_dict, "display-name", "&s", &display_name);
@@ -1085,6 +1101,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "state", "u", &state);
       g_variant_lookup (display_dict, "protocol", "u", &protocol);
       g_variant_lookup (display_dict, "stream-unit-name", "&s", &stream_unit_name);
+      g_variant_lookup (display_dict, "awaiting-pin", "b", &awaiting_pin);
       g_variant_lookup (display_dict, "missing-video-codecs", "^as", &missing_video);
       g_variant_lookup (display_dict, "missing-audio-codecs", "^as", &missing_audio);
       g_variant_lookup (display_dict, "missing-muxer-codecs", "^as", &missing_muxer);
@@ -1206,6 +1223,17 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 
       render_display_from_entry (self, entry);
 
+      /* Catch-up: if the daemon reports this stream is holding for its on-screen
+       * code (e.g. this client connected after the one-shot PinRequired), prompt
+       * now. nd_client_prompt_pin dedups against an already-open dialog. */
+      if (awaiting_pin && entry->stream_unit_name && *entry->stream_unit_name)
+        {
+          g_hash_table_add (awaiting, g_strdup (entry->stream_unit_name));
+          if (!self->pin_dismissed ||
+              !g_hash_table_contains (self->pin_dismissed, entry->stream_unit_name))
+            nd_client_prompt_pin (self, entry->stream_unit_name);
+        }
+
       g_variant_unref (display_dict);
     }
 
@@ -1236,6 +1264,10 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
 
   g_list_free_full (to_remove, g_free);
   g_hash_table_unref (seen_uuids);
+
+  /* A dismissal lasts until its stream stops waiting for a code. */
+  if (self->pin_dismissed)
+    g_hash_table_foreach_remove (self->pin_dismissed, not_in_set_cb, awaiting);
 
   /* Rebuild the dimmed rows for saved-but-offline displays now that the online
    * set has settled. */
@@ -1404,36 +1436,45 @@ on_client_pin_response_cb (AdwAlertDialog *dialog,
                            gpointer        user_data)
 {
   NdClient *self = ND_CLIENT (user_data);
+  const char *unit = g_object_get_data (G_OBJECT (dialog), "stream-unit-name");
 
   if (g_strcmp0 (response, "pair") == 0 && self->manager)
     {
       GtkEditable *entry = g_object_get_data (G_OBJECT (dialog), "pin-entry");
       const char *pin = entry ? gtk_editable_get_text (entry) : NULL;
-      const char *unit = g_object_get_data (G_OBJECT (dialog), "stream-unit-name");
 
       if (pin && *pin && unit && *unit)
         nd_dbus_manager_call_provide_pin (self->manager, unit, pin,
                                           self->cancellable,
                                           on_provide_pin_finished, NULL);
     }
+
+  /* Dialog closed: allow a later re-prompt for this stream (e.g. wrong code). */
+  if (unit && *unit && self->pin_prompts)
+    g_hash_table_remove (self->pin_prompts, unit);
+  if (g_strcmp0 (response, "pair") != 0 && unit && *unit && self->pin_dismissed)
+    g_hash_table_add (self->pin_dismissed, g_strdup (unit));
 }
 
-/* The daemon relayed a stream's first-time pairing prompt; ask the user for the
- * code shown on the receiver and send it back via Manager.ProvidePin, keyed by
- * the stream unit the signal named. */
+/* Ask the user for the code shown on the receiver and send it back via
+ * Manager.ProvidePin, keyed by @stream_unit_name. Deduplicated: a live
+ * PinRequired signal and the awaiting-pin catch-up cannot open two dialogs for
+ * the same stream. */
 static void
-on_manager_pin_required (NdDBusManager *proxy,
-                         const gchar   *stream_unit_name,
-                         gpointer       user_data)
+nd_client_prompt_pin (NdClient    *self,
+                      const gchar *stream_unit_name)
 {
-  NdClient *self = ND_CLIENT (user_data);
   AdwDialog *dialog;
   GtkWidget *entry;
   const char *display_name = NULL;
   g_autofree gchar *body = NULL;
 
-  g_debug ("NdClient: pairing code requested for stream unit %s",
-           stream_unit_name ? stream_unit_name : "(null)");
+  if (!stream_unit_name || !*stream_unit_name)
+    return;
+
+  /* One dialog per stream unit. */
+  if (self->pin_prompts && g_hash_table_contains (self->pin_prompts, stream_unit_name))
+    return;
 
   /* Resolve the display this stream belongs to (for a friendlier prompt); the
    * displays table is uuid-keyed, so match on the stored stream unit name. */
@@ -1483,7 +1524,26 @@ on_manager_pin_required (NdDBusManager *proxy,
   g_signal_connect (dialog, "response",
                     G_CALLBACK (on_client_pin_response_cb), self);
 
+  if (self->pin_prompts)
+    g_hash_table_add (self->pin_prompts, g_strdup (stream_unit_name));
+
   adw_dialog_present (dialog, GTK_WIDGET (self));
+}
+
+/* Live relay: the daemon fired PinRequired for a stream present in this session. */
+static void
+on_manager_pin_required (NdDBusManager *proxy,
+                         const gchar   *stream_unit_name,
+                         gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  g_debug ("NdClient: pairing code requested for stream unit %s",
+           stream_unit_name ? stream_unit_name : "(null)");
+  /* A fresh request from the daemon, even after a dismissal. */
+  if (stream_unit_name && self->pin_dismissed)
+    g_hash_table_remove (self->pin_dismissed, stream_unit_name);
+  nd_client_prompt_pin (self, stream_unit_name);
 }
 
 typedef struct
@@ -1683,6 +1743,8 @@ nd_client_dispose (GObject *object)
     }
 
   g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
+  g_clear_pointer (&self->pin_prompts, g_hash_table_unref);
+  g_clear_pointer (&self->pin_dismissed, g_hash_table_unref);
 
   g_clear_object (&self->display_store);
   g_clear_object (&self->preferences_dialog);
@@ -1796,6 +1858,8 @@ nd_client_init (NdClient *self)
 
   self->display_store = nd_display_store_new ();
   self->offline_rows = g_ptr_array_new ();
+  self->pin_prompts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  self->pin_dismissed = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
   self->cancellable = g_cancellable_new ();
 

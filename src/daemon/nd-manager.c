@@ -453,6 +453,19 @@ handle_provide_pin_cb (NdDBusManager         *manager_proxy,
  * into a display's meta-sink), so connect the pairing-prompt relay here rather
  * than on the meta provider — which delivers merged live sinks as a
  * sink-added(NULL) that never reaches find_live_sink(). */
+static void nd_manager_resync_displays (NdManager *manager);
+
+/* Re-publish the Displays table when a live sink's awaiting-pin flips, so the
+ * per-display awaiting-pin field appears (prompt raised) and clears (paired)
+ * for a client that connected after the one-shot PinRequired signal. */
+static void
+sink_awaiting_pin_notify_cb (GObject    *object,
+                             GParamSpec *pspec,
+                             NdManager  *manager)
+{
+  nd_manager_resync_displays (manager);
+}
+
 static void
 live_sink_added_cb (NdProvider *provider,
                     NdSink     *sink,
@@ -472,6 +485,8 @@ live_sink_added_cb (NdProvider *provider,
    * independent of provider/sink finalize ordering. */
   g_signal_connect_object (sink, "pin-required",
                            G_CALLBACK (sink_pin_required_cb), manager, 0);
+  g_signal_connect_object (sink, "notify::awaiting-pin",
+                           G_CALLBACK (sink_awaiting_pin_notify_cb), manager, 0);
 }
 
 static void
@@ -480,9 +495,14 @@ live_sink_removed_cb (NdProvider *provider,
                       NdManager  *manager)
 {
   if (sink && ND_IS_LIVE_SINK (sink))
-    g_signal_handlers_disconnect_by_func (sink,
-                                          G_CALLBACK (sink_pin_required_cb),
-                                          manager);
+    {
+      g_signal_handlers_disconnect_by_func (sink,
+                                            G_CALLBACK (sink_pin_required_cb),
+                                            manager);
+      g_signal_handlers_disconnect_by_func (sink,
+                                            G_CALLBACK (sink_awaiting_pin_notify_cb),
+                                            manager);
+    }
 }
 
 
@@ -680,6 +700,17 @@ nd_manager_update_displays_property (NdManager *manager)
               g_object_get (current, "ip", &ip, NULL);
               if (ip && *ip)
                 g_variant_builder_add (&dict_builder, "{sv}", "ip", g_variant_new_string (ip));
+            }
+
+          /* Whether the stream is holding for an on-screen pairing code, so a
+           * client that connected after the one-shot PinRequired can re-prompt. */
+          if (current && g_object_class_find_property (G_OBJECT_GET_CLASS (current), "awaiting-pin"))
+            {
+              gboolean awaiting_pin = FALSE;
+              g_object_get (current, "awaiting-pin", &awaiting_pin, NULL);
+              if (awaiting_pin)
+                g_variant_builder_add (&dict_builder, "{sv}", "awaiting-pin",
+                                       g_variant_new_boolean (TRUE));
             }
         }
 

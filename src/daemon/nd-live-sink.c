@@ -46,6 +46,10 @@ struct _NdLiveSink
 
   /* TRUE if this sink was created for a new stream (not discovered) */
   gboolean pending_start;
+
+  /* TRUE while the stream is holding for an on-screen pairing code. Mirrored
+   * from the stream proxy so a client that connects mid-pairing can re-prompt. */
+  gboolean awaiting_pin;
 };
 
 enum {
@@ -61,6 +65,7 @@ enum {
   PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
   PROP_IP,
+  PROP_AWAITING_PIN,
   N_PROPS
 };
 
@@ -166,6 +171,10 @@ nd_live_sink_get_property (GObject    *object,
       g_value_set_string (value, self->ip_address);
       break;
 
+    case PROP_AWAITING_PIN:
+      g_value_set_boolean (value, self->awaiting_pin);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -226,6 +235,13 @@ nd_live_sink_class_init (NdLiveSinkClass *klass)
                                    g_param_spec_string ("ip", "IP", "IP address",
                                                         NULL,
                                                         G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+  g_object_class_install_property (object_class,
+                                   PROP_AWAITING_PIN,
+                                   g_param_spec_boolean ("awaiting-pin", "Awaiting PIN",
+                                                         "Whether the stream is holding for an on-screen pairing code",
+                                                         FALSE,
+                                                         G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
   /**
    * NdLiveSink::closed:
@@ -334,6 +350,24 @@ on_stream_pin_required (NdDBusStream *stream_proxy,
   g_signal_emit (self, signals[SIGNAL_PIN_REQUIRED], 0);
 }
 
+/* Mirror the stream proxy's awaiting-pin into our own property so a client that
+ * connects mid-pairing sees it in the manager's Displays table and can prompt.
+ * (The one-shot pin-required signal reaches only clients present when it fired.) */
+static void
+on_stream_awaiting_pin_notify (GObject    *obj,
+                               GParamSpec *pspec,
+                               gpointer    user_data)
+{
+  NdLiveSink *self = ND_LIVE_SINK (user_data);
+  gboolean awaiting = nd_dbus_stream_get_awaiting_pin (ND_DBUS_STREAM (obj));
+
+  if (self->awaiting_pin == awaiting)
+    return;
+
+  self->awaiting_pin = awaiting;
+  g_object_notify (G_OBJECT (self), "awaiting-pin");
+}
+
 static void
 on_stream_proxy_ready (GObject      *source,
                        GAsyncResult *res,
@@ -356,14 +390,18 @@ on_stream_proxy_ready (GObject      *source,
   self->stream_proxy = proxy;
   g_signal_connect (self->stream_proxy, "pin-required",
                     G_CALLBACK (on_stream_pin_required), self);
+  g_signal_connect (self->stream_proxy, "notify::awaiting-pin",
+                    G_CALLBACK (on_stream_awaiting_pin_notify), self);
+
+  /* Mirror the initial awaiting-pin state for the read-only property (used by a
+   * client that connects mid-pairing); notify::awaiting-pin tracks changes. */
+  self->awaiting_pin = nd_dbus_stream_get_awaiting_pin (self->stream_proxy);
 
   /* Catch-up latch: the stream may already be awaiting a code (e.g. this is a
    * freshly (re)started daemon attaching to a stream that raised the one-shot
    * PinRequired before this proxy existed). The proxy loads properties on
-   * creation, so relay now if the latch is set. We read it exactly once here
-   * and do not subscribe to its changes — the live "pin-required" signal
-   * covers subsequent prompts, so there is no double relay. */
-  if (nd_dbus_stream_get_awaiting_pin (self->stream_proxy))
+   * creation, so relay the live "pin-required" signal now if the latch is set. */
+  if (self->awaiting_pin)
     {
       g_debug ("NdLiveSink: stream %s was already awaiting a pairing code",
                self->unit_name ? self->unit_name : "(null)");
