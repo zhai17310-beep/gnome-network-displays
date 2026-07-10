@@ -160,6 +160,14 @@ cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *a
 
   g_array_append_val (appIds, appId);
 
+  /* Also probe the low-latency Cast Streaming mirroring app so we can log whether
+   * this device supports it. Diagnostic only — the media path still launches
+   * @appId. */
+  {
+    gchar *mirror = (gchar *) CC_MIRROR_APP_ID;
+    g_array_append_val (appIds, mirror);
+  }
+
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "GET_APP_AVAILABILITY",
     "appId", CC_JSON_TYPE_ARRAY_STRING, appIds,
@@ -349,27 +357,39 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
 {
   g_autoptr(GError) error = NULL;
 
-  if (json_reader_read_member (reader, "availability"))
-    {
-      if (json_reader_read_member (reader, CC_APP_ID))
-        {
-          const gchar *available = json_reader_get_string_value (reader);
-          if (g_strcmp0 (available, "APP_AVAILABLE") == 0)
-            {
-              /* launch the app now */
-              if (cc_ctrl_send_launch_app (ctrl, CC_APP_ID))
-                return;
-            }
+  gboolean media_available = FALSE;
 
-          /* the app is not available */
-          GError *error_ = g_error_new (CC_ERROR,
-                                        CC_ERROR_APP_UNAVAILABLE,
-                                        "%s app is not available on the Chromecast device",
-                                        CC_APP_ID);
-          g_warning ("CcCtrl: %s", error_->message);
-          cc_ctrl_close_connection (ctrl, error_);
-        }
+  if (!json_reader_read_member (reader, "availability"))
+    {
+      json_reader_end_member (reader);
+      return;
     }
+
+  if (json_reader_read_member (reader, CC_APP_ID))
+    media_available = (g_strcmp0 (json_reader_get_string_value (reader), "APP_AVAILABLE") == 0);
+  json_reader_end_member (reader);
+
+  /* Diagnostic (Cast Streaming bring-up): does this device support the
+   * low-latency mirroring app? Logged at message level so it shows without
+   * G_MESSAGES_DEBUG. */
+  if (json_reader_read_member (reader, CC_MIRROR_APP_ID))
+    g_message ("CcCtrl: Cast mirroring app %s availability: %s",
+               CC_MIRROR_APP_ID, json_reader_get_string_value (reader));
+  json_reader_end_member (reader);
+
+  json_reader_end_member (reader);   /* availability */
+
+  if (media_available && cc_ctrl_send_launch_app (ctrl, CC_APP_ID))
+    return;
+
+  {
+    GError *error_ = g_error_new (CC_ERROR,
+                                  CC_ERROR_APP_UNAVAILABLE,
+                                  "%s app is not available on the Chromecast device",
+                                  CC_APP_ID);
+    g_warning ("CcCtrl: %s", error_->message);
+    cc_ctrl_close_connection (ctrl, error_);
+  }
 }
 
 /* handler messages for received messages */
