@@ -406,6 +406,83 @@ handle_set_display_protocol_cb (NdDBusManager         *manager_proxy,
   return TRUE;
 }
 
+/* A live sink's stream is asking for a first-time pairing code; surface it to
+ * the client as a Manager signal keyed by the stream's unit name. Connected to
+ * each live sink in sink_added_cb. */
+static void
+sink_pin_required_cb (NdLiveSink *live_sink,
+                      NdManager  *manager)
+{
+  const gchar *unit_name = nd_live_sink_get_unit_name (live_sink);
+
+  g_debug ("NdManager: relaying pairing prompt for unit %s to the client",
+           unit_name ? unit_name : "(null)");
+
+  if (manager->manager_proxy && unit_name)
+    nd_dbus_manager_emit_pin_required (manager->manager_proxy, unit_name);
+}
+
+/* Forward a pairing code the client supplied down to the streaming sink. */
+static gboolean
+handle_provide_pin_cb (NdDBusManager         *manager_proxy,
+                       GDBusMethodInvocation *invocation,
+                       const gchar           *stream_unit_name,
+                       const gchar           *pin,
+                       gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+  NdLiveSink *live_sink = find_live_sink_by_unit_name (manager, stream_unit_name);
+
+  if (live_sink)
+    {
+      g_debug ("NdManager: ProvidePin for unit %s",
+               stream_unit_name ? stream_unit_name : "(null)");
+      nd_live_sink_provide_pin (live_sink, pin);
+    }
+  else
+    g_warning ("NdManager: ProvidePin - no live sink for unit %s",
+               stream_unit_name ? stream_unit_name : "(null)");
+
+  nd_dbus_manager_complete_provide_pin (manager_proxy, invocation);
+  return TRUE;
+}
+
+/* The live provider surfaces the raw NdLiveSink at birth (before it is merged
+ * into a display's meta-sink), so connect the pairing-prompt relay here rather
+ * than on the meta provider — which delivers merged live sinks as a
+ * sink-added(NULL) that never reaches find_live_sink(). */
+static void
+live_sink_added_cb (NdProvider *provider,
+                    NdSink     *sink,
+                    NdManager  *manager)
+{
+  if (!sink || !ND_IS_LIVE_SINK (sink))
+    return;
+
+  /* A re-announced sink must not get a second handler (double prompt). */
+  if (g_signal_handler_find (sink,
+                             G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA,
+                             0, 0, NULL,
+                             G_CALLBACK (sink_pin_required_cb), manager) != 0)
+    return;
+
+  /* connect_object so the handler is torn down if the manager goes first,
+   * independent of provider/sink finalize ordering. */
+  g_signal_connect_object (sink, "pin-required",
+                           G_CALLBACK (sink_pin_required_cb), manager, 0);
+}
+
+static void
+live_sink_removed_cb (NdProvider *provider,
+                      NdSink     *sink,
+                      NdManager  *manager)
+{
+  if (sink && ND_IS_LIVE_SINK (sink))
+    g_signal_handlers_disconnect_by_func (sink,
+                                          G_CALLBACK (sink_pin_required_cb),
+                                          manager);
+}
+
 
 /* ---------------------------------------------------------------------- */
 /* Resync logic                                                            */
@@ -1245,6 +1322,11 @@ on_bus_acquired (GDBusConnection *connection,
                     G_CALLBACK (handle_set_display_protocol_cb),
                     manager);
 
+  g_signal_connect (manager_proxy,
+                    "handle-provide-pin",
+                    G_CALLBACK (handle_provide_pin_cb),
+                    manager);
+
   /* Set initial protocol enabled states and connect change handlers */
   g_debug ("NdManager: on_bus_acquired setting D-Bus properties: WfdP2p=%s, WfdMice=%s, Cc=%s",
            manager->wfd_p2p_enabled ? "enabled" : "disabled",
@@ -1416,10 +1498,23 @@ nd_manager_set_live_provider (NdManager      *manager,
 {
   g_return_if_fail (ND_IS_MANAGER (manager));
 
-  g_clear_object (&manager->live_provider);
+  if (manager->live_provider)
+    {
+      g_signal_handlers_disconnect_by_data (manager->live_provider, manager);
+      g_clear_object (&manager->live_provider);
+    }
 
   if (live_provider)
-    manager->live_provider = g_object_ref (live_provider);
+    {
+      manager->live_provider = g_object_ref (live_provider);
+
+      /* Wire the first-time pairing-prompt relay onto each live sink as the
+      * live provider announces it (see live_sink_added_cb for why here). */
+      g_signal_connect (manager->live_provider, "sink-added",
+                        G_CALLBACK (live_sink_added_cb), manager);
+      g_signal_connect (manager->live_provider, "sink-removed",
+                        G_CALLBACK (live_sink_removed_cb), manager);
+    }
 }
 
 void

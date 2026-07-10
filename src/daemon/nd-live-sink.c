@@ -3,6 +3,7 @@
 #include "gnome-network-displays-config.h"
 #include "nd-live-sink.h"
 #include "nd-dbus-systemd.h"
+#include "nd-dbus-stream.h"
 #include "nd-systemd-helpers.h"
 
 /**
@@ -32,6 +33,7 @@ struct _NdLiveSink
   GPtrArray                           *matches;
 
   GDBusProxy                          *unit_proxy;
+  NdDBusStream                        *stream_proxy;
   NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy;
 
   NdSinkState                          state;
@@ -64,6 +66,7 @@ enum {
 
 enum {
   SIGNAL_CLOSED,
+  SIGNAL_PIN_REQUIRED,
   N_SIGNALS
 };
 
@@ -180,6 +183,12 @@ nd_live_sink_finalize (GObject *object)
       g_clear_object (&self->unit_proxy);
     }
 
+  if (self->stream_proxy)
+    {
+      g_signal_handlers_disconnect_by_data (self->stream_proxy, self);
+      g_clear_object (&self->stream_proxy);
+    }
+
   g_clear_pointer (&self->uuid, g_free);
   g_clear_pointer (&self->display_name, g_free);
   g_clear_pointer (&self->ip_address, g_free);
@@ -227,6 +236,23 @@ nd_live_sink_class_init (NdLiveSinkClass *klass)
    */
   signals[SIGNAL_CLOSED] =
     g_signal_new ("closed",
+                  G_TYPE_FROM_CLASS (klass),
+                  G_SIGNAL_RUN_LAST,
+                  0,
+                  NULL, NULL,
+                  NULL,
+                  G_TYPE_NONE, 0);
+
+  /**
+   * NdLiveSink::pin-required:
+   * @self: The #NdLiveSink whose stream needs a pairing code
+   *
+   * Relayed from the stream subprocess's Stream.PinRequired signal: the
+   * receiver is showing a first-time pairing code. The manager forwards this
+   * to the client, which prompts and replies via nd_live_sink_provide_pin().
+   */
+  signals[SIGNAL_PIN_REQUIRED] =
+    g_signal_new ("pin-required",
                   G_TYPE_FROM_CLASS (klass),
                   G_SIGNAL_RUN_LAST,
                   0,
@@ -295,6 +321,58 @@ on_unit_properties_changed (GDBusProxy *proxy,
     }
 }
 
+/* Relay the stream subprocess's Stream.PinRequired up as our own signal so the
+ * manager can surface it to the client. */
+static void
+on_stream_pin_required (NdDBusStream *stream_proxy,
+                        gpointer      user_data)
+{
+  NdLiveSink *self = ND_LIVE_SINK (user_data);
+
+  g_debug ("NdLiveSink: stream for %s is requesting a pairing code",
+           self->uuid ? self->uuid : "(unknown)");
+  g_signal_emit (self, signals[SIGNAL_PIN_REQUIRED], 0);
+}
+
+static void
+on_stream_proxy_ready (GObject      *source,
+                       GAsyncResult *res,
+                       gpointer      user_data)
+{
+  NdLiveSink *self = user_data; /* owns a ref taken for this async call */
+
+  g_autoptr(GError) error = NULL;
+  NdDBusStream *proxy = nd_dbus_stream_proxy_new_for_bus_finish (res, &error);
+
+  if (!proxy)
+    {
+      g_debug ("NdLiveSink: no stream proxy for %s (%s); pairing prompts unavailable",
+               self->unit_name ? self->unit_name : "(null)",
+               error ? error->message : "unknown");
+      g_object_unref (self);
+      return;
+    }
+
+  self->stream_proxy = proxy;
+  g_signal_connect (self->stream_proxy, "pin-required",
+                    G_CALLBACK (on_stream_pin_required), self);
+
+  /* Catch-up latch: the stream may already be awaiting a code (e.g. this is a
+   * freshly (re)started daemon attaching to a stream that raised the one-shot
+   * PinRequired before this proxy existed). The proxy loads properties on
+   * creation, so relay now if the latch is set. We read it exactly once here
+   * and do not subscribe to its changes — the live "pin-required" signal
+   * covers subsequent prompts, so there is no double relay. */
+  if (nd_dbus_stream_get_awaiting_pin (self->stream_proxy))
+    {
+      g_debug ("NdLiveSink: stream %s was already awaiting a pairing code",
+               self->unit_name ? self->unit_name : "(null)");
+      g_signal_emit (self, signals[SIGNAL_PIN_REQUIRED], 0);
+    }
+
+  g_object_unref (self);
+}
+
 static void
 on_unit_proxy_ready (GObject      *source,
                      GAsyncResult *res,
@@ -335,6 +413,29 @@ on_unit_proxy_ready (GObject      *source,
                         "g-properties-changed",
                         G_CALLBACK (on_unit_properties_changed),
                         self);
+    }
+
+  /* Also proxy the stream's own Stream object so we can relay its pairing
+   * prompt (PinRequired) up to the manager and forward the code back down.
+   * The bus name mirrors the object path's last segment:
+   * .../stream_XXXX -> org.gnome.NetworkDisplays.stream_XXXX. */
+  if (self->stream_path && *self->stream_path && !self->stream_proxy)
+    {
+      const gchar *suffix = g_strrstr (self->stream_path, "/");
+
+      if (suffix && suffix[1])
+        {
+          g_autofree gchar *bus_name =
+            g_strdup_printf ("org.gnome.NetworkDisplays.%s", suffix + 1);
+
+          nd_dbus_stream_proxy_new_for_bus (G_BUS_TYPE_SESSION,
+                                            G_DBUS_PROXY_FLAGS_NONE,
+                                            bus_name,
+                                            self->stream_path,
+                                            NULL,
+                                            on_stream_proxy_ready,
+                                            g_object_ref (self));
+        }
     }
 
   start_unit_context_free (ctx);
@@ -780,4 +881,39 @@ nd_live_sink_get_stream_path (NdLiveSink *self)
 {
   g_return_val_if_fail (ND_IS_LIVE_SINK (self), NULL);
   return self->stream_path;
+}
+
+static void
+on_stream_provide_pin_done (GObject      *source,
+                            GAsyncResult *res,
+                            gpointer      user_data)
+{
+  g_autoptr(GError) error = NULL;
+
+  if (!nd_dbus_stream_call_provide_pin_finish (ND_DBUS_STREAM (source), res, &error))
+    g_warning ("NdLiveSink: forwarding the pairing code to the stream failed: %s",
+               error ? error->message : "unknown");
+}
+
+/* Forward a pairing code the client supplied down to the stream subprocess.
+ * Fire-and-forget: nd_ap_sink_provide_pin only resumes the pairing state
+ * machine, so there is no result to wait on. */
+void
+nd_live_sink_provide_pin (NdLiveSink  *self,
+                          const gchar *pin)
+{
+  g_return_if_fail (ND_IS_LIVE_SINK (self));
+
+  if (!self->stream_proxy)
+    {
+      g_warning ("NdLiveSink: ProvidePin for %s but the stream proxy is not ready",
+                 self->unit_name ? self->unit_name : "(null)");
+      return;
+    }
+
+  nd_dbus_stream_call_provide_pin (self->stream_proxy,
+                                   pin ? pin : "",
+                                   NULL,
+                                   on_stream_provide_pin_done,
+                                   NULL);
 }

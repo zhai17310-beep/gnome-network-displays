@@ -1301,6 +1301,115 @@ on_window_active_changed (NdClient *self, GParamSpec *pspec, gpointer user_data)
            should_discover ? "true" : "false");
 }
 
+/* ------------------------------------------------------------
+ * Manager proxy ready callback
+ * ------------------------------------------------------------ */
+/* ------------------------------------------------------------
+ * AirPlay protocol on-screen PIN prompt (relayed from the daemon)
+ * ------------------------------------------------------------ */
+static void
+on_provide_pin_finished (GObject      *source,
+                         GAsyncResult *res,
+                         gpointer      user_data)
+{
+  NdDBusManager *proxy = ND_DBUS_MANAGER (source);
+
+  g_autoptr(GError) error = NULL;
+
+  if (!nd_dbus_manager_call_provide_pin_finish (proxy, res, &error) &&
+      !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    g_warning ("NdClient: ProvidePin async failed: %s",
+               error ? error->message : "no error");
+}
+
+static void
+on_client_pin_response_cb (AdwAlertDialog *dialog,
+                           const char     *response,
+                           gpointer        user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  if (g_strcmp0 (response, "pair") == 0 && self->manager)
+    {
+      GtkEditable *entry = g_object_get_data (G_OBJECT (dialog), "pin-entry");
+      const char *pin = entry ? gtk_editable_get_text (entry) : NULL;
+      const char *unit = g_object_get_data (G_OBJECT (dialog), "stream-unit-name");
+
+      if (pin && *pin && unit && *unit)
+        nd_dbus_manager_call_provide_pin (self->manager, unit, pin,
+                                          self->cancellable,
+                                          on_provide_pin_finished, NULL);
+    }
+}
+
+/* The daemon relayed a stream's first-time pairing prompt; ask the user for the
+ * code shown on the receiver and send it back via Manager.ProvidePin, keyed by
+ * the stream unit the signal named. */
+static void
+on_manager_pin_required (NdDBusManager *proxy,
+                         const gchar   *stream_unit_name,
+                         gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+  AdwDialog *dialog;
+  GtkWidget *entry;
+  const char *display_name = NULL;
+  g_autofree gchar *body = NULL;
+
+  g_debug ("NdClient: pairing code requested for stream unit %s",
+           stream_unit_name ? stream_unit_name : "(null)");
+
+  /* Resolve the display this stream belongs to (for a friendlier prompt); the
+   * displays table is uuid-keyed, so match on the stored stream unit name. */
+  if (stream_unit_name && *stream_unit_name && self->displays)
+    {
+      GHashTableIter iter;
+      gpointer value;
+
+      g_hash_table_iter_init (&iter, self->displays);
+      while (g_hash_table_iter_next (&iter, NULL, &value))
+        {
+          NdDisplayEntry *e = value;
+
+          if (e->stream_unit_name &&
+              g_strcmp0 (e->stream_unit_name, stream_unit_name) == 0)
+            {
+              display_name = e->info ? e->info->display_name : NULL;
+              break;
+            }
+        }
+    }
+
+  if (display_name && *display_name)
+    body = g_strdup_printf (_("Enter the code shown on %s to pair with it."),
+                            display_name);
+  else
+    body = g_strdup (_("Enter the code shown on the display to pair with it."));
+
+  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"), body);
+  entry = gtk_entry_new ();
+  gtk_entry_set_input_purpose (GTK_ENTRY (entry), GTK_INPUT_PURPOSE_DIGITS);
+  gtk_entry_set_max_length (GTK_ENTRY (entry), 16);
+  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), entry);
+
+  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
+                                  "cancel", _("Cancel"),
+                                  "pair", _("Pair"),
+                                  NULL);
+  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "pair",
+                                            ADW_RESPONSE_SUGGESTED);
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "pair");
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
+
+  g_object_set_data (G_OBJECT (dialog), "pin-entry", entry);
+  g_object_set_data_full (G_OBJECT (dialog), "stream-unit-name",
+                          g_strdup (stream_unit_name), g_free);
+  g_signal_connect (dialog, "response",
+                    G_CALLBACK (on_client_pin_response_cb), self);
+
+  adw_dialog_present (dialog, GTK_WIDGET (self));
+}
+
 typedef struct
 {
   GWeakRef client;
@@ -1340,9 +1449,6 @@ nd_client_reset_manager (NdClient *self)
     self->cancellable = g_cancellable_new ();
 }
 
-/* ------------------------------------------------------------
- * Manager proxy ready callback
- * ------------------------------------------------------------ */
 static void
 on_manager_ready (GObject      *source,
                   GAsyncResult *res,
@@ -1379,6 +1485,13 @@ on_manager_ready (GObject      *source,
   g_signal_connect_object (self->manager,
                            "g-properties-changed",
                            G_CALLBACK (on_manager_properties_changed),
+                           self, 0);
+
+  /* First-time AirPlay protocol pairing: the daemon relays the stream's prompt here.
+   * Per-proxy, so it re-attaches whenever the daemon reappears. */
+  g_signal_connect_object (self->manager,
+                           "pin-required",
+                           G_CALLBACK (on_manager_pin_required),
                            self, 0);
 
   /* Sync protocol enable switches from daemon state */

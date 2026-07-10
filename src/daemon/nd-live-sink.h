@@ -34,4 +34,10 @@ NdLiveSink * nd_live_sink_new_for_sink (NdSink                              *sin
 const gchar * nd_live_sink_get_unit_name (NdLiveSink *self);
 const gchar * nd_live_sink_get_stream_path (NdLiveSink *self);
 
+/* Forward a first-time pairing code (from the client, via Manager.ProvidePin)
+ * down to the stream subprocess. Emits NdLiveSink::pin-required when the stream
+ * asks for one. */
+void nd_live_sink_provide_pin (NdLiveSink  *self,
+                               const gchar *pin);
+
 G_END_DECLS

@@ -116,6 +116,35 @@
     </method>
 
     <!--
+        ProvidePin:
+        @short_description: Supply the pairing code for a streaming display
+
+        @stream_unit_name: The systemd unit name of the stream awaiting a code
+        @pin: The code the user read off the receiver's screen
+
+        Relayed down to the stream subprocess to resume first-time AirPlay protocol
+        pairing after a PinRequired signal.
+    -->
+    <method name="ProvidePin">
+      <arg name="stream_unit_name" type="s" direction="in" />
+      <arg name="pin" type="s" direction="in" />
+    </method>
+
+    <!--
+        PinRequired:
+        @short_description: A streaming display is asking for its pairing code
+
+        @stream_unit_name: The systemd unit name of the stream awaiting a code
+
+        Emitted when a stream needs the user to read a first-time pairing code
+        off the receiver and return it via ProvidePin. Only fires on first-time
+        pairing; a display with a stored identity pairs silently.
+    -->
+    <signal name="PinRequired">
+      <arg name="stream_unit_name" type="s" />
+    </signal>
+
+    <!--
         CcEnabled:
         @short_description: Whether Chromecast (mDNS) discovery is enabled
     -->

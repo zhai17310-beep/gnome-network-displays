@@ -42,11 +42,41 @@
       <arg name="frequency" type="d" direction="out"/>
     </method>
 
+    <!--
+        ProvidePin:
+        @short_description: Supply the pairing code shown on the receiver
+        @pin: The code the user read off the receiver's screen
+
+        For first-time AirPlay protocol pairing the receiver displays a code; the stream
+        subprocess raises PinRequired and waits for this method to resume
+        pairing. It is a no-op for sinks or states that do not need a code.
+    -->
+    <method name="ProvidePin">
+      <arg name="pin" type="s" direction="in"/>
+    </method>
+
+    <!--
+        PinRequired:
+        @short_description: The receiver is showing a pairing code
+
+        Emitted when the sink needs the user to read a code off the receiver
+        and return it via ProvidePin. Only raised on first-time pairing (a
+        stored identity pairs silently). Carries no data: it is a request to
+        prompt, and the reply flows back through ProvidePin.
+    -->
+    <signal name="PinRequired"/>
+
     <property name="uuid" type="s" access="read"/>
     <property name="display_name" type="s" access="read"/>
     <property name="priority" type="u" access="read"/>
     <property name="state" type="u" access="read"/>
     <property name="protocol" type="u" access="read"/>
+
+    <!-- Latched TRUE while the sink is waiting for a first-time pairing code
+         (set when PinRequired is emitted, cleared when ProvidePin arrives).
+         Lets a daemon that attaches after the one-shot PinRequired signal was
+         emitted still learn a code is pending and re-prompt. -->
+    <property name="awaiting_pin" type="b" access="read"/>
 
     <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal"
                 value="true"/>

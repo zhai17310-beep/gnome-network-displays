@@ -29,6 +29,7 @@
 #include "nd-stream.h"
 #include "nd-pulseaudio.h"
 #include "nd-sink.h"
+#include "nd-ap-sink.h"
 #include "nd-dbus-stream.h"
 #include "nd-dbus-stream-manager.h"
 
@@ -491,6 +492,52 @@ handle_get_resolution (NdDBusStream          *skeleton,
   return TRUE;
 }
 
+/* The client read a first-time pairing code off the receiver and sent it back
+ * down; hand it to the concrete sink to resume pairing. Fire-and-forget: the
+ * sink forwards it into the pairing state machine, so we complete the call
+ * immediately rather than blocking on pairing success. */
+static gboolean
+handle_provide_pin (NdDBusStream          *skeleton,
+                    GDBusMethodInvocation *invocation,
+                    const gchar           *pin,
+                    gpointer               user_data)
+{
+  NdStream *self = ND_STREAM (user_data);
+
+  if (ND_IS_AP_SINK (self->sink))
+    {
+      g_debug ("NdStream: forwarding the pairing code to the AirPlay sink");
+      nd_ap_sink_provide_pin (ND_AP_SINK (self->sink), pin);
+    }
+  else
+    g_warning ("NdStream: ProvidePin called but the sink takes no pairing code");
+
+  /* No longer waiting on the user; clear the latch. A wrong code makes the sink
+   * raise pin-required again, which re-latches it. */
+  nd_dbus_stream_set_awaiting_pin (self->stream_proxy, FALSE);
+
+  nd_dbus_stream_complete_provide_pin (self->stream_proxy, invocation);
+  return TRUE;
+}
+
+/* The concrete AirPlay protocol sink is waiting for a first-time pairing code; ask the
+ * client (via the daemon) to prompt. Connected G_CONNECT_SWAPPED, so the
+ * instance arrives as the second argument. */
+static void
+sink_pin_required_cb (NdStream *self,
+                      NdSink   *sink)
+{
+  g_debug ("NdStream: the receiver is showing a pairing code; requesting it");
+
+  if (self->stream_proxy)
+    {
+      /* Latch first — a daemon that attaches after this one-shot signal reads
+       * the property to catch up — then emit the live prompt. */
+      nd_dbus_stream_set_awaiting_pin (self->stream_proxy, TRUE);
+      nd_dbus_stream_emit_pin_required (self->stream_proxy);
+    }
+}
+
 static void
 sink_notify_state_cb (NdStream   *self,
                       GParamSpec *pspec,
@@ -623,6 +670,17 @@ nd_screencast_started_cb (GObject      *source_object,
                            self,
                            G_CONNECT_SWAPPED);
 
+  /* First-time AirPlay protocol pairing raises "pin-required" asynchronously during
+   * pairing; connect it now (before the session can raise it) since, unlike
+   * state, a missed one-shot signal cannot be replayed. Only NdApSink
+   * carries this signal, so guard on the concrete type. */
+  if (ND_IS_AP_SINK (self->sink))
+    g_signal_connect_object (self->sink,
+                             "pin-required",
+                             (GCallback) sink_pin_required_cb,
+                             self,
+                             G_CONNECT_SWAPPED);
+
   /* We might have moved into the error state in the meantime. */
   sink_notify_state_cb (self, NULL, self->sink);
 }
@@ -714,10 +772,13 @@ nd_stream_startup (GApplication *app)
                     G_CALLBACK (handle_set_resolution), self);
   g_signal_connect (self->stream_proxy, "handle-get-resolution",
                     G_CALLBACK (handle_get_resolution), self);
+  g_signal_connect (self->stream_proxy, "handle-provide-pin",
+                    G_CALLBACK (handle_provide_pin), self);
 
   /* Initialize D-Bus state to DISCONNECTED */
   self->state = ND_SINK_STATE_DISCONNECTED;
   nd_dbus_stream_set_state (self->stream_proxy, self->state);
+  nd_dbus_stream_set_awaiting_pin (self->stream_proxy, FALSE);
 
   GDBusConnection *conn = g_application_get_dbus_connection (app);
   if (!conn)
