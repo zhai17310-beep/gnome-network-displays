@@ -591,6 +591,35 @@ factory_end_stream_cb (ApMediaFactory *factory, GError *error, NdApSink *self)
   g_object_notify (G_OBJECT (self), "state");
 }
 
+/* The factory needs a desktop audio source: relay to the sink's own
+ * "create-audio-source", which the app/stream answers (PulseAudio monitor). */
+static GstElement *
+factory_create_audio_source_cb (NdApSink *self, ApMediaFactory *factory)
+{
+  GstElement *res = NULL;
+
+  g_signal_emit_by_name (self, "create-audio-source", &res);
+  return res;
+}
+
+/* One realtime audio frame (44100/S16LE/stereo PCM) from the factory. The
+ * session repacketizes it onto the type-96 RTP audio channel; it is a no-op
+ * until that stream has been negotiated in SETUP. */
+static void
+factory_new_audio_frame_cb (ApMediaFactory *factory, GstSample *sample, NdApSink *self)
+{
+  GstBuffer *buf = sample ? gst_sample_get_buffer (sample) : NULL;
+  GstMapInfo map;
+
+  if (!self->session || !buf)
+    return;
+  if (gst_buffer_map (buf, &map, GST_MAP_READ))
+    {
+      ap_session_push_audio (self->session, map.data, map.size);
+      gst_buffer_unmap (buf, &map);
+    }
+}
+
 static void
 ap_session_keyframe_cb (gpointer user_data)
 {
@@ -653,6 +682,7 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
 {
   NdApSink *self = ND_AP_SINK (sink);
   GStrv missing_video = NULL;
+  GStrv missing_audio = NULL;
   gboolean have_codecs;
   ApPairIdentity id;
 
@@ -666,12 +696,17 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
     ap_media_factory_set_resolution (self->factory, self->requested_width,
                                      self->requested_height, self->requested_framerate);
 
-  have_codecs = ap_media_factory_lookup_encoders (self->factory, &missing_video);
+  have_codecs = ap_media_factory_lookup_encoders (self->factory, &missing_video, &missing_audio);
 
   g_clear_object (&self->missing_video_codec);
   self->missing_video_codec = gtk_string_list_new ((const char *const *) missing_video);
   g_strfreev (missing_video);
   g_object_notify (G_OBJECT (self), "missing-video-codec");
+
+  g_clear_object (&self->missing_audio_codec);
+  self->missing_audio_codec = gtk_string_list_new ((const char *const *) missing_audio);
+  g_strfreev (missing_audio);
+  g_object_notify (G_OBJECT (self), "missing-audio-codec");
 
   if (!have_codecs)
     {
@@ -681,10 +716,14 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
 
   g_signal_connect_object (self->factory, "create-source",
                            (GCallback) factory_create_source_cb, self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (self->factory, "create-audio-source",
+                           (GCallback) factory_create_audio_source_cb, self, G_CONNECT_SWAPPED);
   g_signal_connect_object (self->factory, "new-frame",
                            (GCallback) factory_new_frame_cb, self, 0);
   g_signal_connect_object (self->factory, "end-stream",
                            (GCallback) factory_end_stream_cb, self, 0);
+  g_signal_connect_object (self->factory, "new-audio-frame",
+                           (GCallback) factory_new_audio_frame_cb, self, 0);
 
   /* AirPlay protocol control session: pair (reusing a stored identity when we have one),
    * SETUP/RECORD, then open the ChaCha20-Poly1305 mirror data channel. */

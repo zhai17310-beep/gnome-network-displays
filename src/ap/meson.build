@@ -9,6 +9,7 @@ ap_sources = [
   'ap-rtsp-client.c',
   'ap-pairing.c',
   'ap-mirror-transport.c',
+  'ap-audio-transport.c',
   'ap-session.c',
 ]
 

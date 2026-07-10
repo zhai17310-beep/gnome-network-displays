@@ -26,9 +26,12 @@ typedef enum {
 ApMediaFactory * ap_media_factory_new (void);
 
 /* Select a usable H.264 encoder. Returns TRUE on success; on failure fills
- * @missing_video with the names of the elements that would be needed. */
+ * @missing_video with the names of the elements that would be needed.
+ * @missing_audio is always cleared: realtime audio is sent as PCM, whose
+ * GStreamer elements are always present. */
 gboolean ap_media_factory_lookup_encoders (ApMediaFactory *self,
-                                           GStrv          *missing_video);
+                                           GStrv          *missing_video,
+                                           GStrv          *missing_audio);
 
 gboolean ap_media_factory_create_pipeline (ApMediaFactory *self);
 

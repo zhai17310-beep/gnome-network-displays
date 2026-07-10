@@ -98,4 +98,10 @@ void ap_session_push_au (ApSession    *self,
                          const guint8 *annexb,
                          gsize         len);
 
+/* Feed interleaved 44100/S16LE/stereo desktop PCM for the AirPlay protocol realtime
+ * audio stream (a no-op until the audio stream is negotiated). */
+void ap_session_push_audio (ApSession    *self,
+                            const guint8 *pcm,
+                            gsize         len);
+
 G_END_DECLS

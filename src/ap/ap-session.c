@@ -16,6 +16,7 @@
 #include "ap-crypto.h"
 #include "ap-plist.h"
 #include "ap-mirror-transport.h"
+#include "ap-audio-transport.h"
 
 struct _ApSession
 {
@@ -30,6 +31,7 @@ struct _ApSession
   ApRtspClient      *rtsp;
   ApPairing         *pairing;
   ApMirrorTransport *transport;
+  ApAudioTransport  *audio_transport;
 
   ApSessionState     state;
 
@@ -37,6 +39,7 @@ struct _ApSession
   gchar              device_id[24]; /* SETUP deviceID (MAC form) */
   guint16            width, height;
   guint16            data_port; /* from the stream SETUP reply, used once RECORD succeeds */
+  guint16            audio_data_port, audio_control_port;
 
   guint8             shared_secret[64]; /* pair-verify ECDH secret (mirror key source) */
   gsize              shared_secret_len;
@@ -258,6 +261,47 @@ ap_session_push_au (ApSession *self, const guint8 *annexb, gsize len)
   g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT, push_au_idle, j, NULL);
 }
 
+/* ---- audio push (thread-safe) ---- */
+typedef struct
+{
+  ApSession *self;
+  guint8    *pcm;
+  gsize      len;
+} PcmJob;
+
+static gboolean
+push_audio_idle (gpointer data)
+{
+  PcmJob *j = data;
+  ApSession *self = j->self;
+
+  if (!self->stopping && self->audio_transport)
+    ap_audio_transport_push_pcm (self->audio_transport, j->pcm, j->len);
+
+  g_free (j->pcm);
+  g_free (j);
+  session_unref (self);   /* release the ref taken in ap_session_push_audio */
+  return G_SOURCE_REMOVE;
+}
+
+void
+ap_session_push_audio (ApSession *self, const guint8 *pcm, gsize len)
+{
+  PcmJob *j;
+
+  if (self->stopping || len == 0 || !self->audio_transport)
+    return;
+
+  /* Hand off to the session's main context so the audio transport's UDP writes
+   * (and its RTP/SYNC sequencing state) never race the GStreamer audio thread. */
+  j = g_new (PcmJob, 1);
+  j->self = self;
+  j->pcm = g_memdup2 (pcm, len);
+  j->len = len;
+  g_atomic_ref_count_inc (&self->refcount);   /* released in push_audio_idle */
+  g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT, push_audio_idle, j, NULL);
+}
+
 /* ---- RTSP helpers ---- */
 static GHashTable *
 ua_headers (void)
@@ -310,6 +354,19 @@ on_record (gpointer u, int status, GHashTable *h, const guint8 *b, gsize l)
   ap_mirror_transport_set_resolution (self->transport, self->width, self->height);
   ap_mirror_transport_connect (self->transport);
 
+  /* Wire the realtime audio channel to the receiver's returned ports. Audio is
+   * additive: a failure here leaves the video mirror running. */
+  if (self->audio_transport && self->audio_data_port)
+    {
+      if (!ap_audio_transport_set_remote (self->audio_transport,
+                                          self->audio_data_port,
+                                          self->audio_control_port))
+        g_debug ("ApSession: audio transport setup failed; continuing video-only");
+      else
+        g_debug ("ApSession: audio streaming (dataPort=%u, controlPort=%u)",
+                 self->audio_data_port, self->audio_control_port);
+    }
+
   self->feedback_id = g_timeout_add (1000, send_feedback, self);
 
   self->state = AP_SESSION_STREAMING;
@@ -326,6 +383,7 @@ on_stream_setup (gpointer u, int status, GHashTable *h, const guint8 *body, gsiz
   ApSession *self = u;
   plist_t d = NULL;
   guint64 data_port = 0;
+  guint64 audio_data_port = 0, audio_control_port = 0;
   GHashTable *rh;
 
   if (self->stopping)
@@ -340,12 +398,29 @@ on_stream_setup (gpointer u, int status, GHashTable *h, const guint8 *body, gsiz
 
   if (ap_plist_from_bin (&d, body, len) == 0 && d)
     {
-      plist_t streams = plist_dict_get_item (d, "streams");
-      if (streams && plist_array_get_size (streams) > 0)
+      plist_t streams = ap_plist_dict_item (d, "streams");
+      guint32 n = ap_plist_array_size (streams);
+
+      /* Match the returned ports by stream type: 96 = audio (data + control),
+       * anything else = the type-110 video data channel. */
+      for (guint32 i = 0; i < n; i++)
         {
-          plist_t s0 = plist_array_get_item (streams, 0);
-          plist_get_uint_val (plist_dict_get_item (s0, "dataPort"), &data_port);
+          plist_t si = ap_plist_array_item (streams, i);
+          guint64 type = 0, dp = 0, cp = 0;
+          ap_plist_dict_get_uint (si, "type", &type);
+          ap_plist_dict_get_uint (si, "dataPort", &dp);
+          ap_plist_dict_get_uint (si, "controlPort", &cp);
+          if (type == 96)
+            {
+              audio_data_port = dp;
+              audio_control_port = cp;
+            }
+          else if (dp)
+            data_port = dp;
         }
+      /* Single-stream replies may omit `type`; fall back to streams[0].dataPort. */
+      if (!data_port && n > 0)
+        ap_plist_dict_get_uint (ap_plist_array_item (streams, 0), "dataPort", &data_port);
       plist_free (d);
     }
   if (!data_port)
@@ -355,6 +430,8 @@ on_stream_setup (gpointer u, int status, GHashTable *h, const guint8 *body, gsiz
     }
 
   self->data_port = (guint16) data_port;
+  self->audio_data_port = (guint16) audio_data_port;
+  self->audio_control_port = (guint16) audio_control_port;
 
   /* The data channel opens once RECORD succeeds. */
   rh = ua_headers ();
@@ -373,9 +450,37 @@ do_stream_setup (ApSession *self)
   size_t bl = 0;
   GHashTable *h;
 
+  /* Video stream (type 110): the H.264 screen mirror over the TCP data channel. */
   ap_plist_dict_add_uint (s, "type", 110);   /* screen */
   ap_plist_dict_add_uint (s, "streamConnectionID", self->scid);
   plist_array_append_item (streams, s);
+
+  /* Realtime audio stream (type 96): 44100 PCM wrapped in the uncompressed-ALAC
+   * frame, ChaCha20-Poly1305 keyed by shk = shared_secret[0:32]. Bind the audio
+   * transport first so its control port can be advertised. */
+  self->audio_transport = ap_audio_transport_new (self->host, self->shared_secret,
+                                                  self->shared_secret_len);
+  if (self->audio_transport)
+    {
+      plist_t a = plist_new_dict ();
+
+      ap_plist_dict_add_uint (a, "type", 96);
+      ap_plist_dict_add_uint (a, "audioFormat", 0x40000);   /* ALAC 44100/16/2 */
+      ap_plist_dict_add_string (a, "audioMode", "default");
+      ap_plist_dict_add_uint (a, "ct", 2);                  /* ALAC */
+      ap_plist_dict_add_uint (a, "spf", 352);
+      ap_plist_dict_add_uint (a, "sr", 44100);
+      ap_plist_dict_add_data (a, "shk", self->shared_secret, 32);
+      ap_plist_dict_add_uint (a, "controlPort",
+                              ap_audio_transport_get_control_port (self->audio_transport));
+      ap_plist_dict_add_uint (a, "latencyMin", 11025);
+      ap_plist_dict_add_uint (a, "latencyMax", 88200);
+      ap_plist_dict_add_bool (a, "isMedia", 1);
+      ap_plist_dict_add_bool (a, "supportsDynamicStreamID", 0);
+      ap_plist_dict_add_uint (a, "streamConnectionID", self->scid);
+      plist_array_append_item (streams, a);
+    }
+
   plist_dict_set_item (root, "streams", streams);
 
   ap_plist_to_bin (&bin, &bl, root);
@@ -673,6 +778,8 @@ session_teardown (ApSession *self)
 {
   if (self->transport)
     ap_mirror_transport_free (self->transport);
+  if (self->audio_transport)
+    ap_audio_transport_free (self->audio_transport);
   if (self->pairing)
     ap_pairing_free (self->pairing);
   if (self->rtsp)

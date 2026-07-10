@@ -20,9 +20,12 @@
 
 struct _ApMediaFactory
 {
-  GObject      parent_instance;
+  GObject     parent_instance;
 
-  GstElement  *pipeline;
+  GstElement *pipeline;
+  /* Realtime audio capture runs in its own pipeline so a capture-source fault
+  * cannot fail the video pipeline's state changes or tear the mirror down. */
+  GstElement  *audio_pipeline;
   ApGstElement video_encoder;
 
   /* Requested output resolution (0 = automatic; capped to the receiver's
@@ -39,7 +42,9 @@ G_DEFINE_TYPE (ApMediaFactory, ap_media_factory, G_TYPE_OBJECT)
 
 enum {
   SIGNAL_CREATE_SOURCE,
+  SIGNAL_CREATE_AUDIO_SOURCE,
   SIGNAL_NEW_FRAME,
+  SIGNAL_NEW_AUDIO_FRAME,
   SIGNAL_END_STREAM,
   NR_SIGNALS,
 };
@@ -67,6 +72,22 @@ on_new_sample (GstAppSink *appsink, gpointer user_data)
     return GST_FLOW_OK;
 
   g_signal_emit (self, signals[SIGNAL_NEW_FRAME], 0, sample);
+  return GST_FLOW_OK;
+}
+
+/* appsink handed us a realtime audio frame: re-emit it for the sink to send on
+ * the AirPlay protocol audio channel. */
+static GstFlowReturn
+on_new_audio_sample (GstAppSink *appsink, gpointer user_data)
+{
+  ApMediaFactory *self = user_data;
+
+  g_autoptr(GstSample) sample = gst_app_sink_pull_sample (appsink);
+
+  if (sample == NULL)
+    return GST_FLOW_OK;
+
+  g_signal_emit (self, signals[SIGNAL_NEW_AUDIO_FRAME], 0, sample);
   return GST_FLOW_OK;
 }
 
@@ -219,6 +240,78 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
   return (GstBin *) g_steal_pointer (&bin);
 }
 
+/* Realtime-audio bin: the desktop audio source (via create-audio-source) ->
+ * 44100 Hz S16LE stereo PCM tapped by an appsink. The session wraps this PCM in
+ * the uncompressed-ALAC frame advertised as audioFormat 0x40000 (ALAC 44100/16/2),
+ * so no audio encoder is needed. Returns NULL when the sink provides no audio
+ * source (video-only). */
+static GstBin *
+ap_media_factory_create_audio_element (ApMediaFactory *self)
+{
+  g_autoptr(GstBin) bin = NULL;
+  g_autoptr(GstCaps) caps = NULL;
+  /* Plain pointer: gst_bin_add() is transfer-full (see the video bin note). */
+  GstElement *source = NULL;
+  GstElement *convert, *resample, *queue, *capsfilter, *appsink;
+  gboolean success = TRUE;
+
+  g_signal_emit (self, signals[SIGNAL_CREATE_AUDIO_SOURCE], 0, &source);
+  if (!source)
+    return NULL;
+
+  bin = GST_BIN (gst_bin_new ("ap-audio-bin"));
+  success &= gst_bin_add (bin, source);
+
+  convert = gst_element_factory_make ("audioconvert", "ap-audioconvert");
+  success &= gst_bin_add (bin, convert);
+
+  resample = gst_element_factory_make ("audioresample", "ap-audioresample");
+  success &= gst_bin_add (bin, resample);
+
+  queue = gst_element_factory_make ("queue", "ap-audio-queue");
+  success &= gst_bin_add (bin, queue);
+
+  capsfilter = gst_element_factory_make ("capsfilter", "ap-audio-capsfilter");
+  /* 44100 Hz to match audioFormat 0x40000 (ALAC 44100/16/2), which is what
+   * every reference AP2 sender advertises; the transport wraps this PCM in the
+   * uncompressed-ALAC frame (no encoder). */
+  caps = gst_caps_new_simple ("audio/x-raw",
+                              "format", G_TYPE_STRING, "S16LE",
+                              "rate", G_TYPE_INT, 44100,
+                              "channels", G_TYPE_INT, 2,
+                              "layout", G_TYPE_STRING, "interleaved",
+                              NULL);
+  g_object_set (capsfilter, "caps", caps, NULL);
+  g_clear_pointer (&caps, gst_caps_unref);
+  success &= gst_bin_add (bin, capsfilter);
+
+  appsink = gst_element_factory_make ("appsink", "ap-audio-appsink");
+  g_object_set (appsink,
+                "emit-signals", FALSE,
+                "sync", FALSE,
+                "max-buffers", (guint) 8,
+                "drop", FALSE,
+                NULL);
+  {
+    GstAppSinkCallbacks cbs = { 0 };
+    cbs.new_sample = on_new_audio_sample;
+    gst_app_sink_set_callbacks (GST_APP_SINK (appsink), &cbs, self, NULL);
+  }
+  success &= gst_bin_add (bin, appsink);
+
+  success &= gst_element_link_many (source, convert, resample, queue,
+                                    capsfilter, appsink, NULL);
+  if (!success)
+    {
+      /* Audio is additive: a build failure disables it rather than aborting the
+       * mirror. Returning NULL leaves the session video-only. */
+      g_warning ("ApMediaFactory: failed to build the audio bin; continuing video-only");
+      return NULL;
+    }
+
+  return (GstBin *) g_steal_pointer (&bin);
+}
+
 gboolean
 ap_media_factory_set_resolution (ApMediaFactory *self,
                                  guint           width,
@@ -289,6 +382,14 @@ ap_media_factory_set_pipeline_state (ApMediaFactory *self, GstState state)
       g_signal_emit (self, signals[SIGNAL_END_STREAM], 0, error);
       return FALSE;
     }
+
+  /* Keep the isolated audio pipeline in lockstep, best-effort: its state-change
+   * failures must never fail the video path, so the result is logged only. */
+  if (self->audio_pipeline &&
+      gst_element_set_state (self->audio_pipeline, state) == GST_STATE_CHANGE_FAILURE)
+    g_warning ("ApMediaFactory: audio pipeline -> %s failed; continuing video-only",
+               gst_element_state_get_name (state));
+
   return TRUE;
 }
 
@@ -329,10 +430,29 @@ ap_media_factory_gst_bus_message_cb (GstBus *bus, GstMessage *msg, ApMediaFactor
   return TRUE;
 }
 
+/* Audio-pipeline bus: a fault here disables audio only — the video pipeline is a
+ * separate GstElement and is left untouched, so the mirror keeps running. */
+static gboolean
+ap_media_factory_audio_bus_message_cb (GstBus *bus, GstMessage *msg, ApMediaFactory *self)
+{
+  if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
+    {
+      g_autoptr(GError) error = NULL;
+      g_autofree gchar *debug_info = NULL;
+      gst_message_parse_error (msg, &error, &debug_info);
+      g_warning ("ApMediaFactory: audio pipeline error (video continues): %s (%s)",
+                 error ? error->message : "?", debug_info ? debug_info : "");
+      if (self->audio_pipeline)
+        gst_element_set_state (self->audio_pipeline, GST_STATE_NULL);
+    }
+  return TRUE;
+}
+
 gboolean
 ap_media_factory_create_pipeline (ApMediaFactory *self)
 {
   g_autoptr(GstBin) video_bin = NULL;
+  g_autoptr(GstBin) audio_bin = NULL;
   GstBus *bus;
 
   self->pipeline = gst_pipeline_new ("ap-pipeline");
@@ -351,6 +471,25 @@ ap_media_factory_create_pipeline (ApMediaFactory *self)
                     G_CALLBACK (ap_media_factory_gst_bus_message_cb), self);
   gst_object_unref (bus);
 
+  /* Optional realtime audio, built only when the sink provides a desktop audio
+   * source (create-audio-source). It runs in its OWN pipeline with its own bus
+   * so a capture-source fault (missing monitor, caps failure) cannot fail the
+   * video pipeline's state changes or tear the mirror down — audio is additive. */
+  audio_bin = ap_media_factory_create_audio_element (self);
+  if (audio_bin != NULL)
+    {
+      GstBus *audio_bus;
+
+      self->audio_pipeline = gst_pipeline_new ("ap-audio-pipeline");
+      gst_bin_add (GST_BIN (self->audio_pipeline), GST_ELEMENT (g_steal_pointer (&audio_bin)));
+
+      audio_bus = gst_element_get_bus (self->audio_pipeline);
+      gst_bus_add_signal_watch (audio_bus);
+      g_signal_connect (G_OBJECT (audio_bus), "message",
+                        G_CALLBACK (ap_media_factory_audio_bus_message_cb), self);
+      gst_object_unref (audio_bus);
+    }
+
   return ap_media_factory_set_pipeline_state (self, GST_STATE_READY);
 }
 
@@ -363,12 +502,19 @@ ap_gst_element_present (ApGstElement element)
 }
 
 gboolean
-ap_media_factory_lookup_encoders (ApMediaFactory *self, GStrv *missing_video)
+ap_media_factory_lookup_encoders (ApMediaFactory *self,
+                                  GStrv          *missing_video,
+                                  GStrv          *missing_audio)
 {
   const ApGstElement order[] = {
     AP_ELEMENT_VAH264, AP_ELEMENT_VAAPIH264,
     AP_ELEMENT_X264, AP_ELEMENT_OPENH264,
   };
+
+  /* Audio is sent as PCM, whose GStreamer elements (audioconvert/resample/
+   * appsink) are always present, so nothing is ever missing for audio. */
+  if (missing_audio)
+    *missing_audio = NULL;
 
   for (guint i = 0; i < G_N_ELEMENTS (order); i++)
     {
@@ -430,6 +576,17 @@ ap_media_factory_finalize (GObject *object)
       self->pipeline = NULL;
     }
 
+  if (GST_IS_ELEMENT (self->audio_pipeline))
+    {
+      GstBus *bus = gst_element_get_bus (self->audio_pipeline);
+      gst_bus_remove_signal_watch (bus);
+      gst_object_unref (bus);
+
+      gst_element_set_state (self->audio_pipeline, GST_STATE_NULL);
+      gst_object_unref (self->audio_pipeline);
+      self->audio_pipeline = NULL;
+    }
+
   G_OBJECT_CLASS (ap_media_factory_parent_class)->finalize (object);
 }
 
@@ -451,9 +608,20 @@ ap_media_factory_class_init (ApMediaFactoryClass *klass)
                   0, g_signal_accumulator_first_wins, NULL, NULL,
                   GST_TYPE_ELEMENT, 0);
 
+  signals[SIGNAL_CREATE_AUDIO_SOURCE] =
+    g_signal_new ("create-audio-source", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
+                  0, g_signal_accumulator_first_wins, NULL, NULL,
+                  GST_TYPE_ELEMENT, 0);
+
   /* Carries a GstSample (encoded H.264 access unit + caps). */
   signals[SIGNAL_NEW_FRAME] =
     g_signal_new ("new-frame", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 1, GST_TYPE_SAMPLE);
+
+  /* Carries a GstSample (a realtime audio frame + caps). */
+  signals[SIGNAL_NEW_AUDIO_FRAME] =
+    g_signal_new ("new-audio-frame", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
                   0, NULL, NULL, NULL,
                   G_TYPE_NONE, 1, GST_TYPE_SAMPLE);
 
