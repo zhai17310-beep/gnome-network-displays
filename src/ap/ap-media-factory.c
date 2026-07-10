@@ -95,6 +95,9 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
   success &= gst_bin_add (bin, source);
 
   scale = gst_element_factory_make ("videoscale", "ap-scale");
+  /* Preserve aspect ratio (letterbox) rather than stretch when the source
+   * aspect changes, e.g. after a monitor rotation. */
+  g_object_set (scale, "add-borders", TRUE, NULL);
   success &= gst_bin_add (bin, scale);
 
   {
@@ -103,10 +106,16 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
     gint framerate = self->requested_framerate > 0.0 ?
                      (gint) (self->requested_framerate + 0.5) : 30;
 
+    /* Pin square pixels: with the size fixed but the pixel-aspect-ratio
+     * left open, videoscale satisfies an aspect mismatch (e.g. a portrait
+     * phone panel into a 16:9 stream) by going anamorphic instead of adding
+     * the borders requested above — and receivers assume square pixels, so
+     * the picture arrives stretched. */
     caps = gst_caps_new_simple ("video/x-raw",
                                 "framerate", GST_TYPE_FRACTION, framerate, 1,
                                 "width", G_TYPE_INT, width,
                                 "height", G_TYPE_INT, height,
+                                "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                                 NULL);
   }
   sinkfilter = gst_element_factory_make ("capsfilter", "ap-sinkfilter");
@@ -241,10 +250,12 @@ ap_media_factory_set_resolution (ApMediaFactory *self,
       return FALSE;
     }
 
+  /* Square pixels, so an aspect mismatch is padded, not stretched. */
   caps = gst_caps_new_simple ("video/x-raw",
                               "framerate", GST_TYPE_FRACTION, caps_framerate, 1,
                               "width", G_TYPE_INT, caps_width,
                               "height", G_TYPE_INT, caps_height,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
   g_object_set (sinkfilter, "caps", caps, NULL);
 

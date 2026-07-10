@@ -148,13 +148,22 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   scale = gst_element_factory_make ("videoscale", "wfd-scale");
   g_object_set (scale,
                 "qos", TRUE,
+                /* Preserve aspect ratio (letterbox) rather than stretch when the
+                 * source aspect changes, e.g. after a monitor rotation. */
+                "add-borders", TRUE,
                 NULL);
   success &= gst_bin_add (bin, scale);
 
+  /* Pin square pixels: with the size fixed but the pixel-aspect-ratio left
+   * open, videoscale satisfies an aspect mismatch (e.g. a portrait phone
+   * panel into a 16:9 stream) by going anamorphic instead of adding the
+   * borders requested above — and receivers assume square pixels, so the
+   * picture arrives stretched. */
   caps = gst_caps_new_simple ("video/x-raw",
                               "framerate", GST_TYPE_FRACTION, 30, 1,
                               "width", G_TYPE_INT, 1920,
                               "height", G_TYPE_INT, 1080,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
@@ -610,10 +619,13 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_clear_pointer (&caps, gst_caps_unref);
     }
 
+  /* Square pixels, so an aspect mismatch is padded, not stretched (see
+   * wfd_media_factory_create_video_element). */
   caps = gst_caps_new_simple ("video/x-raw",
                               "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
                               "width", G_TYPE_INT, resolution->width,
                               "height", G_TYPE_INT, resolution->height,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");

@@ -455,10 +455,12 @@ wfd_server_set_resolution (WfdServer *self,
     framerate = 30;
   gop_size = framerate;
 
+  /* Square pixels, as the initial caps: pad an aspect change, not stretch. */
   caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, framerate, 1,
-                              "width",     G_TYPE_INT,        width,
-                              "height",    G_TYPE_INT,        height,
+                              "framerate",          GST_TYPE_FRACTION, framerate, 1,
+                              "width",              G_TYPE_INT,        width,
+                              "height",             G_TYPE_INT,        height,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
   g_object_set (sinkfilter, "caps", caps, NULL);
 
