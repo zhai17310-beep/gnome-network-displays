@@ -51,6 +51,14 @@ gboolean nd_config_get_wfd_mice_enabled (NdConfig *config);
 gboolean nd_config_get_cc_enabled (NdConfig *config);
 
 /**
+ * nd_config_get_ap_enabled:
+ * @config: An NdConfig instance
+ *
+ * Returns: Whether AirPlay protocol discovery is enabled.
+ */
+gboolean nd_config_get_ap_enabled (NdConfig *config);
+
+/**
  * nd_config_set_wfd_p2p_enabled:
  * @config: An NdConfig instance
  * @enabled: Whether to enable WiFi Display P2P
@@ -78,6 +86,16 @@ void nd_config_set_wfd_mice_enabled (NdConfig *config,
  * Sets whether Chromecast discovery is enabled and saves to user config.
  */
 void nd_config_set_cc_enabled (NdConfig *config,
+                               gboolean  enabled);
+
+/**
+ * nd_config_set_ap_enabled:
+ * @config: An NdConfig instance
+ * @enabled: Whether to enable AirPlay protocol
+ *
+ * Sets whether AirPlay protocol discovery is enabled and saves to user config.
+ */
+void nd_config_set_ap_enabled (NdConfig *config,
                                gboolean  enabled);
 
 G_END_DECLS

@@ -29,11 +29,13 @@ struct _NdManager
 #ifdef HAVE_AVAHI
   NdCCProvider      *cc_provider;
   NdWFDMiceProvider *mice_provider;
+  NdApProvider      *ap_provider;
 #endif
 
   gboolean                             wfd_p2p_enabled;
   gboolean                             wfd_mice_enabled;
   gboolean                             cc_enabled;
+  gboolean                             ap_enabled;
   gboolean                             discovering;
 
   GDBusConnection                     *bus;
@@ -1063,6 +1065,21 @@ mice_provider_stop_browsing (gpointer p)
 {
   nd_wfd_mice_provider_stop_browsing (p);
 }
+static gboolean
+ap_provider_is_browsing (gpointer p)
+{
+  return nd_ap_provider_is_browsing (p);
+}
+static gboolean
+ap_provider_browse (gpointer p, GError **e)
+{
+  return nd_ap_provider_browse (p, e);
+}
+static void
+ap_provider_stop_browsing (gpointer p)
+{
+  nd_ap_provider_stop_browsing (p);
+}
 
 /* Shared enable/disable sequence for the Avahi-based providers */
 static void
@@ -1133,6 +1150,33 @@ on_cc_enabled_changed (NdDBusManager *proxy,
       nd_nm_device_registry_set_cc_enabled (manager->nm_device_registry, enabled);
       g_debug ("NdManager: %s Chromecast (systemd-resolved) provider", enabled ? "Enabled" : "Disabled");
     }
+#endif
+
+  nd_manager_resync_displays (manager);
+}
+
+static void
+on_ap_enabled_changed (NdDBusManager *proxy,
+                       GParamSpec    *pspec,
+                       NdManager     *manager)
+{
+  gboolean enabled = nd_dbus_manager_get_ap_enabled (proxy);
+
+  if (manager->ap_enabled == enabled)
+    return;
+
+  manager->ap_enabled = enabled;
+
+  /* Save to user config */
+  if (manager->config)
+    nd_config_set_ap_enabled (manager->config, enabled);
+
+#ifdef HAVE_AVAHI
+  nd_manager_set_avahi_provider_enabled (manager, manager->ap_provider, enabled,
+                                         ap_provider_is_browsing,
+                                         ap_provider_browse,
+                                         ap_provider_stop_browsing,
+                                         "AirPlay");
 #endif
 
   nd_manager_resync_displays (manager);
@@ -1333,6 +1377,7 @@ on_bus_acquired (GDBusConnection *connection,
            manager->wfd_mice_enabled ? "enabled" : "disabled",
            manager->cc_enabled ? "enabled" : "disabled");
   nd_dbus_manager_set_cc_enabled (manager_proxy, manager->cc_enabled);
+  nd_dbus_manager_set_ap_enabled (manager_proxy, manager->ap_enabled);
   nd_dbus_manager_set_wfd_mice_enabled (manager_proxy, manager->wfd_mice_enabled);
   nd_dbus_manager_set_wfd_p2p_enabled (manager_proxy, manager->wfd_p2p_enabled);
 
@@ -1342,6 +1387,11 @@ on_bus_acquired (GDBusConnection *connection,
   g_signal_connect (manager_proxy,
                     "notify::cc-enabled",
                     G_CALLBACK (on_cc_enabled_changed),
+                    manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::ap-enabled",
+                    G_CALLBACK (on_ap_enabled_changed),
                     manager);
 
   g_signal_connect (manager_proxy,
@@ -1475,6 +1525,7 @@ nd_manager_init (NdManager *manager)
   manager->wfd_p2p_enabled = TRUE;
   manager->wfd_mice_enabled = TRUE;
   manager->cc_enabled = TRUE;
+  manager->ap_enabled = TRUE;
 
   /* Discovery disabled by default - client enables when opened */
   manager->discovering = FALSE;
@@ -1580,12 +1631,14 @@ nd_manager_set_nm_device_registry (NdManager          *manager,
 void
 nd_manager_set_avahi_providers (NdManager         *manager,
                                 NdCCProvider      *cc_provider,
-                                NdWFDMiceProvider *mice_provider)
+                                NdWFDMiceProvider *mice_provider,
+                                NdApProvider      *ap_provider)
 {
   g_return_if_fail (ND_IS_MANAGER (manager));
 
-  manager->cc_provider = cc_provider;      /* weak reference */
-  manager->mice_provider = mice_provider;  /* weak reference */
+  manager->cc_provider = cc_provider;            /* weak reference */
+  manager->mice_provider = mice_provider;        /* weak reference */
+  manager->ap_provider = ap_provider;  /* weak reference */
 
   /* Note: enabled states are NOT set here - they come from config via
    * nd_manager_set_config() which is called before this function.
@@ -1610,9 +1663,11 @@ nd_manager_set_config (NdManager *manager,
   manager->wfd_p2p_enabled = nd_config_get_wfd_p2p_enabled (config);
   manager->wfd_mice_enabled = nd_config_get_wfd_mice_enabled (config);
   manager->cc_enabled = nd_config_get_cc_enabled (config);
+  manager->ap_enabled = nd_config_get_ap_enabled (config);
 
-  g_debug ("NdManager: Loaded config - WfdP2p=%s, WfdMice=%s, Cc=%s",
+  g_debug ("NdManager: Loaded config - WfdP2p=%s, WfdMice=%s, Cc=%s, Ap=%s",
            manager->wfd_p2p_enabled ? "enabled" : "disabled",
            manager->wfd_mice_enabled ? "enabled" : "disabled",
-           manager->cc_enabled ? "enabled" : "disabled");
+           manager->cc_enabled ? "enabled" : "disabled",
+           manager->ap_enabled ? "enabled" : "disabled");
 }

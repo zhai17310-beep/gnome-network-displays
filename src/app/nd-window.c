@@ -40,6 +40,7 @@
 #include "nd-ap-sink.h"
 #include "nd-meta-sink.h"
 #include "nd-display-store.h"
+#include "daemon/nd-config.h"
 #include "nd-wol.h"
 
 /* ------------------------------------------------------------
@@ -118,6 +119,7 @@ struct _NdWindow
 
   /* Persistent per-display settings (resolution, preferred protocol, WoL MAC) */
   NdDisplayStore *display_store;
+  NdConfig       *config;   /* persisted protocol toggles (shared with the daemon) */
 
   /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
   GPtrArray *offline_rows;
@@ -221,6 +223,8 @@ on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->cc_enabled = enabled;
+  if (self->config)
+    nd_config_set_cc_enabled (self->config, enabled);
 
   if (enabled && self->cc_provider == NULL && self->avahi_client != NULL)
     {
@@ -252,6 +256,8 @@ on_ap_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->ap_enabled = enabled;
+  if (self->config)
+    nd_config_set_ap_enabled (self->config, enabled);
 
   if (enabled && self->ap_provider == NULL && self->avahi_client != NULL)
     {
@@ -283,6 +289,8 @@ on_mice_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->wfd_mice_enabled = enabled;
+  if (self->config)
+    nd_config_set_wfd_mice_enabled (self->config, enabled);
 
   if (enabled && self->mice_provider == NULL && self->avahi_client != NULL)
     {
@@ -316,6 +324,8 @@ on_cc_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *s
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->cc_enabled = enabled;
+  if (self->config)
+    nd_config_set_cc_enabled (self->config, enabled);
 
   if (self->nm_device_registry != NULL)
     nd_nm_device_registry_set_cc_enabled (self->nm_device_registry, enabled);
@@ -332,6 +342,8 @@ on_mice_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch 
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->wfd_mice_enabled = enabled;
+  if (self->config)
+    nd_config_set_wfd_mice_enabled (self->config, enabled);
 
   if (self->nm_device_registry != NULL)
     nd_nm_device_registry_set_wfd_mice_enabled (self->nm_device_registry, enabled);
@@ -349,6 +361,8 @@ on_wfd_p2p_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch 
   gboolean enabled = gtk_switch_get_active (sw);
 
   self->wfd_p2p_enabled = enabled;
+  if (self->config)
+    nd_config_set_wfd_p2p_enabled (self->config, enabled);
 
   if (self->nm_device_registry != NULL)
     nd_nm_device_registry_set_wfd_p2p_enabled (self->nm_device_registry, enabled);
@@ -455,11 +469,25 @@ sink_create_source_cb (NdWindow *self, NdSink *sink)
 
   if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL)
     {
-      /* Initial caps for virtual display */
+      /* Start the virtual display at the resolution selected for the streaming
+       * display (falling back to 1080p@30), so a >1080p choice is captured
+       * natively rather than upscaled from 1080p. */
+      guint vw = 1920, vh = 1080;
+      gint vfps = 30;
+
+      if (self->streaming_entry && self->streaming_entry->width > 0 &&
+          self->streaming_entry->height > 0)
+        {
+          vw = self->streaming_entry->width;
+          vh = self->streaming_entry->height;
+          if (self->streaming_entry->frequency > 0.0)
+            vfps = (gint) (self->streaming_entry->frequency + 0.5);
+        }
+
       caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, 30, 1,
-                                  "width", G_TYPE_INT, 1920,
-                                  "height", G_TYPE_INT, 1080,
+                                  "max-framerate", GST_TYPE_FRACTION, vfps, 1,
+                                  "width", G_TYPE_INT, (gint) vw,
+                                  "height", G_TYPE_INT, (gint) vh,
                                   NULL);
       filter = gst_element_factory_make ("capsfilter", "srcfilter");
       gst_bin_add (bin, filter);
@@ -1470,6 +1498,20 @@ nd_window_resync_sinks (NdWindow *self)
           NdSinkEntry *entry = create_sink_entry (self, sink);
           g_hash_table_insert (self->sink_entries, g_strdup (uuid), entry);
         }
+      else
+        {
+          /* Existing row: refresh its title/subtitle and rebuild the
+           * resolution/protocol menu. A newly-discovered protocol for the same
+           * device merges into the existing meta-sink (same UUID), so the
+           * per-display "Protocol" section must be re-evaluated here or it never
+           * appears (mirrors the split client, which rebuilds on every update). */
+          NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, uuid);
+          if (entry)
+            {
+              update_sink_row (self, entry);
+              update_resolution_menu (self, entry);
+            }
+        }
     }
 
   sync_offline_displays (self);
@@ -1589,6 +1631,7 @@ gnome_nd_window_finalize (GObject *obj)
   g_clear_pointer (&self->sink_entries, g_hash_table_unref);
   g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
   g_clear_object (&self->display_store);
+  g_clear_object (&self->config);
 
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
@@ -1645,6 +1688,23 @@ gnome_nd_window_class_init (NdWindowClass *klass)
 }
 
 static void
+on_about_action_activated (GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  AdwDialog *about = adw_about_dialog_new ();
+
+  adw_about_dialog_set_application_name (ADW_ABOUT_DIALOG (about), _("Network Displays"));
+  adw_about_dialog_set_application_icon (ADW_ABOUT_DIALOG (about), "org.gnome.NetworkDisplays");
+  adw_about_dialog_set_developer_name (ADW_ABOUT_DIALOG (about), _("The GNOME Project"));
+  adw_about_dialog_set_license_type (ADW_ABOUT_DIALOG (about), GTK_LICENSE_GPL_3_0);
+  adw_about_dialog_set_website (ADW_ABOUT_DIALOG (about),
+                                "https://gitlab.gnome.org/GNOME/gnome-network-displays");
+  adw_about_dialog_set_issue_url (ADW_ABOUT_DIALOG (about),
+                                  "https://gitlab.gnome.org/GNOME/gnome-network-displays/-/work_items");
+  adw_dialog_present (about, GTK_WIDGET (self));
+}
+
+static void
 gnome_nd_window_init (NdWindow *self)
 {
   g_autoptr(GError) error = NULL;
@@ -1665,6 +1725,15 @@ gnome_nd_window_init (NdWindow *self)
   /* Remembered per-display settings (resolution, preferred protocol, WoL). */
   self->display_store = nd_display_store_new ();
   self->offline_rows = g_ptr_array_new ();
+
+  /* Persisted protocol toggles (same config.ini the daemon uses). Reflect them
+   * in the switches now, before the initial state is read and before the toggle
+   * handlers are connected, so a value change here does not fire a handler. */
+  self->config = nd_config_new ();
+  gtk_switch_set_active (self->wfd_p2p_enabled_switch, nd_config_get_wfd_p2p_enabled (self->config));
+  gtk_switch_set_active (self->wfd_mice_enabled_switch, nd_config_get_wfd_mice_enabled (self->config));
+  gtk_switch_set_active (self->cc_enabled_switch, nd_config_get_cc_enabled (self->config));
+  gtk_switch_set_active (self->ap_enabled_switch, nd_config_get_ap_enabled (self->config));
 
   /* Set initial protocol states from switches */
   self->cc_enabled = gtk_switch_get_active (self->cc_enabled_switch);
@@ -1692,8 +1761,14 @@ gnome_nd_window_init (NdWindow *self)
                            self,
                            0);
 
-  /* Create NM device registry (handles WFD P2P and systemd-resolved providers) */
+  /* Create NM device registry (handles WFD P2P and systemd-resolved providers).
+   * The registry enables every protocol by default; sync it to the stored
+   * configuration before any adapter is seen, so a protocol disabled in the
+   * config never has a provider created (and thus never starts discovery). */
   self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
+  nd_nm_device_registry_set_wfd_p2p_enabled (self->nm_device_registry, self->wfd_p2p_enabled);
+  nd_nm_device_registry_set_wfd_mice_enabled (self->nm_device_registry, self->wfd_mice_enabled);
+  nd_nm_device_registry_set_cc_enabled (self->nm_device_registry, self->cc_enabled);
 
   /* Update page when adapter availability changes */
   g_signal_connect_object (self->nm_device_registry,
@@ -1723,6 +1798,12 @@ gnome_nd_window_init (NdWindow *self)
   g_signal_connect (proto_action, "activate", G_CALLBACK (on_protocol_action_activated), self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
   g_object_unref (proto_action);
+
+  /* About dialog action (invoked from the main menu). */
+  GSimpleAction *about_action = g_simple_action_new ("about", NULL);
+  g_signal_connect (about_action, "activate", G_CALLBACK (on_about_action_activated), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (about_action));
+  g_object_unref (about_action);
 
   /* Connect protocol switch handlers */
 #ifdef HAVE_AVAHI

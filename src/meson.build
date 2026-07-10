@@ -168,6 +168,7 @@ gnome_nd_client_deps += gnome_nd_common_deps
 gnome_nd_app_sources = [
   'app/main.c',
   'app/nd-window.c',
+  'daemon/nd-config.c',
 ]
 
 gnome_nd_app_sources += gnome.compile_resources(

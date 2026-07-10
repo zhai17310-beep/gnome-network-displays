@@ -104,9 +104,22 @@
                             </child>
                             <child>
                               <object class="GtkSwitch" id="ap_enabled_switch">
-                                <property name="active">False</property>
+                                <property name="active">True</property>
                               </object>
                             </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkSeparator"/>
+                        </child>
+                        <child>
+                          <object class="GtkButton">
+                            <property name="label" translatable="yes">_About Network Displays</property>
+                            <property name="use-underline">True</property>
+                            <property name="action-name">win.about</property>
+                            <style>
+                              <class name="flat"/>
+                            </style>
                           </object>
                         </child>
                       </object>

@@ -33,6 +33,7 @@
 #include <avahi-gobject/ga-service-browser.h>
 #include "nd-wfd-mice-provider.h"
 #include "nd-cc-provider.h"
+#include "nd-ap-provider.h"
 #endif
 
 struct _NdDaemon
@@ -44,6 +45,7 @@ struct _NdDaemon
   GaClient           *avahi_client;
   NdCCProvider       *cc_provider;
   NdWFDMiceProvider  *mice_provider;
+  NdApProvider       *ap_provider;
 #endif
   NdNMDeviceRegistry *nm_device_registry;
   NdMetaProvider     *meta_provider;
@@ -98,6 +100,7 @@ nd_daemon_constructed (GObject *obj)
     /* Create providers - they will be used when protocols are enabled */
     self->mice_provider = nd_wfd_mice_provider_new (self->avahi_client);
     self->cc_provider = nd_cc_provider_new (self->avahi_client);
+    self->ap_provider = nd_ap_provider_new (self->avahi_client);
 
     /* Only start browsing and add to meta_provider for protocols that are enabled in config */
     if (nd_config_get_wfd_mice_enabled (self->config))
@@ -122,10 +125,22 @@ nd_daemon_constructed (GObject *obj)
           nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
       }
 
+    if (nd_config_get_ap_enabled (self->config))
+      {
+        if (!nd_ap_provider_browse (self->ap_provider, &error))
+          {
+            g_warning ("NdDaemon: Avahi AirPlay provider failed to browse: %s", error->message);
+            g_clear_error (&error);
+          }
+        else
+          nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (self->ap_provider));
+      }
+
     g_debug ("NdDaemon: Got avahi browser");
   }
 
-  nd_manager_set_avahi_providers (self->manager, self->cc_provider, self->mice_provider);
+  nd_manager_set_avahi_providers (self->manager, self->cc_provider, self->mice_provider,
+                                  self->ap_provider);
 #endif
 }
 
@@ -138,6 +153,7 @@ nd_daemon_finalize (GObject *obj)
 #ifdef HAVE_AVAHI
   g_clear_object (&self->cc_provider);
   g_clear_object (&self->mice_provider);
+  g_clear_object (&self->ap_provider);
   g_clear_object (&self->avahi_client);
 #endif
   g_clear_object (&self->meta_provider);

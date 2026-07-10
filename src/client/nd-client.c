@@ -137,6 +137,7 @@ struct _NdClient
   AdwApplicationWindow parent_instance;
 
   /* Main UI stack for different states */
+  AdwToastOverlay     *toast_overlay;
   AdwViewStack        *main_stack;
   AdwSpinner          *find_spinner;
 
@@ -146,6 +147,7 @@ struct _NdClient
 
   /* Protocol enable switches (rows in the preferences dialog, built in C) */
   AdwSwitchRow   *cc_enabled_switch;
+  AdwSwitchRow   *ap_enabled_switch;
   AdwSwitchRow   *wfd_p2p_enabled_switch;
   AdwSwitchRow   *wfd_mice_enabled_switch;
   AdwDialog      *preferences_dialog;
@@ -203,13 +205,14 @@ update_visible_page (NdClient *self)
 
   /* Check if any protocol is enabled */
   gboolean cc_enabled = nd_dbus_manager_get_cc_enabled (self->manager);
+  gboolean ap_enabled = nd_dbus_manager_get_ap_enabled (self->manager);
   gboolean wfd_p2p_enabled = nd_dbus_manager_get_wfd_p2p_enabled (self->manager);
   gboolean wfd_mice_enabled = nd_dbus_manager_get_wfd_mice_enabled (self->manager);
 
-  if (!cc_enabled && !wfd_p2p_enabled && !wfd_mice_enabled)
+  if (!cc_enabled && !ap_enabled && !wfd_p2p_enabled && !wfd_mice_enabled)
     {
-      g_debug ("NdClient: Switching to page 'no-protocols' (cc=%d, p2p=%d, mice=%d)",
-               cc_enabled, wfd_p2p_enabled, wfd_mice_enabled);
+      g_debug ("NdClient: Switching to page 'no-protocols' (cc=%d, airplay=%d, p2p=%d, mice=%d)",
+               cc_enabled, ap_enabled, wfd_p2p_enabled, wfd_mice_enabled);
       adw_view_stack_set_visible_child_name (self->main_stack, "no-protocols");
       gtk_widget_set_visible (GTK_WIDGET (self->find_spinner), FALSE);
       return;
@@ -252,6 +255,31 @@ clear_display_rows (NdClient *self)
   g_hash_table_remove_all (self->displays);
 }
 
+/* True while a connection is being set up or is live: the row should show the
+ * stop control and must not be re-activatable (else a second activation issues a
+ * duplicate StartStream). Mirrors the monolith's is_busy. */
+static gboolean
+nd_display_state_is_active (guint state)
+{
+  return state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR);
+}
+
+/* Transient in-window notification. Takes ownership of @message. */
+static void
+nd_client_show_toast (NdClient *self, gchar *message)
+{
+  g_autofree gchar *owned = message;
+  AdwToast *toast;
+
+  if (!self->toast_overlay)
+    return;
+
+  /* Plain text: messages carry display names. */
+  toast = adw_toast_new (owned);
+  adw_toast_set_use_markup (toast, FALSE);
+  adw_toast_overlay_add_toast (self->toast_overlay, toast);
+}
+
 /* ------------------------------------------------------------
  * Update suffix stack (idle vs streaming)
  * ------------------------------------------------------------ */
@@ -261,10 +289,12 @@ update_suffix_for_state (NdDisplayEntry *entry)
   if (!entry->suffix_stack || !entry->info)
     return;
 
-  if (entry->info->state & ND_SINK_STATE_STREAMING)
-    gtk_stack_set_visible_child_name (entry->suffix_stack, "streaming");
-  else
-    gtk_stack_set_visible_child_name (entry->suffix_stack, "idle");
+  /* Show the stop control while streaming AND during connection setup
+   * (WAIT_P2P/WAIT_SOCKET/WAIT_STREAMING/ENSURE_FIREWALL), so the user can
+   * abort a connect. */
+  gtk_stack_set_visible_child_name (entry->suffix_stack,
+                                    nd_display_state_is_active (entry->info->state) ?
+                                    "streaming" : "idle");
 }
 
 /* ------------------------------------------------------------
@@ -327,8 +357,9 @@ render_display_from_entry (NdClient *self, NdDisplayEntry *entry)
   /* Update suffix stack (idle vs streaming) */
   update_suffix_for_state (entry);
 
-  /* Disable row activation while streaming */
-  gboolean activatable = !(entry->info->state & ND_SINK_STATE_STREAMING);
+  /* Disable row activation while connecting or streaming (prevents a duplicate
+   * StartStream on re-activation). */
+  gboolean activatable = !nd_display_state_is_active (entry->info->state);
   gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), activatable);
 
   g_debug ("NdClient: render_display_from_entry → %s, state=%s",
@@ -566,6 +597,9 @@ on_resolution_action_activated (GSimpleAction *action,
                                                   self->cancellable,
                                                   on_set_resolution_finished,
                                                   ctx);
+
+      nd_client_show_toast (self,
+                            g_strdup (_("Resolution updated; it may take full effect after reconnecting")));
     }
 }
 
@@ -664,18 +698,20 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
   if (!entry || !entry->info)
     return;
 
-  /* If streaming → StopStream instead of StartStream */
-  if (entry->info->state == ND_SINK_STATE_STREAMING &&
-      entry->stream_unit_name && *entry->stream_unit_name)
+  /* Busy (connecting or streaming): stop it if we have the unit name, otherwise
+   * ignore the activation — never issue a second StartStream. */
+  if (nd_display_state_is_active (entry->info->state))
     {
-      g_debug ("NdClient: Row activated for streaming sink %s → async StopStream",
-               uuid);
-
-      nd_dbus_manager_call_stop_stream (self->manager,
-                                        entry->stream_unit_name,
-                                        NULL,
-                                        on_stop_stream_finished,
-                                        nd_display_entry_ref (entry));
+      if (entry->stream_unit_name && *entry->stream_unit_name)
+        {
+          g_debug ("NdClient: Row activated for busy sink %s → async StopStream",
+                   uuid);
+          nd_dbus_manager_call_stop_stream (self->manager,
+                                            entry->stream_unit_name,
+                                            NULL,
+                                            on_stop_stream_finished,
+                                            nd_display_entry_ref (entry));
+        }
       return;
     }
 
@@ -912,7 +948,7 @@ create_display_entry (NdClient *self, DisplayInfo *info)
 static void
 on_wake_button_clicked (GtkButton *button, gpointer user_data)
 {
-  G_GNUC_UNUSED NdClient *self = ND_CLIENT (user_data);
+  NdClient *self = ND_CLIENT (user_data);
   const gchar *mac = g_object_get_data (G_OBJECT (button), "nd-wol-mac");
 
   g_autoptr(GError) error = NULL;
@@ -921,10 +957,17 @@ on_wake_button_clicked (GtkButton *button, gpointer user_data)
     return;
 
   if (nd_wol_wake (mac, &error))
-    g_debug ("NdClient: Sent a Wake-on-LAN request to %s", mac);
+    {
+      g_debug ("NdClient: Sent a Wake-on-LAN request to %s", mac);
+      nd_client_show_toast (self, g_strdup (_("Sent a wake-up request")));
+    }
   else
-    g_warning ("NdClient: Could not wake the display (%s): %s", mac,
-               error ? error->message : "unknown error");
+    {
+      g_warning ("NdClient: Could not wake the display (%s): %s", mac,
+                 error ? error->message : "unknown error");
+      nd_client_show_toast (self, g_strdup_printf (_("Could not wake the display: %s"),
+                                                   error ? error->message : _("unknown error")));
+    }
 }
 
 /* Show a dimmed row with a Wake button for each remembered display that has a
@@ -1059,6 +1102,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_hash_table_add (seen_uuids, g_strdup (uuid));
 
       NdDisplayEntry *entry = g_hash_table_lookup (self->displays, uuid);
+      guint32 old_state = (entry && entry->info) ? entry->info->state : ND_SINK_STATE_DISCONNECTED;
 
       if (!entry)
         {
@@ -1093,12 +1137,15 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
           entry->info->state = state;
           entry->info->protocol = protocol;
 
-          /* Update stream unit name if provided (for live sinks) */
+          /* Update stream unit name if provided (for live sinks); a display
+           * no longer connecting or streaming has none. */
           if (stream_unit_name && *stream_unit_name)
             {
               g_clear_pointer (&entry->stream_unit_name, g_free);
               entry->stream_unit_name = g_strdup (stream_unit_name);
             }
+          else if (!nd_display_state_is_active (state))
+            g_clear_pointer (&entry->stream_unit_name, g_free);
 
           g_debug ("NdClient: Updated display %s, state=%s",
                    uuid, nd_pretty_state_name (state));
@@ -1131,6 +1178,17 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
             g_array_append_val (entry->info->protocols_available, p);
         }
       entry->info->preferred_protocol = preferred_protocol;
+
+      /* Surface a generic streaming failure via a toast. Missing-codec and
+       * firewall-zone errors already show inline in the row subtitle, so only
+       * toast a fresh transition into ERROR that has no such specific diagnostic. */
+      if ((state & ND_SINK_STATE_ERROR) && !(old_state & ND_SINK_STATE_ERROR) &&
+          !entry->info->missing_video_codecs && !entry->info->missing_audio_codecs &&
+          !entry->info->missing_muxer_codecs && !entry->info->missing_firewall_zone)
+        nd_client_show_toast (self,
+                              g_strdup_printf (_("Streaming to “%s” failed"),
+                                               (entry->info->display_name && *entry->info->display_name) ?
+                                               entry->info->display_name : _("the display")));
 
       /* Learn the MAC (for Wake-on-LAN) whenever a display is present with a new
        * or changed IP; being in the Displays table means it is online now. */
@@ -1223,6 +1281,12 @@ on_manager_properties_changed (GDBusProxy *proxy,
       g_variant_unref (v);
       need_page_update = TRUE;
     }
+  if ((v = g_variant_lookup_value (changed_properties, "ApEnabled", NULL)))
+    {
+      adw_switch_row_set_active (self->ap_enabled_switch, g_variant_get_boolean (v));
+      g_variant_unref (v);
+      need_page_update = TRUE;
+    }
   if ((v = g_variant_lookup_value (changed_properties, "WfdP2pEnabled", NULL)))
     {
       adw_switch_row_set_active (self->wfd_p2p_enabled_switch, g_variant_get_boolean (v));
@@ -1257,6 +1321,17 @@ on_cc_enabled_switch_toggled (AdwSwitchRow *row, GParamSpec *pspec, NdClient *se
   gboolean enabled = adw_switch_row_get_active (row);
   nd_dbus_manager_set_cc_enabled (self->manager, enabled);
   g_debug ("NdClient: Set Chromecast enabled = %s", enabled ? "true" : "false");
+}
+
+static void
+on_ap_enabled_switch_toggled (AdwSwitchRow *row, GParamSpec *pspec, NdClient *self)
+{
+  if (!self->manager)
+    return;
+
+  gboolean enabled = adw_switch_row_get_active (row);
+  nd_dbus_manager_set_ap_enabled (self->manager, enabled);
+  g_debug ("NdClient: Set AirPlay enabled = %s", enabled ? "true" : "false");
 }
 
 static void
@@ -1498,6 +1573,8 @@ on_manager_ready (GObject      *source,
   /* Sync protocol enable switches from daemon state */
   adw_switch_row_set_active (self->cc_enabled_switch,
                              nd_dbus_manager_get_cc_enabled (mgr));
+  adw_switch_row_set_active (self->ap_enabled_switch,
+                             nd_dbus_manager_get_ap_enabled (mgr));
   adw_switch_row_set_active (self->wfd_p2p_enabled_switch,
                              nd_dbus_manager_get_wfd_p2p_enabled (mgr));
   adw_switch_row_set_active (self->wfd_mice_enabled_switch,
@@ -1622,6 +1699,7 @@ nd_client_class_init (NdClientClass *klass)
 
   gtk_widget_class_set_template_from_resource (GTK_WIDGET_CLASS (klass),
                                                "/org/gnome/NetworkDisplays/Client/nd-client.ui");
+  gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, toast_overlay);
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, main_stack);
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, find_spinner);
   gtk_widget_class_bind_template_child (GTK_WIDGET_CLASS (klass), NdClient, preferences_page);
@@ -1664,6 +1742,12 @@ nd_client_build_preferences (NdClient *self)
                                  _("Chromecast (mDNS)"));
   adw_switch_row_set_active (self->cc_enabled_switch, TRUE);
   adw_preferences_group_add (group, GTK_WIDGET (self->cc_enabled_switch));
+
+  self->ap_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->ap_enabled_switch),
+                                 _("AirPlay protocol (mDNS)"));
+  adw_switch_row_set_active (self->ap_enabled_switch, TRUE);
+  adw_preferences_group_add (group, GTK_WIDGET (self->ap_enabled_switch));
 
   adw_preferences_page_add (page, group);
   adw_preferences_dialog_add (ADW_PREFERENCES_DIALOG (self->preferences_dialog), page);
@@ -1761,6 +1845,11 @@ nd_client_init (NdClient *self)
   g_signal_connect (self->cc_enabled_switch,
                     "notify::active",
                     G_CALLBACK (on_cc_enabled_switch_toggled),
+                    self);
+
+  g_signal_connect (self->ap_enabled_switch,
+                    "notify::active",
+                    G_CALLBACK (on_ap_enabled_switch_toggled),
                     self);
 
   g_signal_connect (self->wfd_p2p_enabled_switch,

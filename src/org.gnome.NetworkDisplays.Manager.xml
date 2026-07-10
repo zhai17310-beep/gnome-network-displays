@@ -153,6 +153,14 @@
     </property>
 
     <!--
+        ApEnabled:
+        @short_description: Whether AirPlay protocol (mDNS) discovery is enabled
+    -->
+    <property name="ApEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
         WfdP2pEnabled:
         @short_description: Whether Miracast Wi-Fi P2P (Wi-Fi Display) discovery is enabled
     -->

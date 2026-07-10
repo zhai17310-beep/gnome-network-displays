@@ -17,6 +17,7 @@ struct _NdConfig
   gboolean wfd_p2p_enabled;
   gboolean wfd_mice_enabled;
   gboolean cc_enabled;
+  gboolean ap_enabled;
 };
 
 G_DEFINE_TYPE (NdConfig, nd_config, G_TYPE_OBJECT)
@@ -68,6 +69,15 @@ nd_config_load_from_file (NdConfig    *self,
       g_debug ("NdConfig:   CcEnabled = %s", value ? "true" : "false");
     }
   g_clear_error (&error);
+
+  /* ApEnabled */
+  value = g_key_file_get_boolean (keyfile, CONFIG_GROUP, "ApEnabled", &error);
+  if (error == NULL)
+    {
+      self->ap_enabled = value;
+      g_debug ("NdConfig:   ApEnabled = %s", value ? "true" : "false");
+    }
+  g_clear_error (&error);
 }
 
 static void
@@ -106,6 +116,7 @@ nd_config_init (NdConfig *self)
   self->wfd_p2p_enabled = TRUE;
   self->wfd_mice_enabled = TRUE;
   self->cc_enabled = TRUE;
+  self->ap_enabled = TRUE;
 }
 
 static void
@@ -153,6 +164,13 @@ nd_config_get_cc_enabled (NdConfig *config)
   return config->cc_enabled;
 }
 
+gboolean
+nd_config_get_ap_enabled (NdConfig *config)
+{
+  g_return_val_if_fail (ND_IS_CONFIG (config), TRUE);
+  return config->ap_enabled;
+}
+
 static gchar *
 nd_config_get_user_config_path (void)
 {
@@ -187,11 +205,13 @@ nd_config_save_to_user_file (NdConfig *self)
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "WfdP2pEnabled", self->wfd_p2p_enabled);
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "WfdMiceEnabled", self->wfd_mice_enabled);
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "CcEnabled", self->cc_enabled);
+  g_key_file_set_boolean (keyfile, CONFIG_GROUP, "ApEnabled", self->ap_enabled);
 
-  g_debug ("NdConfig: Saving values - WfdP2p=%s, WfdMice=%s, Cc=%s",
+  g_debug ("NdConfig: Saving values - WfdP2p=%s, WfdMice=%s, Cc=%s, Ap=%s",
            self->wfd_p2p_enabled ? "true" : "false",
            self->wfd_mice_enabled ? "true" : "false",
-           self->cc_enabled ? "true" : "false");
+           self->cc_enabled ? "true" : "false",
+           self->ap_enabled ? "true" : "false");
 
   /* Save to file */
   if (!g_key_file_save_to_file (keyfile, user_config, &error))
@@ -251,5 +271,22 @@ nd_config_set_cc_enabled (NdConfig *config,
            config->cc_enabled ? "true" : "false");
 
   config->cc_enabled = enabled;
+  nd_config_save_to_user_file (config);
+}
+
+void
+nd_config_set_ap_enabled (NdConfig *config,
+                          gboolean  enabled)
+{
+  g_return_if_fail (ND_IS_CONFIG (config));
+
+  if (config->ap_enabled == enabled)
+    return;
+
+  g_debug ("NdConfig: Setting ApEnabled = %s (was %s)",
+           enabled ? "true" : "false",
+           config->ap_enabled ? "true" : "false");
+
+  config->ap_enabled = enabled;
   nd_config_save_to_user_file (config);
 }

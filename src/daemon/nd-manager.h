@@ -28,6 +28,7 @@
 #ifdef HAVE_AVAHI
 #include "nd-cc-provider.h"
 #include "nd-wfd-mice-provider.h"
+#include "nd-ap-provider.h"
 #endif
 
 G_BEGIN_DECLS
@@ -52,7 +53,8 @@ void nd_manager_set_config (NdManager *manager,
 #ifdef HAVE_AVAHI
 void nd_manager_set_avahi_providers (NdManager         *manager,
                                      NdCCProvider      *cc_provider,
-                                     NdWFDMiceProvider *mice_provider);
+                                     NdWFDMiceProvider *mice_provider,
+                                     NdApProvider      *ap_provider);
 #endif
 
 G_END_DECLS
