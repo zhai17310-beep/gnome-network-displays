@@ -41,10 +41,19 @@ typedef struct
   /* The send counters are touched by the streaming thread (per-frame sends)
    * and by the main context (NACK retransmissions, Sender Reports), so they
    * are only ever read/written atomically. */
-  gint     consecutive_send_failures;       /* atomic: real send faults in a row */
-  gint     send_failure_reported;           /* atomic: end-stream emitted (video only) */
-  gint     backpressure_drops;              /* atomic: datagrams dropped on EAGAIN */
-  gboolean logged_first_frame;              /* streaming thread only */
+  gint         consecutive_send_failures;   /* atomic: real send faults in a row */
+  gint         send_failure_reported;       /* atomic: end-stream emitted (video only) */
+  gint         backpressure_drops;          /* atomic: datagrams dropped on EAGAIN */
+  gboolean     logged_first_frame;          /* streaming thread only */
+  GstClockTime base_pts;                    /* streaming thread only: first frame's
+                                             * PTS, subtracted to strip encoder PTS
+                                             * offsets (e.g. vah264enc's huge fixed
+                                             * one) off the RTP clock */
+  GstClockTime media_offset_ns;             /* streaming thread only: this stream's
+                                             * start on the shared session media
+                                             * timeline, added back so BOTH streams'
+                                             * RTP clocks share one origin (see the
+                                             * anchor comment in send_frame) */
 
   /* Monotonic time of the last datagram that left the socket; what decides
    * whether a run of send faults is a dead session (see cc_mirror_send_packet).
@@ -496,6 +505,7 @@ cc_mirror_factory_send_frame (CcMirrorFactory *self,
   gsize enc_len = 0;
   guint32 frame_id;
   guint32 rtp_ts;
+  GstClockTime buffer_pts_normalised;
   gboolean is_key;
   guint8 ref_id;
   guint sent_packets = 0;
@@ -521,6 +531,48 @@ cc_mirror_factory_send_frame (CcMirrorFactory *self,
   /* Every Opus packet is independently decodable; VP8 inter frames carry the
    * delta-unit flag. */
   is_key = is_video ? !GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DELTA_UNIT) : TRUE;
+
+  /* Put this buffer on the shared session media timeline. Subtracting the
+   * stream's first PTS strips encoder PTS offsets (vah264enc stamps a huge
+   * fixed one; sent raw the receiver buffers video forever and shows black) —
+   * but zero alone is NOT a shared origin: the receiver compares the two
+   * streams' RTP timelines directly, and audio may start only when the user
+   * routes desktop audio to our sink, seconds into the session (a PipeWire
+   * null-sink monitor produces nothing until then). A late stream rebased to 0
+   * sits permanently behind the other, and the receiver freezes the picture
+   * waiting for it to catch up. So each stream is anchored where it actually
+   * started on the session clock: normalized = (pts - base_pts) + its capture
+   * offset from the session epoch. Audio also RE-anchors after a capture gap —
+   * a starved monitor's clock does not advance, so resumed buffers would
+   * otherwise continue the old media time, seconds in the past. */
+  {
+    GstClockTime pts = GST_BUFFER_PTS (buffer);
+
+    if (GST_CLOCK_TIME_IS_VALID (pts))
+      {
+        gboolean anchor = !GST_CLOCK_TIME_IS_VALID (stream->base_pts);
+
+        if (!anchor && !is_video && stream->last_frame_mono_us > 0 &&
+            capture_mono_us - stream->last_frame_mono_us > G_USEC_PER_SEC)
+          anchor = TRUE;
+
+        if (anchor)
+          {
+            gint64 offset_us = MAX (capture_mono_us - self->ntp_mono_start_us, 0);
+
+            stream->base_pts = pts;
+            stream->media_offset_ns = (GstClockTime) offset_us * 1000;
+            g_debug ("CcMirrorFactory: %s media timeline anchored at +%" G_GINT64_FORMAT " ms",
+                     is_video ? "video" : "audio", offset_us / 1000);
+          }
+        else if (pts < stream->base_pts)
+          stream->base_pts = pts;
+
+        buffer_pts_normalised = pts - stream->base_pts + stream->media_offset_ns;
+      }
+    else
+      buffer_pts_normalised = GST_CLOCK_TIME_NONE;
+  }
 
   /* The timestamp pair (last_rtp_timestamp, last_frame_mono_us) is what the
    * Sender-Report timer extrapolates "now" from, so both move together. */
@@ -581,17 +633,21 @@ cc_mirror_factory_send_frame (CcMirrorFactory *self,
       }
   }
 
-  rtp_ts = cc_mirror_rtp_timestamp (GST_BUFFER_PTS (buffer),
+  rtp_ts = cc_mirror_rtp_timestamp (buffer_pts_normalised,
                                     stream->params.rtp_timebase,
                                     stream->last_rtp_timestamp,
                                     stream->pts_none_step);
   stream->last_rtp_timestamp = rtp_ts;
   /* Anchor the SR NTP<->RTP mapping to the frame's CAPTURE time, not this
-   * post-encode send time: last_rtp is PTS- (capture-) derived, so pairing it
-   * with capture-mono keeps audio and video on one timeline the receiver can
-   * align. Send-time here would fold each stream's differing encode/queue
-   * latency into the mapping and desync them. */
-  stream->last_frame_mono_us = capture_mono_us;
+   * post-encode send time — send-time would fold each stream's differing
+   * encode/queue latency into the mapping and desync them. Derive it from the
+   * same session media time the RTP timestamp was scaled from, so both streams'
+   * SR mappings lie on the IDENTICAL line (this also sidesteps the appsink
+   * back-dating fallback that vah264enc's PTS offset trips). */
+  stream->last_frame_mono_us =
+    GST_CLOCK_TIME_IS_VALID (buffer_pts_normalised) ?
+    self->ntp_mono_start_us + (gint64) (buffer_pts_normalised / 1000) :
+    capture_mono_us;
   g_mutex_unlock (&stream->lock);
 
   ref_id = cc_mirror_ref_frame_id (frame_id, is_key);
@@ -1266,6 +1322,12 @@ cc_mirror_make_h264_encoder (gint gop, gint bitrate)
                     "ref-frames", (guint) 1, /* ref_frame_id = N-1 model */
                     "key-int-max", (guint) gop,
                     NULL);
+      /* No Access Unit Delimiter NALs: Chrome's Cast H.264 omits them and a
+       * constrained receiver decoder can reject them. vah264enc already repeats
+       * SPS/PPS on every IDR, so this stream needs no h264parse (which would
+       * otherwise re-insert AUDs). */
+      if (g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "aud"))
+        g_object_set (encoder, "aud", FALSE, NULL);
       rc = nd_media_encoder_apply_rate_control (encoder);
       if (nd_media_rate_control_uses_bitrate (rc) &&
           g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "bitrate"))
@@ -1384,19 +1446,28 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
 
   if (is_h264)
     {
+      g_autofree gchar *enc_factory = NULL;
+
       encoder = cc_mirror_make_h264_encoder (gop, cc_mirror_video_bitrate_for (send_height));
       if (encoder == NULL)
         return NULL;
       success &= gst_bin_add (bin, encoder);
 
-      /* config-interval=-1 repeats SPS/PPS on every IDR so a keyframe AU is
-       * self-contained (SPS/PPS inline); alignment=au keeps one buffer = one
-       * access unit, which the delta-unit keyframe detection depends on. */
-      parser = cc_mirror_make_element ("h264parse", "cc-mirror-h264parse");
-      if (parser == NULL)
-        return NULL;
-      g_object_set (parser, "config-interval", (gint) - 1, NULL);
-      success &= gst_bin_add (bin, parser);
+      /* vah264enc already emits SPS/PPS on every IDR, byte-stream, AU-aligned,
+       * with no AUDs (aud=false), so it needs no h264parse — and skipping it
+       * avoids h264parse re-inserting the AUDs Chrome's Cast H.264 omits. Other
+       * encoders get h264parse config-interval=-1 to repeat SPS/PPS per IDR
+       * (alignment=au keeps one buffer = one access unit, which the delta-unit
+       * keyframe detection depends on). */
+      enc_factory = gst_object_get_name (GST_OBJECT (gst_element_get_factory (encoder)));
+      if (g_strcmp0 (enc_factory, "vah264enc") != 0)
+        {
+          parser = cc_mirror_make_element ("h264parse", "cc-mirror-h264parse");
+          if (parser == NULL)
+            return NULL;
+          g_object_set (parser, "config-interval", (gint) - 1, NULL);
+          success &= gst_bin_add (bin, parser);
+        }
 
       codecfilter = cc_mirror_make_element ("capsfilter", "cc-mirror-codecfilter");
       if (codecfilter == NULL)
@@ -1644,6 +1715,8 @@ cc_mirror_stream_init (CcMirrorStream *stream, const CcWebrtcStream *params)
   g_atomic_int_set (&stream->send_failure_reported, FALSE);
   g_atomic_int_set (&stream->backpressure_drops, 0);
   stream->logged_first_frame = FALSE;
+  stream->base_pts = GST_CLOCK_TIME_NONE;   /* set from the first frame's PTS */
+  stream->media_offset_ns = 0;              /* anchored with base_pts */
 
   /* Seeded here (no thread is sending yet, hence no lock): the session-fatal
    * check measures from the last success, and before the first frame that is
@@ -1805,6 +1878,13 @@ cc_mirror_factory_start (CcMirrorFactory      *self,
 
   self->bus_watched = TRUE;
 
+  /* Anchor the session clocks BEFORE any pipeline can deliver a frame:
+   * send_frame derives each stream's media-timeline origin from
+   * ntp_mono_start_us, so a first frame racing this assignment would anchor
+   * against zero and land the stream hours off the shared timeline. */
+  self->ntp_since_unix_epoch_s = g_get_real_time () / G_USEC_PER_SEC;
+  self->ntp_mono_start_us = g_get_monotonic_time ();
+
   if (gst_element_set_state (self->video_pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
     {
       g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_SET_STATE_FAILED,
@@ -1828,10 +1908,8 @@ cc_mirror_factory_start (CcMirrorFactory      *self,
              remote_address, udp_port,
              self->video.params.ssrc, self->video.params.rtp_payload_type);
 
-  /* RTCP loop: anchor the session NTP clock, then arm the Sender-Report
-   * timer and the feedback read watch on the main context. */
-  self->ntp_since_unix_epoch_s = g_get_real_time () / G_USEC_PER_SEC;
-  self->ntp_mono_start_us = g_get_monotonic_time ();
+  /* RTCP loop: arm the Sender-Report timer and the feedback read watch on the
+   * main context (the session clocks were anchored above, pre-PLAYING). */
   self->force_key_unit_count = 0;
   self->last_force_key_unit_us = 0;
 

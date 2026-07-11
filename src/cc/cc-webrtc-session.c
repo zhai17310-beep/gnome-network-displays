@@ -44,26 +44,26 @@ struct _CcWebrtc
   gdouble display_framerate;
 };
 
-/* The mirror path offers H.264 only when it can actually encode it, so a
- * receiver that prefers H.264 never selects a stream we cannot produce (a wrong
- * mapping is a black screen). Hardware-first, matching the encoder ladder in
- * cc_mirror_factory_create_video_bin.
- *
- * Gated behind GND_CC_H264 for now: on the receiverTV Living Room receiver the
- * negotiated H.264 stream does not render (it closes the session shortly after
- * the first frame) despite a Main-profile, Annex-B, inline-SPS/PPS bitstream —
- * still under investigation — while VP8 works. Since that receiver prefers
- * H.264 whenever offered, offering it by default would break an otherwise
- * working mirror, so H.264 is opt-in until it is proven on-device. */
+/* The mirror path offers H.264 (preferred) alongside VP8 when it can actually
+ * encode it, so a receiver that prefers H.264 never selects a stream we cannot
+ * produce (a wrong mapping is a black screen); a receiver that prefers VP8 still
+ * gets it. By default only vah264enc qualifies: it alone runs without h264parse,
+ * which inserts the access-unit delimiters receivers reject. GND_CC_H264=1 also
+ * offers vaapih264enc and x264enc; GND_CC_H264=0 turns H.264 off (VP8 only). */
 static gboolean
 cc_webrtc_h264_encoder_available (void)
 {
-  if (g_getenv ("GND_CC_H264") == NULL)
+  const gchar *v = g_getenv ("GND_CC_H264");
+
+  if (v != NULL && (g_strcmp0 (v, "0") == 0 || g_ascii_strcasecmp (v, "off") == 0 ||
+                    g_ascii_strcasecmp (v, "false") == 0))
     return FALSE;
 
-  return nd_media_element_present ("vah264enc") ||
-         nd_media_element_present ("vaapih264enc") ||
-         nd_media_element_present ("x264enc");
+  if (nd_media_element_present ("vah264enc"))
+    return TRUE;
+
+  return v != NULL &&
+         (nd_media_element_present ("vaapih264enc") || nd_media_element_present ("x264enc"));
 }
 
 #define CC_WEBRTC_ANSWER_TIMEOUT_S 4   /* openscreen sender timeout (§2) */
