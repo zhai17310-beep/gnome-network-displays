@@ -12,10 +12,17 @@
 #include "cc-comm.h"
 #include "cc-common.h"
 #include "cc-mirror-factory.h"
+#include "../nd-media-encoders.h"
 
 struct _CcWebrtc
 {
-  CcWebrtcStream video;
+  /* Two video codecs are offered (H.264 preferred, VP8 fallback) plus Opus
+   * audio; the receiver selects one video codec in the ANSWER. @have_h264 is
+   * FALSE when no local H.264 encoder exists, in which case only VP8 is offered
+   * (h264_video is left unused). */
+  gboolean       have_h264;
+  CcWebrtcStream h264_video;
+  CcWebrtcStream vp8_video;
   CcWebrtcStream audio;
 
   gchar         *transport_id;
@@ -28,7 +35,36 @@ struct _CcWebrtc
   guint16  udp_port;
   GArray  *send_indexes;   /* gint */
   GArray  *answer_ssrcs;   /* guint32 */
+
+  /* Receiver's advertised display (answer.display.dimensions); 0 when the
+   * ANSWER omits it. Passed to the mirror factory to pick the send resolution
+   * (default 1080p). */
+  guint   display_width;
+  guint   display_height;
+  gdouble display_framerate;
 };
+
+/* The mirror path offers H.264 only when it can actually encode it, so a
+ * receiver that prefers H.264 never selects a stream we cannot produce (a wrong
+ * mapping is a black screen). Hardware-first, matching the encoder ladder in
+ * cc_mirror_factory_create_video_bin.
+ *
+ * Gated behind GND_CC_H264 for now: on the receiverTV Living Room receiver the
+ * negotiated H.264 stream does not render (it closes the session shortly after
+ * the first frame) despite a Main-profile, Annex-B, inline-SPS/PPS bitstream —
+ * still under investigation — while VP8 works. Since that receiver prefers
+ * H.264 whenever offered, offering it by default would break an otherwise
+ * working mirror, so H.264 is opt-in until it is proven on-device. */
+static gboolean
+cc_webrtc_h264_encoder_available (void)
+{
+  if (g_getenv ("GND_CC_H264") == NULL)
+    return FALSE;
+
+  return nd_media_element_present ("vah264enc") ||
+         nd_media_element_present ("vaapih264enc") ||
+         nd_media_element_present ("x264enc");
+}
 
 #define CC_WEBRTC_ANSWER_TIMEOUT_S 4   /* openscreen sender timeout (§2) */
 
@@ -125,8 +161,15 @@ cc_webrtc_send_offer (CcCtrl *ctrl, const gchar *transport_id)
   g_free (webrtc->transport_id);
   webrtc->transport_id = g_strdup (transport_id);
 
-  if (!cc_webrtc_stream_init_random (&webrtc->video, TRUE, 0) ||
-      !cc_webrtc_stream_init_random (&webrtc->audio, FALSE, 1))
+  /* Fixed OFFER indexes: h264=0 (only when locally encodable), vp8=1, audio=2.
+   * Gaps are fine (openscreen's own example skips an index); the receiver echoes
+   * whichever it accepts. */
+  webrtc->have_h264 = cc_webrtc_h264_encoder_available ();
+
+  if (!cc_webrtc_stream_init_random (&webrtc->vp8_video, CC_WEBRTC_CODEC_VP8, 1) ||
+      !cc_webrtc_stream_init_random (&webrtc->audio, CC_WEBRTC_CODEC_OPUS, 2) ||
+      (webrtc->have_h264 &&
+       !cc_webrtc_stream_init_random (&webrtc->h264_video, CC_WEBRTC_CODEC_H264, 0)))
     {
       g_warning ("CcWebrtc: Failed to generate stream key material");
       return FALSE;
@@ -135,7 +178,10 @@ cc_webrtc_send_offer (CcCtrl *ctrl, const gchar *transport_id)
   seq = ++webrtc->seq_num_counter;
   webrtc->pending_seq_num = seq;
 
-  json = cc_webrtc_build_offer (&webrtc->video, &webrtc->audio, seq);
+  json = cc_webrtc_build_offer (webrtc->have_h264 ? &webrtc->h264_video : NULL,
+                                &webrtc->vp8_video,
+                                &webrtc->audio,
+                                seq);
 
   /* Defensive: never leak a prior timer even if a caller re-armed. */
   g_clear_handle_id (&webrtc->answer_timeout_id, g_source_remove);
@@ -165,7 +211,7 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
 {
   CcWebrtc *webrtc = ctrl->webrtc;
   CcWebrtcAnswer answer = { 0 };
-  gboolean video_accepted = FALSE;
+  CcWebrtcStream *video = NULL;   /* the accepted video stream (H.264 or VP8) */
   gboolean audio_accepted = FALSE;
 
   g_autoptr(GError) error = NULL;
@@ -218,7 +264,10 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
 
   /* sendIndexes lists which OFFER stream indexes the receiver accepted;
    * ssrcs[] is parallel to it and carries the receiver's RTCP SSRC for each
-   * accepted stream (needed by the RTCP feedback loop, see cc-cast-rtcp). */
+   * accepted stream (needed by the RTCP feedback loop, see cc-cast-rtcp).
+   * The receiver selects exactly one of the two offered video codecs; drive the
+   * encoder choice strictly from the accepted index (a wrong mapping is a black
+   * screen). The first accepted video index wins. */
   for (guint i = 0; i < answer.send_indexes->len; i++)
     {
       gint idx = g_array_index (answer.send_indexes, gint, i);
@@ -227,10 +276,17 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
       if (answer.ssrcs != NULL && i < answer.ssrcs->len)
         recv_ssrc = g_array_index (answer.ssrcs, guint32, i);
 
-      if (idx == webrtc->video.index)
+      if (webrtc->have_h264 && idx == webrtc->h264_video.index)
         {
-          video_accepted = TRUE;
-          webrtc->video.receiver_ssrc = recv_ssrc;
+          webrtc->h264_video.receiver_ssrc = recv_ssrc;
+          if (video == NULL)
+            video = &webrtc->h264_video;
+        }
+      else if (idx == webrtc->vp8_video.index)
+        {
+          webrtc->vp8_video.receiver_ssrc = recv_ssrc;
+          if (video == NULL)
+            video = &webrtc->vp8_video;
         }
       else if (idx == webrtc->audio.index)
         {
@@ -244,10 +300,10 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
 
   /* Mirroring without video is pointless: treat a rejected video stream as a
    * negotiation error. A rejected audio stream just means video-only. */
-  if (!video_accepted)
+  if (video == NULL)
     {
       GError *err = g_error_new (CC_ERROR, CC_ERROR_ERROR_MSG_RECEIVED,
-                                 "Cast mirroring ANSWER did not accept the video stream (sendIndexes=[%s])",
+                                 "Cast mirroring ANSWER did not accept a video stream (sendIndexes=[%s])",
                                  send_indexes_str);
       g_warning ("CcWebrtc: %s", err->message);
       cc_webrtc_answer_clear (&answer);
@@ -259,9 +315,13 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
   webrtc->udp_port = answer.udp_port;
   webrtc->send_indexes = g_steal_pointer (&answer.send_indexes);
   webrtc->answer_ssrcs = g_steal_pointer (&answer.ssrcs);
+  webrtc->display_width = answer.display_width;
+  webrtc->display_height = answer.display_height;
+  webrtc->display_framerate = answer.display_framerate;
 
-  g_debug ("CcWebrtc: mirroring negotiated: udpPort=%u sendIndexes=[%s] ssrcs=[%s] remote=%s",
-           webrtc->udp_port, send_indexes_str, ssrcs_str,
+  g_debug ("CcWebrtc: mirroring negotiated: udpPort=%u sendIndexes=[%s] ssrcs=[%s] video=%s display=%ux%u@%.2f remote=%s",
+           webrtc->udp_port, send_indexes_str, ssrcs_str, video->codec_name,
+           webrtc->display_width, webrtc->display_height, webrtc->display_framerate,
            ctrl->comm.remote_address ? ctrl->comm.remote_address : "?");
 
   if (!audio_accepted)
@@ -296,8 +356,11 @@ cc_webrtc_handle_answer (CcCtrl *ctrl, const gchar *payload)
     if (!cc_mirror_factory_start (ctrl->mirror_factory,
                                   ctrl->comm.remote_address,
                                   webrtc->udp_port,
-                                  &webrtc->video,
+                                  video,
                                   audio_accepted ? &webrtc->audio : NULL,
+                                  webrtc->display_width,
+                                  webrtc->display_height,
+                                  webrtc->display_framerate,
                                   &start_error))
       {
         if (start_error == NULL)

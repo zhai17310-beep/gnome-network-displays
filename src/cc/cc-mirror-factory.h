@@ -1,13 +1,15 @@
 /* cc-mirror-factory.h
  *
- * Cast Streaming ("mirroring") media sender: encodes the screencast to
- * VP8 + Opus in two GStreamer pipelines and, per encoded frame, does
+ * Cast Streaming ("mirroring") media sender: encodes the screencast to the
+ * video codec the receiver chose from our OFFER (H.264 when we can encode it,
+ * else VP8) plus Opus in two GStreamer pipelines and, per encoded frame, does
  * AES-128-CTR encryption (cc-cast-crypto) -> Cast RTP packetization
  * (cc-cast-rtp) -> UDP send to the receiver port negotiated in the ANSWER.
  * The same socket runs the RTCP loop (cc-cast-rtcp): Sender Reports out,
  * receiver feedback in (checkpoint/NACK retransmission/PLI key frames).
- * Opt-in (GND_CC_MIRRORING) replacement for the HTTP-muxed CcMediaFactory
- * path; the default media path never touches this.
+ * The Cast Streaming replacement for the HTTP-muxed CcMediaFactory path, used
+ * when the mirror path is chosen at runtime (AUTO default; GND_CC_MIRRORING
+ * forces on/off — see cc-webrtc.h); the media-receiver path never touches this.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -39,17 +41,32 @@ CcMirrorFactory *cc_mirror_factory_new (void);
  * create-audio-source), open one shared UDP socket to
  * @remote_address:@udp_port and start streaming the negotiated streams.
  * @video/@audio are the OFFER streams (ssrc, aesKey/aesIvMask, RTP payload
- * type + timebase); their contents are copied. Audio is best-effort: a NULL
- * @audio (stream not accepted in the ANSWER), a disabled audio pipeline, a
- * missing audio source or a failed audio bin leaves the mirror video-only.
- * Returns FALSE (with @error set) if video cannot start. Idempotent while
- * running. */
+ * type + timebase); their contents are copied. @video->codec_name ("h264" or
+ * "vp8") selects the video encoder bin. @display_width/@display_height/
+ * @display_framerate are the receiver's advertised display from the ANSWER (0
+ * when absent); they pick the send resolution (default 1080p, clamped to the
+ * display). Audio is best-effort: a NULL @audio (stream not accepted in the
+ * ANSWER), a disabled audio pipeline, a missing audio source or a failed audio
+ * bin leaves the mirror video-only. Returns FALSE (with @error set) if video
+ * cannot start. Idempotent while running. */
 gboolean cc_mirror_factory_start (CcMirrorFactory      *self,
                                   const gchar          *remote_address,
                                   guint16               udp_port,
                                   const CcWebrtcStream *video,
                                   const CcWebrtcStream *audio,
+                                  guint                 display_width,
+                                  guint                 display_height,
+                                  gdouble               display_framerate,
                                   GError              **error);
+
+/* Set the output resolution/framerate. @width/@height == 0 means automatic: the
+ * display-derived default (1080p, clamped to the receiver's advertised display).
+ * Stored and applied when the video bin is next built: the OFFER/ANSWER fixes
+ * the size of a running session. */
+gboolean cc_mirror_factory_set_resolution (CcMirrorFactory *self,
+                                           guint            width,
+                                           guint            height,
+                                           gdouble          framerate);
 
 /* Stop streaming: the RTCP timer + feedback watch are removed first, then
  * pipelines -> GST_STATE_NULL (joins the streaming threads), then the UDP

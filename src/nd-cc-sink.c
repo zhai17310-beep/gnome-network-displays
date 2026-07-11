@@ -51,9 +51,9 @@ struct _NdCCSink
 
   CcCtrl         ctrl;
   CcHttpServer  *http_server;
-  /* Cast mirroring (opt-in via GND_CC_MIRRORING): the encoded-RTP media
-   * sender, started once the OFFER/ANSWER negotiation succeeds. NULL on the
-   * default media path. */
+  /* Cast mirroring: the encoded-RTP media sender, started once the OFFER/ANSWER
+  * negotiation succeeds. NULL on the media-receiver path. The path is chosen at
+  * runtime (AUTO default; GND_CC_MIRRORING forces on/off — see cc-webrtc.h). */
   CcMirrorFactory *mirror_factory;
 
   /* Resolution requested before the server exists (0 = automatic) */
@@ -91,6 +91,11 @@ static void nd_cc_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_cc_sink_sink_to_uri (NdSink *sink);
 
 static void nd_cc_sink_sink_stop_stream_int (NdCCSink *self);
+
+static gboolean nd_cc_sink_mirror_encoders_present_cb (gpointer userdata);
+static gboolean nd_cc_sink_build_media_path_cb (gpointer userdata,
+                                                gboolean use_mirroring,
+                                                GError **error);
 
 G_DEFINE_TYPE_EXTENDED (NdCCSink, nd_cc_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
@@ -254,13 +259,29 @@ stream_started_callback (gpointer userdata)
   g_object_notify (G_OBJECT (self), "state");
 }
 
-/* TODO: show an error message to user */
 static void
 end_stream_callback (gpointer userdata, GError *error)
 {
+  NdCCSink *self = ND_CC_SINK (userdata);
+
+  /* A NULL error is a normal stop (e.g. the user ended the stream): tear down
+   * to DISCONNECTED as before. */
+  if (error == NULL)
+    {
+      nd_cc_sink_sink_stop_stream (ND_SINK (self));
+      return;
+    }
+
+  /* Anything else is a failure after the path was already decided (OFFER/ANSWER
+   * failure, a receiver CLOSE mid-mirroring, a pipeline/UDP fault): surface it
+   * as ERROR so nd-window show_stream_error and the daemon's state mirror report
+   * it, rather than a silent disconnect. */
   g_debug ("NdCCSink: Error received: %s", error->message);
 
-  nd_cc_sink_sink_stop_stream (ND_SINK (userdata));
+  nd_cc_sink_sink_stop_stream_int (self);
+
+  self->state = ND_SINK_STATE_ERROR;
+  g_object_notify (G_OBJECT (self), "state");
 }
 
 static void
@@ -357,6 +378,8 @@ nd_cc_sink_init (NdCCSink *self)
   closure = (CcCtrlClosure *) g_malloc (sizeof (CcCtrlClosure));
   closure->userdata = self;
   closure->end_stream = end_stream_callback;
+  closure->mirror_encoders_present = nd_cc_sink_mirror_encoders_present_cb;
+  closure->build_media_path = nd_cc_sink_build_media_path_cb;
   self->ctrl.closure = closure;
 
   srand (time (NULL));
@@ -396,19 +419,25 @@ nd_cc_sink_set_resolution (NdSink *sink,
   g_debug ("NdCCSink: Applying output resolution %ux%u@%.2f",
            width, height, framerate);
 
-  if (self->http_server == NULL)
-    {
-      /* Streaming has not started yet: remember the request and apply
-       * it when the HTTP server (media factory) is created. */
-      g_debug ("NdCCSink: No HTTP server yet; storing requested resolution");
-      self->requested_width = width;
-      self->requested_height = height;
-      self->requested_framerate = framerate;
-      return TRUE;
-    }
+  /* Remember the request for whichever media factory is built later; the path
+   * (Cast Streaming mirror vs HTTP media receiver) is a runtime choice. */
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_framerate = framerate;
 
-  return cc_media_factory_set_resolution (CC_MEDIA_FACTORY (self->http_server),
-                                          width, height, framerate);
+  /* Cast Streaming mirror path: forward to the mirror factory (stored for its
+   * next build; a running session keeps its negotiated size). */
+  if (self->mirror_factory != NULL)
+    return cc_mirror_factory_set_resolution (self->mirror_factory,
+                                             width, height, framerate);
+
+  if (self->http_server != NULL)
+    return cc_media_factory_set_resolution (CC_MEDIA_FACTORY (self->http_server),
+                                            width, height, framerate);
+
+  /* Neither factory exists yet: the stored request is applied when one is built. */
+  g_debug ("NdCCSink: No media factory yet; storing requested resolution");
+  return TRUE;
 }
 
 static void
@@ -467,17 +496,33 @@ mirror_create_audio_source_cb (NdCCSink *self, CcMirrorFactory *factory)
   return res;
 }
 
-static NdSink *
-nd_cc_sink_sink_start_stream (NdSink *sink)
+/* Move the sink to ERROR with @list as the sole missing video codec, so the UI
+ * reports which codec is missing. Used by the deferred path builders below. */
+static void
+nd_cc_sink_fail_missing_video_codec (NdCCSink          *self,
+                                     const char *const *missing)
 {
-  NdCCSink *self = ND_CC_SINK (sink);
+  g_clear_object (&self->missing_video_codec);
+  self->missing_video_codec = gtk_string_list_new (missing);
+  g_object_notify (G_OBJECT (self), "missing-video-codec");
+
+  self->state = ND_SINK_STATE_ERROR;
+  g_object_notify (G_OBJECT (self), "state");
+}
+
+/* Build + wire the HTTP-muxed media receiver factory (the default path). This
+ * is the exact factory/resolution/encoder-lookup/create-source wiring the sink
+ * used before the path became a runtime choice; it is just deferred until the
+ * pre-flight has chosen this path. On a missing essential codec it populates the
+ * missing-codec lists, moves to ERROR and returns FALSE. */
+static gboolean
+nd_cc_sink_build_media_receiver_path (NdCCSink *self, GError **error)
+{
   gboolean have_cc_codecs;
 
   g_auto(GStrv) missing_video = NULL;
   g_auto(GStrv) missing_audio = NULL;
   g_auto(GStrv) missing_muxer = NULL;
-
-  g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
 
   g_assert (self->http_server == NULL);
   self->http_server = cc_http_server_new (self->ip);
@@ -508,7 +553,15 @@ nd_cc_sink_sink_start_stream (NdSink *sink)
   if (!have_cc_codecs)
     {
       g_warning ("NdCCSink: Essential codecs are missing!");
-      goto error;
+      self->state = ND_SINK_STATE_ERROR;
+      g_object_notify (G_OBJECT (self), "state");
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Essential media-receiver codecs are missing");
+      /* leave no half-built factory dangling on the failed sink */
+      self->ctrl.http_server = NULL;
+      g_clear_object (&self->http_server);
+      g_clear_object (&self->mirror_factory);
+      return FALSE;
     }
 
   /* copy the pointer to ctrl */
@@ -538,61 +591,130 @@ nd_cc_sink_sink_start_stream (NdSink *sink)
                            self,
                            G_CONNECT_SWAPPED);
 
-  /* Cast mirroring (opt-in): create the encoded-RTP media sender alongside
-   * the default factory and wire the same source-provisioning signals. It is
-   * only started once the OFFER/ANSWER negotiation succeeds
-   * (cc_webrtc_handle_answer); on the mirroring path the HTTP server above is
-   * never started, and with GND_CC_MIRRORING unset this branch never runs. */
-  if (cc_mirroring_enabled ())
+  return TRUE;
+}
+
+/* Build + wire the Cast Streaming mirror factory. vp8enc is hard-required (Cast
+ * Streaming video is VP8); opusenc is best-effort — without it the mirror is
+ * video-only. On a missing vp8enc it populates the missing-video-codec list,
+ * moves to ERROR and returns FALSE. The HTTP media receiver is never created on
+ * this path, so it does not need the muxer/legacy encoders. */
+static gboolean
+nd_cc_sink_build_mirror_path (NdCCSink *self, GError **error)
+{
+  g_assert (self->mirror_factory == NULL);
+
+  if (!nd_media_element_present ("vp8enc"))
     {
-      /* Pre-flight the mirroring encoders: the lookup above only covers the
-       * HTTP-muxed profiles. vp8enc is hard-required (Cast Streaming video is
-       * VP8); opusenc is best-effort — without it the mirror is video-only. */
-      if (!nd_media_element_present ("vp8enc"))
-        {
-          const char *missing[] = { "vp8enc", NULL };
+      const char *missing[] = { "vp8enc", NULL };
 
-          g_clear_object (&self->missing_video_codec);
-          self->missing_video_codec = gtk_string_list_new ((const char *const *) missing);
-          g_object_notify (G_OBJECT (self), "missing-video-codec");
-
-          g_warning ("NdCCSink: vp8enc is missing; cannot start Cast mirroring");
-          goto error;
-        }
-
-      self->mirror_factory = cc_mirror_factory_new ();
-      self->ctrl.mirror_factory = self->mirror_factory;
-
-      if (!nd_media_element_present ("opusenc"))
-        {
-          g_warning ("NdCCSink: opusenc is missing; Cast mirroring will be video-only");
-          cc_mirror_factory_set_audio_enabled (self->mirror_factory, FALSE);
-        }
-
-      g_signal_connect_object (self->mirror_factory,
-                               "create-source",
-                               (GCallback) mirror_create_source_cb,
-                               self,
-                               G_CONNECT_SWAPPED);
-
-      g_signal_connect_object (self->mirror_factory,
-                               "create-audio-source",
-                               (GCallback) mirror_create_audio_source_cb,
-                               self,
-                               G_CONNECT_SWAPPED);
-
-      g_signal_connect_object (self->mirror_factory,
-                               "stream-started",
-                               (GCallback) stream_started_callback,
-                               self,
-                               G_CONNECT_SWAPPED);
-
-      g_signal_connect_object (self->mirror_factory,
-                               "end-stream",
-                               (GCallback) end_stream_callback,
-                               self,
-                               G_CONNECT_SWAPPED);
+      g_warning ("NdCCSink: vp8enc is missing; cannot start Cast mirroring");
+      nd_cc_sink_fail_missing_video_codec (self, (const char *const *) missing);
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "vp8enc is missing; cannot start Cast mirroring");
+      /* leave no half-built factory dangling on the failed sink */
+      self->ctrl.http_server = NULL;
+      g_clear_object (&self->http_server);
+      g_clear_object (&self->mirror_factory);
+      return FALSE;
     }
+
+  /* Clear any stale missing-codec state from a previous (media-receiver) build
+   * so no video/audio/muxer entries linger in the error UI. The mirror path has
+   * no muxer and only optional audio, so all three are reset to empty. */
+  g_clear_object (&self->missing_video_codec);
+  self->missing_video_codec = gtk_string_list_new (NULL);
+  g_object_notify (G_OBJECT (self), "missing-video-codec");
+
+  g_clear_object (&self->missing_audio_codec);
+  self->missing_audio_codec = gtk_string_list_new (NULL);
+  g_object_notify (G_OBJECT (self), "missing-audio-codec");
+
+  g_clear_object (&self->missing_muxer_codec);
+  self->missing_muxer_codec = gtk_string_list_new (NULL);
+  g_object_notify (G_OBJECT (self), "missing-muxer-codec");
+
+  self->mirror_factory = cc_mirror_factory_new ();
+  self->ctrl.mirror_factory = self->mirror_factory;
+
+  /* Apply any resolution requested before the path was chosen; 0 stays
+   * automatic (the display-derived default picked once the ANSWER lands). */
+  if (self->requested_width > 0 && self->requested_height > 0)
+    cc_mirror_factory_set_resolution (self->mirror_factory,
+                                      self->requested_width,
+                                      self->requested_height,
+                                      self->requested_framerate);
+
+  if (!nd_media_element_present ("opusenc"))
+    {
+      g_warning ("NdCCSink: opusenc is missing; Cast mirroring will be video-only");
+      cc_mirror_factory_set_audio_enabled (self->mirror_factory, FALSE);
+    }
+
+  g_signal_connect_object (self->mirror_factory,
+                           "create-source",
+                           (GCallback) mirror_create_source_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->mirror_factory,
+                           "create-audio-source",
+                           (GCallback) mirror_create_audio_source_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->mirror_factory,
+                           "stream-started",
+                           (GCallback) stream_started_callback,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->mirror_factory,
+                           "end-stream",
+                           (GCallback) end_stream_callback,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  return TRUE;
+}
+
+/* cc-ctrl pre-flight input (AUTO): do we have the local encoders the Cast
+* Streaming mirror path needs? vp8enc is required; opusenc is optional. */
+static gboolean
+nd_cc_sink_mirror_encoders_present_cb (gpointer userdata)
+{
+  return nd_media_element_present ("vp8enc");
+}
+
+/* cc-ctrl asks the sink to build the pipeline for the path it selected. */
+static gboolean
+nd_cc_sink_build_media_path_cb (gpointer userdata,
+                                gboolean use_mirroring,
+                                GError **error)
+{
+  NdCCSink *self = ND_CC_SINK (userdata);
+
+  if (use_mirroring)
+    return nd_cc_sink_build_mirror_path (self, error);
+
+  return nd_cc_sink_build_media_receiver_path (self, error);
+}
+
+static NdSink *
+nd_cc_sink_sink_start_stream (NdSink *sink)
+{
+  NdCCSink *self = ND_CC_SINK (sink);
+
+  g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
+
+  g_assert (self->http_server == NULL);
+  g_assert (self->mirror_factory == NULL);
+
+  /* The media pipeline is built later, once the connection's pre-flight has
+   * chosen the path (Cast Streaming mirroring vs the HTTP-muxed media
+   * receiver): cc-ctrl calls back into nd_cc_sink_build_media_path_cb. Any
+   * resolution requested before then stays in self->requested_* and is applied
+   * when the (media receiver) factory is built. */
 
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");

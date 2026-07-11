@@ -22,18 +22,55 @@
 #include "cc-webrtc.h"
 #include "cc-mirror-factory.h"
 
+/* AUTO pre-flight: fall back to the media receiver if the GET_APP_AVAILABILITY
+ * reply has not arrived in this many seconds, rather than hanging. */
+#define CC_AVAILABILITY_TIMEOUT_S 4
+
+/* Post-LAUNCH liveness watchdog: fail the connection if the receiver has not
+ * opened the launched app within this many seconds, rather than hanging on a
+ * non-conforming receiver that ignores an unknown appId LAUNCH silently. */
+#define CC_LAUNCH_TIMEOUT_S 10
+
 /* FUNCTION DECLS */
 
 static void cc_ctrl_close_connection (CcCtrl *ctrl,
                                       GError *error);
+static void cc_ctrl_select_and_launch (CcCtrl  *ctrl,
+                                       gboolean mirror_available,
+                                       gboolean emit_unsupported_log);
+static gboolean cc_ctrl_send_ping (CcCtrl *ctrl);
+static gboolean cc_ctrl_launch_timeout_cb (gpointer userdata);
 
-/* Which receiver app to launch: the low-latency Cast Streaming mirroring app
- * when opted in via GND_CC_MIRRORING, otherwise the Default Media Receiver
- * (the untouched HTTP-muxed path). */
+/* Which receiver app to launch/adopt for the resolved path: the low-latency
+ * Cast Streaming mirroring app when mirroring was chosen, otherwise the Default
+ * Media Receiver (the untouched HTTP-muxed path). @ctrl->use_mirroring is set
+ * before this is ever consulted (immediately for FORCE_ON/FORCE_OFF, at the
+ * pre-flight decision for AUTO). */
 static const gchar *
-cc_ctrl_target_app_id (void)
+cc_ctrl_target_app_id (CcCtrl *ctrl)
 {
-  return cc_mirroring_enabled () ? CC_MIRROR_APP_ID : CC_APP_ID;
+  return ctrl->use_mirroring ? CC_MIRROR_APP_ID : CC_APP_ID;
+}
+
+/* Arm the 5 s heartbeat that keeps the CASTV2 connection alive. Guarded so it
+ * is armed at most once per connection regardless of which path primed it. */
+static void
+cc_ctrl_arm_ping (CcCtrl *ctrl)
+{
+  g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
+  ctrl->ping_timeout_handle = g_timeout_add_seconds (5, G_SOURCE_FUNC (cc_ctrl_send_ping), ctrl);
+}
+
+/* Arm (or re-arm) the post-LAUNCH liveness watchdog. Called after every
+ * successful LAUNCH — FORCE_ON, FORCE_OFF and AUTO alike — so the connection
+ * recovers if the receiver never opens the launched app. Cleared the moment the
+ * app opens and in cc_ctrl_finish. */
+static void
+cc_ctrl_arm_launch_watchdog (CcCtrl *ctrl)
+{
+  g_clear_handle_id (&ctrl->launch_timeout_handle, g_source_remove);
+  ctrl->launch_timeout_handle =
+    g_timeout_add_seconds (CC_LAUNCH_TIMEOUT_S, cc_ctrl_launch_timeout_cb, ctrl);
 }
 
 /* SEND HELPER FUNCTIONS */
@@ -157,27 +194,24 @@ cc_ctrl_send_get_status (CcCtrl *ctrl, gchar *destination_id)
     }
 
   /* keeps the connection alive */
-  ctrl->ping_timeout_handle = g_timeout_add_seconds (5, G_SOURCE_FUNC (cc_ctrl_send_ping), ctrl);
+  cc_ctrl_arm_ping (ctrl);
 
   return TRUE;
 }
 
 static gboolean
-cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *appId)
+cc_ctrl_send_get_app_availability (CcCtrl              *ctrl,
+                                   gchar               *destination_id,
+                                   const gchar * const *app_ids,
+                                   guint                n_app_ids)
 {
-  g_debug ("CcCtrl: Sending GET_APP_AVAILABILITY for %s to %s", appId, destination_id);
-
   GArray *appIds = g_array_new (FALSE, FALSE, sizeof (gchar *));
 
-  g_array_append_val (appIds, appId);
-
-  /* When the mirroring path is opted in, also probe the low-latency Cast
-   * Streaming app so we can log whether this device supports it. Left out of
-   * the default path so its probe is byte-for-byte unchanged. */
-  if (cc_mirroring_enabled ())
+  for (guint i = 0; i < n_app_ids; i++)
     {
-      gchar *mirror = (gchar *) CC_MIRROR_APP_ID;
-      g_array_append_val (appIds, mirror);
+      gchar *id = (gchar *) app_ids[i];
+      g_debug ("CcCtrl: Sending GET_APP_AVAILABILITY for %s to %s", id, destination_id);
+      g_array_append_val (appIds, id);
     }
 
   gchar *json = cc_json_helper_build_string (
@@ -391,13 +425,31 @@ cc_ctrl_mirror_init (CcCtrl *ctrl, const gchar *transport_id, GError **error)
 
 /* HANDLE MESSAGE */
 
+/* Read availability["<app_id>"] == "APP_AVAILABLE" from an object the reader is
+ * already positioned on. Leaves the reader on the same object. */
+static gboolean
+cc_ctrl_read_availability (JsonReader *reader, const gchar *app_id)
+{
+  gboolean available = FALSE;
+
+  if (json_reader_read_member (reader, app_id))
+    available = (g_strcmp0 (json_reader_get_string_value (reader), "APP_AVAILABLE") == 0);
+  json_reader_end_member (reader);
+
+  return available;
+}
+
 static void
 cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
 {
-  g_autoptr(GError) error = NULL;
+  gboolean mirror_available = FALSE;
+  gboolean media_available = FALSE;
 
-  const gchar *target_app = cc_ctrl_target_app_id ();
-  gboolean app_available = FALSE;
+  /* A LAUNCH has already gone out (the AUTO pre-flight decided, or an earlier
+   * reply/fallback launched the app): ignore any late or duplicate reply so it
+   * cannot re-enter and send a second LAUNCH. */
+  if (ctrl->state >= CC_CTRL_STATE_LAUNCH_SENT)
+    return;
 
   if (!json_reader_read_member (reader, "availability"))
     {
@@ -405,24 +457,33 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
       return;
     }
 
-  if (json_reader_read_member (reader, target_app))
-    app_available = (g_strcmp0 (json_reader_get_string_value (reader), "APP_AVAILABLE") == 0);
-  json_reader_end_member (reader);
-
-  /* Diagnostic (Cast Streaming bring-up): does this device support the
-   * low-latency mirroring app? Logged at message level so it shows without
-   * G_MESSAGES_DEBUG. */
-  if (json_reader_read_member (reader, CC_MIRROR_APP_ID))
-    g_message ("CcCtrl: Cast mirroring app %s availability: %s",
-               CC_MIRROR_APP_ID, json_reader_get_string_value (reader));
-  json_reader_end_member (reader);
+  mirror_available = cc_ctrl_read_availability (reader, CC_MIRROR_APP_ID);
+  media_available = cc_ctrl_read_availability (reader, CC_APP_ID);
 
   json_reader_end_member (reader);   /* availability */
 
-  if (app_available && cc_ctrl_send_launch_app (ctrl, (gchar *) target_app))
-    return;
+  /* AUTO pre-flight: this reply is the whole decision. Cancel the safety
+   * timeout, pick the path and launch. */
+  if (ctrl->state == CC_CTRL_STATE_AVAILABILITY_SENT)
+    {
+      g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
+      cc_ctrl_select_and_launch (ctrl, mirror_available, TRUE);
+      return;
+    }
 
+  /* FORCE_ON/FORCE_OFF only reach here from the "foreign app open" branch: the
+  * path is already fixed, so just launch the chosen app if it is available. */
   {
+    const gchar *target_app = cc_ctrl_target_app_id (ctrl);
+    gboolean app_available = ctrl->use_mirroring ? mirror_available : media_available;
+
+    if (app_available && cc_ctrl_send_launch_app (ctrl, (gchar *) target_app))
+      {
+        ctrl->state = CC_CTRL_STATE_LAUNCH_SENT;
+        cc_ctrl_arm_launch_watchdog (ctrl);
+        return;
+      }
+
     GError *error_ = g_error_new (CC_ERROR,
                                   CC_ERROR_APP_UNAVAILABLE,
                                   "%s app is not available on the Chromecast device",
@@ -442,6 +503,15 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
   g_autofree gchar *parsed_payload = NULL;
 
+  /* AUTO pre-flight in progress: the path is not decided yet and the only thing
+   * we are waiting on is the GET_APP_AVAILABILITY reply. Ignore any receiver
+   * status until the decision (and the resulting LAUNCH) has been made. */
+  if (ctrl->state == CC_CTRL_STATE_AVAILABILITY_SENT)
+    {
+      g_debug ("CcCtrl: Ignoring RECEIVER_STATUS during availability pre-flight");
+      return;
+    }
+
   json_path_compile (path, "$.status.applications", NULL);
   app_status = json_path_match (path, json_parser_get_root (parser));
 
@@ -459,10 +529,11 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
       if (ctrl->state >= CC_CTRL_STATE_LAUNCH_SENT)
         return;
 
-      if (!cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id ()))
+      if (!cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id (ctrl)))
         return;
 
       ctrl->state = CC_CTRL_STATE_LAUNCH_SENT;
+      cc_ctrl_arm_launch_watchdog (ctrl);
       return;
     }
 
@@ -471,7 +542,7 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
   if (json_reader_read_element (reader, 0) && json_reader_read_element (reader, 0))
     {
-      const gchar *target_app = cc_ctrl_target_app_id ();
+      const gchar *target_app = cc_ctrl_target_app_id (ctrl);
 
       g_autofree gchar *appId = NULL;
       g_autofree gchar *sessionId = NULL;
@@ -509,11 +580,14 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
           g_debug ("CcCtrl: App is open");
           ctrl->state = CC_CTRL_STATE_APP_OPEN;
+          /* The launched app opened: the liveness watchdog has done its job. */
+          g_clear_handle_id (&ctrl->launch_timeout_handle, g_source_remove);
           ctrl->session_id = g_strdup (sessionId);
 
           /* Cast mirroring: negotiate over the webrtc namespace instead of
-           * loading HTTP-muxed media. */
-          if (cc_mirroring_enabled () && g_strcmp0 (appId, CC_MIRROR_APP_ID) == 0)
+           * loading HTTP-muxed media. target_app is
+           * CC_MIRROR_APP_ID here exactly when the mirror path was chosen. */
+          if (ctrl->use_mirroring)
             {
               if (transportId == NULL)
                 {
@@ -557,8 +631,15 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
           return;
         }
 
+      /* A LAUNCH has already gone out (the AUTO pre-flight decided, or the
+       * foreign-app availability reply launched the target app): a transient
+       * status still showing the previous app is nothing to act on. */
+      if (ctrl->state >= CC_CTRL_STATE_LAUNCH_SENT)
+        return;
+
       /* some other app is open, check if the target app is available */
-      if (!cc_ctrl_send_get_app_availability (ctrl, CC_DEFAULT_RECEIVER_ID, (gchar *) target_app))
+      const gchar *probe_ids[] = { target_app };
+      if (!cc_ctrl_send_get_app_availability (ctrl, CC_DEFAULT_RECEIVER_ID, probe_ids, 1))
         return;
     }
 }
@@ -598,7 +679,7 @@ cc_ctrl_handle_close (CcCtrl *ctrl, Cast__Channel__CastMessage *message)
 
   /* the app closed */
   g_debug ("CcCtrl: App sent a close message, launching again");
-  cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id ());
+  cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id (ctrl));
 }
 
 void
@@ -722,6 +803,12 @@ cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
   /* Stop the ping timer to prevent sending on a dead connection */
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
 
+  /* Drop the AUTO pre-flight fallback timer if it is still pending */
+  g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
+
+  /* Drop the post-LAUNCH liveness watchdog if it is still pending */
+  g_clear_handle_id (&ctrl->launch_timeout_handle, g_source_remove);
+
   ctrl->closure->end_stream (ctrl->closure->userdata, error);
 }
 
@@ -733,10 +820,128 @@ cc_ctrl_error_close_connection_cb (gpointer userdata, GError *error)
   cc_ctrl_close_connection (ctrl, error);
 }
 
+/* Ask the sink to build + wire the pipeline for the already-decided path
+ * (ctrl->use_mirroring). Returns TRUE once it is built; on FALSE the caller must
+ * stop — the connection has already been torn down.
+ *
+ * A build failure means a required codec is missing: the sink has populated its
+ * missing-codec lists and moved to its own ERROR state to surface that. We must
+ * NOT route this through cc_ctrl_close_connection -> end_stream, because that
+ * resets the sink state and would stomp the ERROR before the UI/D-Bus sees it.
+ * Just close the transport with cc_ctrl_finish (no end_stream callback). */
+static gboolean
+cc_ctrl_build_media_path (CcCtrl *ctrl)
+{
+  g_autoptr(GError) error = NULL;
+
+  if (ctrl->closure->build_media_path == NULL)
+    {
+      /* No builder wired (should never happen): fall back to the generic
+       * error-close so the connection does not dangle. */
+      GError *error_ = g_error_new (CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                                    "No media-path builder is configured");
+      g_warning ("CcCtrl: %s", error_->message);
+      cc_ctrl_close_connection (ctrl, error_);
+      return FALSE;
+    }
+
+  if (ctrl->closure->build_media_path (ctrl->closure->userdata, ctrl->use_mirroring, &error))
+    return TRUE;
+
+  g_warning ("CcCtrl: Could not build the %s media path: %s",
+             ctrl->use_mirroring ? "Cast mirroring" : "media receiver",
+             error ? error->message : "unknown error");
+  cc_ctrl_finish (ctrl);
+  return FALSE;
+}
+
+/* AUTO pre-flight resolution: combine the receiver's mirror-app availability
+ * with the local encoder capability, pick the path, have the sink build it and
+ * launch the chosen app. Also the availability-timeout fallback (called with
+ * mirror_available = FALSE, forcing the media receiver).
+ *
+ * @emit_unsupported_log gates the "receiver does not support Cast mirroring"
+ * message so it is emitted only for a genuine unavailable decision (a real
+ * GET_APP_AVAILABILITY reply), not the availability-timeout fallback — that path
+ * logs its own timeout reason and does not actually know the receiver's support. */
+static void
+cc_ctrl_select_and_launch (CcCtrl  *ctrl,
+                           gboolean mirror_available,
+                           gboolean emit_unsupported_log)
+{
+  gboolean local_ok;
+
+  local_ok = ctrl->closure->mirror_encoders_present != NULL &&
+             ctrl->closure->mirror_encoders_present (ctrl->closure->userdata);
+  ctrl->use_mirroring = mirror_available && local_ok;
+
+  if (ctrl->use_mirroring)
+    g_debug ("CcCtrl: receiver supports Cast mirroring; using the low-latency mirroring path");
+  else if (!mirror_available)
+    {
+      if (emit_unsupported_log)
+        g_debug ("CcCtrl: receiver does not support Cast mirroring; using the media receiver (higher latency)");
+    }
+  else
+    g_debug ("CcCtrl: no Cast mirroring encoder is available; using the media receiver (higher latency)");
+
+  if (!cc_ctrl_build_media_path (ctrl))
+    return;
+
+  if (!cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id (ctrl)))
+    return;
+
+  ctrl->state = CC_CTRL_STATE_LAUNCH_SENT;
+  cc_ctrl_arm_launch_watchdog (ctrl);
+}
+
+static gboolean
+cc_ctrl_availability_timeout_cb (gpointer userdata)
+{
+  CcCtrl *ctrl = (CcCtrl *) userdata;
+
+  ctrl->availability_timeout_handle = 0;
+
+  /* the reply already arrived (or we are tearing down): nothing to do */
+  if (ctrl->state != CC_CTRL_STATE_AVAILABILITY_SENT)
+    return G_SOURCE_REMOVE;
+
+  g_debug ("CcCtrl: Cast mirroring availability probe timed out; using the media receiver (higher latency)");
+  cc_ctrl_select_and_launch (ctrl, FALSE, FALSE);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* Post-LAUNCH liveness watchdog: a conforming receiver opens the app and emits
+ * a RECEIVER_STATUS (state -> APP_OPEN) well within CC_LAUNCH_TIMEOUT_S. If it
+ * has not, the LAUNCH went nowhere (e.g. an unknown appId silently dropped
+ * without a LAUNCH_ERROR); fail rather than hang. */
+static gboolean
+cc_ctrl_launch_timeout_cb (gpointer userdata)
+{
+  CcCtrl *ctrl = (CcCtrl *) userdata;
+
+  ctrl->launch_timeout_handle = 0;
+
+  /* the app opened (or we are already tearing down): nothing to do */
+  if (ctrl->state >= CC_CTRL_STATE_APP_OPEN)
+    return G_SOURCE_REMOVE;
+
+  GError *error_ = g_error_new (CC_ERROR,
+                                CC_ERROR_APP_UNAVAILABLE,
+                                "Receiver did not open the launched app within %d s",
+                                CC_LAUNCH_TIMEOUT_S);
+  g_warning ("CcCtrl: %s", error_->message);
+  cc_ctrl_close_connection (ctrl, error_);
+
+  return G_SOURCE_REMOVE;
+}
+
 void
 cc_ctrl_handshake_completed (gpointer userdata)
 {
   CcCtrl *ctrl = (CcCtrl *) userdata;
+  CcMirroringPref pref;
 
   g_debug ("CcCtrl: TLS handshake completed");
 
@@ -748,7 +953,38 @@ cc_ctrl_handshake_completed (gpointer userdata)
   /* since all network write calls are synchronous */
   ctrl->state = CC_CTRL_STATE_CONNECTED;
 
-  /* we can skip some message interchange if the mirroring app is already up */
+  pref = cc_mirroring_preference ();
+
+  if (pref == CC_MIRRORING_PREF_AUTO)
+    {
+      /* Pre-flight: probe BOTH apps and let the reply (or the safety timeout)
+       * decide the path before anything is launched or built. This GET_APP_-
+       * AVAILABILITY replaces the GET_STATUS that used to prime the keepalive,
+       * so arm the ping here. */
+      const gchar *probe_ids[] = { CC_MIRROR_APP_ID, CC_APP_ID };
+
+      if (!cc_ctrl_send_get_app_availability (ctrl, CC_DEFAULT_RECEIVER_ID,
+                                              probe_ids, G_N_ELEMENTS (probe_ids)))
+        return;
+
+      ctrl->state = CC_CTRL_STATE_AVAILABILITY_SENT;
+      cc_ctrl_arm_ping (ctrl);
+      ctrl->availability_timeout_handle =
+        g_timeout_add_seconds (CC_AVAILABILITY_TIMEOUT_S,
+                               cc_ctrl_availability_timeout_cb, ctrl);
+      return;
+    }
+
+  /* FORCE_ON / FORCE_OFF: the path is fixed up front, so skip the probe/gate.
+   * Build the pipeline now, then drive the original GET_STATUS -> RECEIVER_-
+   * STATUS -> LAUNCH flow unchanged (this keeps the media-receiver path
+   * byte-identical to before). */
+  ctrl->use_mirroring = (pref == CC_MIRRORING_PREF_FORCE_ON);
+
+  if (!cc_ctrl_build_media_path (ctrl))
+    return;
+
+  /* we can skip some message interchange if the app is already up */
   if (!cc_ctrl_send_get_status (ctrl, CC_DEFAULT_RECEIVER_ID))
     return;
 }
@@ -773,7 +1009,11 @@ cc_ctrl_connection_init (CcCtrl *ctrl, gchar *remote_address)
 
   g_debug ("CcCtrl: Initializing connection to %s", remote_address);
 
-  assert (ctrl->state == CC_CTRL_STATE_DISCONNECTED);
+  /* The sink reuses this CcCtrl across streams. If a prior session did not
+   * settle back to DISCONNECTED (e.g. it ended in ERROR), tear the residue down
+   * here rather than aborting on a stale state. */
+  if (ctrl->state != CC_CTRL_STATE_DISCONNECTED)
+    cc_ctrl_finish (ctrl);
 
   register_all_closures (ctrl);
 
@@ -810,6 +1050,8 @@ cc_ctrl_finish (CcCtrl *ctrl)
   g_debug ("CcCtrl: Finishing");
 
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
+  g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
+  g_clear_handle_id (&ctrl->launch_timeout_handle, g_source_remove);
 
   /* On a clean teardown, gracefully close the app and the virtual connection
    * over the still-live connection. On the ERROR path the connection is already

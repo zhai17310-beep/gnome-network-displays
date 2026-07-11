@@ -9,21 +9,50 @@
  */
 
 #include <errno.h>
+#include <string.h>
 #include <sys/random.h>
 
 #include "cc-webrtc.h"
 #include "cc-common.h"
 #include "cc-json-helper.h"
 
-gboolean
-cc_mirroring_enabled (void)
+/* Advertised video ceiling (OFFER maxBitRate). The OFFER must describe what we
+ * actually send: advertising a much larger envelope (e.g. 4K/60) while sending
+ * 1080p/30 makes the receiver drop the session. 8 Mbit matches the 1080p default
+ * send. A manual >1080p override advertising a larger envelope is a later
+ * (advertise-what-you-send) change. */
+#define CC_WEBRTC_VIDEO_MAX_BITRATE 8000000
+
+CcMirroringPref
+cc_mirroring_preference (void)
 {
-  static gint enabled = -1;
+  static const gchar * const affirmative[] = { "1", "on", "true", "yes", NULL };
+  static const gchar * const negative[] = { "0", "off", "false", "no", "none", NULL };
+  static gint pref = -1;
 
-  if (enabled < 0)
-    enabled = (g_getenv ("GND_CC_MIRRORING") != NULL) ? 1 : 0;
+  if (pref < 0)
+    {
+      const gchar *value = g_getenv ("GND_CC_MIRRORING");
 
-  return enabled != 0;
+      if (value == NULL || *value == '\0')
+        pref = CC_MIRRORING_PREF_AUTO;
+      else
+        {
+          g_autofree gchar *v = g_ascii_strdown (value, -1);
+
+          if (g_strv_contains (affirmative, v))
+            pref = CC_MIRRORING_PREF_FORCE_ON;
+          else if (g_strv_contains (negative, v))
+            pref = CC_MIRRORING_PREF_FORCE_OFF;
+          else
+            {
+              g_warning ("GND_CC_MIRRORING: unrecognized value '%s'; using automatic selection", value);
+              pref = CC_MIRRORING_PREF_AUTO;
+            }
+        }
+    }
+
+  return (CcMirroringPref) pref;
 }
 
 /* --- crypto RNG (getrandom(2), same source AirPlay protocol pairing uses) --- */
@@ -80,33 +109,46 @@ cc_webrtc_hex (const guint8 *bytes, gsize len)
 }
 
 gboolean
-cc_webrtc_stream_init_random (CcWebrtcStream *stream, gboolean is_video, gint index)
+cc_webrtc_stream_init_random (CcWebrtcStream *stream, CcWebrtcCodec codec, gint index)
 {
+  gboolean is_video = (codec != CC_WEBRTC_CODEC_OPUS);
   guint32 ssrc;
 
   stream->index = index;
   stream->is_video = is_video;
   stream->receiver_ssrc = 0; /* filled in from the ANSWER's ssrcs[] */
 
-  /* Spec RTP payload types (VP8=100 / Opus=96) rather than the AndroidTV hack
-   * (video 96 / audio 127): confirmed accepted on-device by the receiverTV Living
-   * Room receiver (webrtc ANSWER result:ok). */
-  if (is_video)
+  /* Spec RTP payload types (H264=101 / VP8=100 / Opus=96) rather than the
+   * AndroidTV hack (video 96 / audio 127): confirmed accepted on-device by the
+   * LGTV Living Room receiver (webrtc ANSWER result:ok). */
+  switch (codec)
     {
+    case CC_WEBRTC_CODEC_H264:
+      stream->codec_name = "h264";
+      stream->rtp_payload_type = 101;
+      stream->rtp_timebase = 90000;
+      break;
+
+    case CC_WEBRTC_CODEC_VP8:
       stream->codec_name = "vp8";
       stream->rtp_payload_type = 100;
       stream->rtp_timebase = 90000;
-      if (!cc_webrtc_random_ssrc (50001, 100000, &ssrc))
-        return FALSE;
-    }
-  else
-    {
+      break;
+
+    case CC_WEBRTC_CODEC_OPUS:
       stream->codec_name = "opus";
       stream->rtp_payload_type = 96;
       stream->rtp_timebase = 48000;
-      if (!cc_webrtc_random_ssrc (1, 50000, &ssrc))
-        return FALSE;
+      break;
+
+    default:
+      g_return_val_if_reached (FALSE);
     }
+
+  if (!cc_webrtc_random_ssrc (is_video ? 50001 : 1,
+                              is_video ? 100000 : 50000,
+                              &ssrc))
+    return FALSE;
   stream->ssrc = ssrc;
 
   /* An all-zero key/IV would silently ship weak media encryption in a later
@@ -129,21 +171,30 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
 
   if (s->is_video)
     {
-      /* ownership of the array (and the nodes in it) transfers to the builder */
+      /* ownership of the array (and the nodes in it) transfers to the builder.
+       * Advertise what we actually send (the 1080p default). Advertising a
+       * larger envelope than we send (e.g. 4K) makes the receiver drop the
+       * session, so a manual >1080p override must widen this AND raise the send
+       * together (a later advertise-what-you-send change). */
       GArray *resolutions = g_array_new (FALSE, FALSE, sizeof (JsonNode *));
-      JsonNode *r720 = cc_json_helper_build_node (
-        "width", CC_JSON_TYPE_INT, 1280,
-        "height", CC_JSON_TYPE_INT, 720,
-        NULL);
-      JsonNode *r360 = cc_json_helper_build_node (
-        "width", CC_JSON_TYPE_INT, 640,
-        "height", CC_JSON_TYPE_INT, 360,
-        NULL);
+      const struct { gint w, h;
+      } modes[] = {
+        { 1920, 1080 }, { 1280, 720 },
+      };
 
-      g_array_append_val (resolutions, r720);
-      g_array_append_val (resolutions, r360);
+      for (gsize i = 0; i < G_N_ELEMENTS (modes); i++)
+        {
+          JsonNode *r = cc_json_helper_build_node (
+            "width", CC_JSON_TYPE_INT, modes[i].w,
+            "height", CC_JSON_TYPE_INT, modes[i].h,
+            NULL);
+          g_array_append_val (resolutions, r);
+        }
 
-      /* the resolution nodes are consumed (transfer full) by the builder */
+      /* the resolution nodes are consumed (transfer full) by the builder.
+       * profile/level/protection/codecParameter are omitted for BOTH video
+       * codecs (openscreen's sender leaves them empty; a constraining
+       * codecParameter risks an ANSWER rejection). */
       return cc_json_helper_build_node (
         "index", CC_JSON_TYPE_INT, s->index,
         "type", CC_JSON_TYPE_STRING, "video_source",
@@ -151,9 +202,9 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
         "rtpProfile", CC_JSON_TYPE_STRING, "cast",
         "rtpPayloadType", CC_JSON_TYPE_INT, s->rtp_payload_type,
         "ssrc", CC_JSON_TYPE_INT, (gint) s->ssrc,
-        "maxFrameRate", CC_JSON_TYPE_STRING, "30000/1001",
+        "maxFrameRate", CC_JSON_TYPE_STRING, "30/1",
         "timeBase", CC_JSON_TYPE_STRING, time_base,
-        "maxBitRate", CC_JSON_TYPE_INT, 5000000,
+        "maxBitRate", CC_JSON_TYPE_INT, CC_WEBRTC_VIDEO_MAX_BITRATE,
         "targetDelay", CC_JSON_TYPE_INT, 400,
         "receiverRtcpEventLog", CC_JSON_TYPE_BOOLEAN, FALSE,
         "aesKey", CC_JSON_TYPE_STRING, aes_key,
@@ -180,18 +231,33 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
 }
 
 gchar *
-cc_webrtc_build_offer (const CcWebrtcStream *video,
+cc_webrtc_build_offer (const CcWebrtcStream *h264_video,
+                       const CcWebrtcStream *vp8_video,
                        const CcWebrtcStream *audio,
                        gint                  seq_num)
 {
-  /* ownership of the array (and the stream nodes) transfers to the builder */
+  /* ownership of the array (and the stream nodes) transfers to the builder.
+   * H.264 is listed FIRST as the preferred codec, but the receiver chooses via
+   * its own preference and reports the selected video index in the ANSWER's
+   * sendIndexes. */
   GArray *streams = g_array_new (FALSE, FALSE, sizeof (JsonNode *));
-  JsonNode *video_node = cc_webrtc_build_stream_node (video);
-  JsonNode *audio_node = cc_webrtc_build_stream_node (audio);
   JsonNode *offer;
 
-  g_array_append_val (streams, video_node);
-  g_array_append_val (streams, audio_node);
+  if (h264_video != NULL)
+    {
+      JsonNode *h264_node = cc_webrtc_build_stream_node (h264_video);
+      g_array_append_val (streams, h264_node);
+    }
+
+  {
+    JsonNode *vp8_node = cc_webrtc_build_stream_node (vp8_video);
+    g_array_append_val (streams, vp8_node);
+  }
+
+  {
+    JsonNode *audio_node = cc_webrtc_build_stream_node (audio);
+    g_array_append_val (streams, audio_node);
+  }
 
   offer = cc_json_helper_build_node (
     "castMode", CC_JSON_TYPE_STRING, "mirroring",
@@ -234,6 +300,47 @@ cc_webrtc_read_int_array (JsonReader *reader, const gchar *member, GArray *out, 
         }
     }
   json_reader_end_member (reader);
+}
+
+/* Read the current value as a frame rate: openscreen serialises a
+ * SimpleFraction as the string "num/den" (or "num"), but a plain number is
+ * tolerated too. Returns 0 on anything unparseable. */
+static gdouble
+cc_webrtc_read_frame_rate (JsonReader *reader)
+{
+  JsonNode *node = json_reader_get_value (reader);
+  GType value_type;
+
+  if (node == NULL || !JSON_NODE_HOLDS_VALUE (node))
+    return 0.0;
+
+  value_type = json_node_get_value_type (node);
+
+  if (value_type == G_TYPE_STRING)
+    {
+      const gchar *s = json_node_get_string (node);
+      const gchar *slash;
+
+      if (s == NULL || *s == '\0')
+        return 0.0;
+
+      slash = strchr (s, '/');
+      if (slash != NULL)
+        {
+          gdouble num = g_ascii_strtod (s, NULL);
+          gdouble den = g_ascii_strtod (slash + 1, NULL);
+
+          return den != 0.0 ? num / den : 0.0;
+        }
+      return g_ascii_strtod (s, NULL);
+    }
+
+  if (value_type == G_TYPE_INT64)
+    return (gdouble) json_node_get_int (node);
+  if (value_type == G_TYPE_DOUBLE)
+    return json_node_get_double (node);
+
+  return 0.0;
 }
 
 gboolean
@@ -315,6 +422,38 @@ cc_webrtc_parse_answer (const gchar    *json,
 
   out->ssrcs = g_array_new (FALSE, FALSE, sizeof (guint32));
   cc_webrtc_read_int_array (reader, "ssrcs", out->ssrcs, TRUE);
+
+  /* Optional answer.display.dimensions {width,height,frameRate}: the receiver's
+   * advertised display, used to pick the send resolution (default 1080p when
+   * absent). */
+  if (json_reader_read_member (reader, "display"))
+    {
+      if (json_reader_read_member (reader, "dimensions"))
+        {
+          gint w = 0, h = 0;
+
+          if (json_reader_read_member (reader, "width"))
+            w = (gint) json_reader_get_int_value (reader);
+          json_reader_end_member (reader);
+
+          if (json_reader_read_member (reader, "height"))
+            h = (gint) json_reader_get_int_value (reader);
+          json_reader_end_member (reader);
+
+          if (json_reader_read_member (reader, "frameRate"))
+            out->display_framerate = cc_webrtc_read_frame_rate (reader);
+          json_reader_end_member (reader);
+
+          if (w > 0 && h > 0)
+            {
+              out->display_width = (guint) w;
+              out->display_height = (guint) h;
+              out->has_display = TRUE;
+            }
+        }
+      json_reader_end_member (reader);   /* dimensions */
+    }
+  json_reader_end_member (reader);       /* display */
 
   json_reader_end_member (reader);   /* answer */
 

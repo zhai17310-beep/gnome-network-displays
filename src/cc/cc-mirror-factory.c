@@ -1,8 +1,9 @@
 /* cc-mirror-factory.c
  *
  * Cast Streaming ("mirroring") media sender. Two GStreamer pipelines (video
- * VP8, audio Opus — separated like ApMediaFactory so an audio capture
- * fault cannot tear the mirror down) tapped by appsinks. Each encoded frame
+ * H.264 or VP8, whichever the receiver chose from our OFFER; audio Opus —
+ * separated like ApMediaFactory so an audio capture fault cannot tear the
+ * mirror down) tapped by appsinks. Each encoded frame
  * is AES-128-CTR encrypted, Cast-RTP packetized and sent as UDP datagrams to
  * the receiver port negotiated in the webrtc ANSWER.
  *
@@ -20,6 +21,7 @@
 #include "cc-cast-rtcp.h"
 #include "cc-cast-rtp.h"
 #include "cc-common.h"
+#include "../nd-media-encoders.h"
 
 #include <gio/gio.h>
 #include <gst/app/gstappsink.h>
@@ -117,6 +119,10 @@ typedef struct
 /* At most one PLI-forced key frame per 500 ms. */
 #define CC_MIRROR_FORCE_KEY_FRAME_MIN_INTERVAL_US G_GINT64_CONSTANT (500000)
 
+/* Video encoder target bitrate (matches the OFFER's maxBitRate); 8 Mbit sized
+ * for the 1080p default. */
+#define CC_MIRROR_VIDEO_BITRATE 8000000
+
 struct _CcMirrorFactory
 {
   GObject     parent_instance;
@@ -160,6 +166,17 @@ struct _CcMirrorFactory
   /* Sink-side kill switch (e.g. opusenc missing): never build the audio
    * pipeline, mirror video-only. */
   gboolean audio_disabled;
+
+  /* Receiver's advertised display (ANSWER display.dimensions; 0 = absent) and
+   * the manual override from set_resolution (0 = automatic). Together they pick
+   * the raw-video capsfilter's send resolution (default 1080p, clamped to the
+   * display). See cc_mirror_factory_send_resolution. */
+  guint    display_width;
+  guint    display_height;
+  gdouble  display_framerate;
+  guint    requested_width;
+  guint    requested_height;
+  gdouble  requested_framerate;
 
   gboolean running;
 };
@@ -1159,6 +1176,144 @@ cc_mirror_make_element (const gchar *factory_name, const gchar *name)
   return element;
 }
 
+/* Pick the raw-video send resolution/framerate for the sink capsfilter.
+ *
+ * A manual set_resolution override (requested_* != 0) wins; otherwise the
+ * default is 1080p clamped to the receiver's advertised display: a display >=
+ * 1080 tall gets 1920x1080, a smaller one its own dimensions, and an ANSWER
+ * without a display gets 1080p. The framerate is the requested one, else 30.
+ * The result is always clamped to the OFFER's advertised envelope
+ * (<= 1920x1080, <= 30 fps) so we never send what the receiver did not agree to. */
+static void
+cc_mirror_factory_send_resolution (CcMirrorFactory *self,
+                                   guint           *out_width,
+                                   guint           *out_height,
+                                   gint            *out_framerate)
+{
+  guint width, height;
+
+  if (self->requested_width > 0 && self->requested_height > 0)
+    {
+      width = self->requested_width;
+      height = self->requested_height;
+    }
+  else if (self->display_width > 0 && self->display_height > 0)
+    {
+      if (self->display_height >= 1080)
+        {
+          width = 1920;
+          height = 1080;
+        }
+      else
+        {
+          width = self->display_width;
+          height = self->display_height;
+        }
+    }
+  else
+    {
+      width = 1920;
+      height = 1080;
+    }
+
+  *out_framerate = self->requested_framerate > 0.0 ?
+                   (gint) (self->requested_framerate + 0.5) : 30;
+
+  /* Clamp to the OFFER's advertised envelope (1080p/30). The OFFER must match
+   * what we send or the receiver drops the session, so a manual >1080p override
+   * needs the OFFER widened in lockstep (a later advertise-what-you-send
+   * change); until then, cap the send here. */
+  *out_width = MIN (width, 1920);
+  *out_height = MIN (height, 1080);
+  *out_framerate = MIN (*out_framerate, 30);
+}
+
+/* Target bitrate scaled to the send resolution (the OFFER's maxBitRate is the
+ * 4K ceiling): ~20 Mbit at 4K, 8 at 1080p, 4 at 720p, 2.5 below. */
+static gint
+cc_mirror_video_bitrate_for (guint height)
+{
+  if (height >= 2160)
+    return 20000000;
+  if (height >= 1080)
+    return 8000000;
+  if (height >= 720)
+    return 4000000;
+  return 2500000;
+}
+
+/* Build the H.264 encoder, hardware-first (vah264enc -> vaapih264enc ->
+ * x264enc). No B-frames on any of them: the mirror's ref_frame_id=N-1 model
+ * assumes each frame references its predecessor, and B-frames also add latency.
+ * @gop bounds the key-frame interval; @bitrate is applied where the encoder
+ * takes one (kbps for the va/x264 elements). Named "cc-mirror-video-encoder"
+ * like the VP8 encoder so set_resolution's reconfigure finds it. Returns a
+ * floating ref, or NULL if no H.264 encoder is available. */
+static GstElement *
+cc_mirror_make_h264_encoder (gint gop, gint bitrate)
+{
+  GstElement *encoder;
+
+  if (nd_media_element_present ("vah264enc"))
+    {
+      NdMediaRateControl rc;
+
+      encoder = cc_mirror_make_element ("vah264enc", "cc-mirror-video-encoder");
+      if (encoder == NULL)
+        return NULL;
+      g_object_set (encoder,
+                    "b-frames", (guint) 0,   /* no B-frames (see above) */
+                    "ref-frames", (guint) 1, /* ref_frame_id = N-1 model */
+                    "key-int-max", (guint) gop,
+                    NULL);
+      rc = nd_media_encoder_apply_rate_control (encoder);
+      if (nd_media_rate_control_uses_bitrate (rc) &&
+          g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "bitrate"))
+        g_object_set (encoder, "bitrate", (guint) (bitrate / 1000), NULL); /* kbps */
+      return encoder;
+    }
+
+  if (nd_media_element_present ("vaapih264enc"))
+    {
+      encoder = cc_mirror_make_element ("vaapih264enc", "cc-mirror-video-encoder");
+      if (encoder == NULL)
+        return NULL;
+      /* Left on CQP, the only mode every VAAPI driver implements (see the CC
+       * media factory's note): do NOT apply_rate_control. max-bframes
+       * defaults to 1, so 0 must be set explicitly. */
+      g_object_set (encoder,
+                    "max-bframes", (guint) 0,
+                    "refs", (guint) 1,       /* ref_frame_id = N-1 model */
+                    "keyframe-period", (guint) gop,
+                    "prediction-type", 1,
+                    "compliance-mode", 0,
+                    NULL);
+      return encoder;
+    }
+
+  if (nd_media_element_present ("x264enc"))
+    {
+      encoder = cc_mirror_make_element ("x264enc", "cc-mirror-video-encoder");
+      if (encoder == NULL)
+        return NULL;
+      gst_preset_load_preset (GST_PRESET (encoder), "Zero Latency");
+      gst_preset_load_preset (GST_PRESET (encoder), "Profile Main");
+      /* Force bframes=0 explicitly: the presets do not reliably set it, and a
+       * B-frame would break the ref_frame_id=N-1 model. */
+      g_object_set (encoder,
+                    "bframes", (guint) 0,
+                    "tune", 0x00000004,        /* zerolatency */
+                    "speed-preset", (guint) 1, /* ultrafast */
+                    "key-int-max", (guint) gop,
+                    "bitrate", (guint) (bitrate / 1000), /* kbps */
+                    NULL);
+      return encoder;
+    }
+
+  g_warning ("CcMirrorFactory: No H.264 encoder available (vah264enc/vaapih264enc/x264enc)");
+  return NULL;
+}
+
 static GstBin *
 cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
 {
@@ -1169,8 +1324,18 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
    * refs it instead of adopting our ref; drop ours on scope exit. */
   g_autoptr(GstElement) source = NULL;
   GstElement *scale, *sinkfilter, *convert, *queue_pre_encoder;
-  GstElement *encoder, *codecfilter, *appsink;
+  GstElement *encoder, *parser = NULL, *codecfilter, *appsink;
+  /* The receiver selected the codec in the ANSWER; the OFFER stream copied into
+   * self->video carries it. */
+  gboolean is_h264 = g_strcmp0 (self->video.params.codec_name, "h264") == 0;
+  guint send_width, send_height;
+  gint send_framerate, gop;
   gboolean success = TRUE;
+
+  cc_mirror_factory_send_resolution (self, &send_width, &send_height, &send_framerate);
+  /* ~1 s GOP (as the CC media factory's H.264 path does); RTCP PLI forces extra
+   * key frames on decode errors. */
+  gop = send_framerate > 0 ? send_framerate : 30;
 
   g_signal_emit (self, signals[SIGNAL_CREATE_SOURCE], 0, &source);
   if (!source)
@@ -1186,9 +1351,9 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
   g_object_set (scale, "add-borders", TRUE, NULL);
   success &= gst_bin_add (bin, scale);
 
-  /* Pin the raw caps to what the OFFER advertised (resolutions max 1280x720,
-   * maxFrameRate 30000/1001; see cc_webrtc_build_stream_node) so we never
-   * send outside the negotiated envelope. */
+  /* Pin the raw caps to the send resolution (default 1080p, clamped to the
+   * receiver's advertised display; see cc_mirror_factory_send_resolution) at
+   * the OFFER's 30 fps envelope. Rewritten live by set_resolution. */
   sinkfilter = cc_mirror_make_element ("capsfilter", "cc-mirror-sinkfilter");
   if (sinkfilter == NULL)
     return NULL;
@@ -1198,9 +1363,9 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
    * borders requested above — and receivers assume square pixels, so the
    * picture arrives stretched. */
   caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30000, 1001,
-                              "width", G_TYPE_INT, 1280,
-                              "height", G_TYPE_INT, 720,
+                              "framerate", GST_TYPE_FRACTION, send_framerate, 1,
+                              "width", G_TYPE_INT, (gint) send_width,
+                              "height", G_TYPE_INT, (gint) send_height,
                               "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
   g_object_set (sinkfilter, "caps", caps, NULL);
@@ -1217,32 +1382,61 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
     return NULL;
   success &= gst_bin_add (bin, queue_pre_encoder);
 
-  encoder = cc_mirror_make_element ("vp8enc", "cc-mirror-video-encoder");
-  if (encoder == NULL)
-    return NULL;
-  g_object_set (encoder,
-                "deadline", (gint64) 1, /* realtime: never miss the frame deadline */
-                "cpu-used", -6, /* WebRTC-grade speed; negative lets libvpx shed quality to hold realtime */
-                "end-usage", 1, /* Rate control mode: Constant Bit Rate (CBR) */
-                "target-bitrate", 5000000, /* matches the OFFER's maxBitRate */
-                "keyframe-mode", 1, /* Keyframe placement: auto (bounded below) */
-                "keyframe-max-dist", 90, /* ~3 s @ 30 fps; RTCP PLI recovery is a later phase */
-                "lag-in-frames", 0, /* no lookahead: zero added latency */
-                "error-resilient", 1, /* default flag: inter frames tolerate UDP loss */
-                "auto-alt-ref", FALSE, /* alt-ref needs lag-in-frames > 0 (invisible frames) */
-                "static-threshold", 100, /* gst-recommended value for screen sharing */
-                "max-quantizer", 56, /* bound the worst-case frame quality */
-                "buffer-initial-size", 100, /* ms; sized for the 400 ms Cast targetDelay */
-                "buffer-optimal-size", 120, /* ms */
-                "buffer-size", 150, /* ms */
-                "resize-allowed", FALSE, /* Disable spatial resampling */
-                NULL);
-  success &= gst_bin_add (bin, encoder);
+  if (is_h264)
+    {
+      encoder = cc_mirror_make_h264_encoder (gop, cc_mirror_video_bitrate_for (send_height));
+      if (encoder == NULL)
+        return NULL;
+      success &= gst_bin_add (bin, encoder);
 
-  codecfilter = cc_mirror_make_element ("capsfilter", "cc-mirror-codecfilter");
-  if (codecfilter == NULL)
-    return NULL;
-  caps = gst_caps_from_string ("video/x-vp8");
+      /* config-interval=-1 repeats SPS/PPS on every IDR so a keyframe AU is
+       * self-contained (SPS/PPS inline); alignment=au keeps one buffer = one
+       * access unit, which the delta-unit keyframe detection depends on. */
+      parser = cc_mirror_make_element ("h264parse", "cc-mirror-h264parse");
+      if (parser == NULL)
+        return NULL;
+      g_object_set (parser, "config-interval", (gint) - 1, NULL);
+      success &= gst_bin_add (bin, parser);
+
+      codecfilter = cc_mirror_make_element ("capsfilter", "cc-mirror-codecfilter");
+      if (codecfilter == NULL)
+        return NULL;
+      /* Annex-B byte-stream (NOT "avc"/AVCC — that is the muxed path and is a
+       * black screen here); one access unit per buffer. Main profile, not the
+       * encoder's default High: Chrome's Cast sender uses Main, and the
+       * receiver's low-latency H.264 decoder renders black on High. The caps
+       * request propagates upstream so the encoder produces Main. */
+      caps = gst_caps_from_string ("video/x-h264,stream-format=byte-stream,alignment=au,profile=main");
+    }
+  else
+    {
+      encoder = cc_mirror_make_element ("vp8enc", "cc-mirror-video-encoder");
+      if (encoder == NULL)
+        return NULL;
+      g_object_set (encoder,
+                    "deadline", (gint64) 1, /* realtime: never miss the frame deadline */
+                    "cpu-used", -6, /* WebRTC-grade speed; negative lets libvpx shed quality to hold realtime */
+                    "end-usage", 1, /* Rate control mode: Constant Bit Rate (CBR) */
+                    "target-bitrate", cc_mirror_video_bitrate_for (send_height), /* scaled to the send resolution */
+                    "keyframe-mode", 1, /* Keyframe placement: auto (bounded below) */
+                    "keyframe-max-dist", 90, /* ~3 s @ 30 fps; RTCP PLI forces extra key frames */
+                    "lag-in-frames", 0, /* no lookahead: zero added latency */
+                    "error-resilient", 1, /* default flag: inter frames tolerate UDP loss */
+                    "auto-alt-ref", FALSE, /* alt-ref needs lag-in-frames > 0 (invisible frames) */
+                    "static-threshold", 100, /* gst-recommended value for screen sharing */
+                    "max-quantizer", 56, /* bound the worst-case frame quality */
+                    "buffer-initial-size", 100, /* ms; comfortably inside the Cast targetDelay */
+                    "buffer-optimal-size", 120, /* ms */
+                    "buffer-size", 150, /* ms */
+                    "resize-allowed", FALSE, /* Disable spatial resampling */
+                    NULL);
+      success &= gst_bin_add (bin, encoder);
+
+      codecfilter = cc_mirror_make_element ("capsfilter", "cc-mirror-codecfilter");
+      if (codecfilter == NULL)
+        return NULL;
+      caps = gst_caps_from_string ("video/x-vp8");
+    }
   g_object_set (codecfilter, "caps", caps, NULL);
   g_clear_pointer (&caps, gst_caps_unref);
   success &= gst_bin_add (bin, codecfilter);
@@ -1266,9 +1460,16 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
   g_set_object (&self->video_appsink, appsink);
   success &= gst_bin_add (bin, appsink);
 
-  success &= gst_element_link_many (source, scale, sinkfilter, convert,
-                                    queue_pre_encoder, encoder, codecfilter,
-                                    appsink, NULL);
+  /* H.264 inserts h264parse (Annex-B/config-interval) between the encoder and
+   * the codec caps; VP8 links straight through. */
+  if (parser != NULL)
+    success &= gst_element_link_many (source, scale, sinkfilter, convert,
+                                      queue_pre_encoder, encoder, parser,
+                                      codecfilter, appsink, NULL);
+  else
+    success &= gst_element_link_many (source, scale, sinkfilter, convert,
+                                      queue_pre_encoder, encoder, codecfilter,
+                                      appsink, NULL);
 
   GST_DEBUG_BIN_TO_DOT_FILE (bin, GST_DEBUG_GRAPH_SHOW_ALL, "cc-mirror-video-bin");
   if (!success)
@@ -1436,9 +1637,9 @@ cc_mirror_stream_init (CcMirrorStream *stream, const CcWebrtcStream *params)
   stream->rtp_seq = (guint16) g_random_int ();
   stream->last_rtp_timestamp = 0;
   /* One nominal frame duration, used when a buffer has no PTS: video
-   * 90000*1001/30000 ticks (the OFFER's 30000/1001 fps), audio 480 ticks
+   * 90000/30 ticks (the OFFER's 30 fps), audio 480 ticks
    * (10 ms Opus frames at 48 kHz). */
-  stream->pts_none_step = params->is_video ? (90000 * 1001 / 30000) : 480;
+  stream->pts_none_step = params->is_video ? (90000 / 30) : 480;
   g_atomic_int_set (&stream->consecutive_send_failures, 0);
   g_atomic_int_set (&stream->send_failure_reported, FALSE);
   g_atomic_int_set (&stream->backpressure_drops, 0);
@@ -1480,6 +1681,9 @@ cc_mirror_factory_start (CcMirrorFactory      *self,
                          guint16               udp_port,
                          const CcWebrtcStream *video,
                          const CcWebrtcStream *audio,
+                         guint                 display_width,
+                         guint                 display_height,
+                         gdouble               display_framerate,
                          GError              **error)
 {
   g_autoptr(GInetAddress) inet_addr = NULL;
@@ -1493,6 +1697,14 @@ cc_mirror_factory_start (CcMirrorFactory      *self,
 
   if (self->running)
     return TRUE;
+
+  /* Stashed for the send-resolution decision when the video bin is built (and
+   * for later live set_resolution calls in automatic mode). display_framerate is
+   * informational only: the mirror always sends at 30 fps regardless of the
+   * panel's refresh rate, so it never constrains the send rate. */
+  self->display_width = display_width;
+  self->display_height = display_height;
+  self->display_framerate = display_framerate;
 
   cc_mirror_stream_init (&self->video, video);
   /* @audio is NULL when the receiver's ANSWER did not accept the audio
@@ -1719,6 +1931,33 @@ cc_mirror_factory_set_audio_enabled (CcMirrorFactory *self,
   g_return_if_fail (CC_IS_MIRROR_FACTORY (self));
 
   self->audio_disabled = !enabled;
+}
+
+gboolean
+cc_mirror_factory_set_resolution (CcMirrorFactory *self,
+                                  guint            width,
+                                  guint            height,
+                                  gdouble          framerate)
+{
+  g_return_val_if_fail (CC_IS_MIRROR_FACTORY (self), FALSE);
+
+  /* Remember the request; 0 = automatic (display-derived default). Applied when
+   * the video bin is (re)built if the pipeline is not up yet. */
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_framerate = framerate;
+
+  /* Do NOT re-pin the pipeline caps on a live stream. The resolution is fixed
+   * by the OFFER/ANSWER, and swapping the encoded size mid-session hands the
+   * receiver a stream that no longer matches what it negotiated — it freezes.
+   * The request is stored above and applied when the video bin is rebuilt on
+   * the next connect. (A true live change needs a fresh OFFER/ANSWER
+   * renegotiation, tracked separately.) */
+  g_debug ("CcMirrorFactory: resolution %ux%u@%.2f stored; applies on reconnect "
+           "(Cast cannot change resolution mid-session without re-negotiating)",
+           width, height, framerate);
+
+  return TRUE;
 }
 
 static void

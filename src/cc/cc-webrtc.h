@@ -19,13 +19,22 @@ G_BEGIN_DECLS
  * operate on it. Forward-declared to avoid a circular include. */
 typedef struct _CcCtrl CcCtrl;
 
+/* Codec of an offered stream. The mirror path offers two video codecs (H.264
+ * preferred, VP8 fallback) plus Opus audio; the receiver picks one video codec
+ * and reports the accepted OFFER index in the ANSWER's sendIndexes. */
+typedef enum {
+  CC_WEBRTC_CODEC_H264,   /* video, rtpPayloadType 101, "h264" */
+  CC_WEBRTC_CODEC_VP8,    /* video, rtpPayloadType 100, "vp8"  */
+  CC_WEBRTC_CODEC_OPUS,   /* audio, rtpPayloadType 96,  "opus" */
+} CcWebrtcCodec;
+
 /* One offered stream (audio or video). The random per-stream ssrc/key/iv are
  * kept so later phases (RTP + AES-128-CTR) can reuse them. */
 typedef struct
 {
   gint         index;
   gboolean     is_video;
-  const gchar *codec_name;      /* "vp8" (video) / "opus" (audio) */
+  const gchar *codec_name;      /* "h264"/"vp8" (video) / "opus" (audio) */
   gint         rtp_payload_type;
   gint         rtp_timebase;    /* 90000 video, 48000 audio */
   guint32      ssrc;
@@ -48,27 +57,51 @@ typedef struct
   GArray  *ssrcs;           /* element-type guint32 (receiver RTCP feedback) */
   gint     error_code;
   gchar   *error_desc;
+
+  /* Receiver's advertised display (answer.display.dimensions), used to pick the
+   * send resolution. @has_display is FALSE when the ANSWER omits it, in which
+   * case the sender defaults to 1080p. */
+  gboolean has_display;
+  guint    display_width;
+  guint    display_height;
+  gdouble  display_framerate;
 } CcWebrtcAnswer;
 
 /* Opaque per-session negotiation context, owned by CcCtrl. */
 typedef struct _CcWebrtc CcWebrtc;
 
-/* Env-var gate (checked once, cached). Returns TRUE when GND_CC_MIRRORING is
- * set, opting into the Cast Streaming path instead of the default media path. */
-gboolean cc_mirroring_enabled (void);
+/* User override for the Cast Streaming ("mirroring") path, read once from the
+* GND_CC_MIRRORING env var and cached:
+*   unset / empty                    -> CC_MIRRORING_PREF_AUTO      (runtime pre-flight decides)
+*   "1" / "on" / "true" / "yes"      -> CC_MIRRORING_PREF_FORCE_ON  (always mirroring)
+*   "0" / "off" / "false" / "no" / "none" -> CC_MIRRORING_PREF_FORCE_OFF (always the media receiver)
+*   any other value                  -> CC_MIRRORING_PREF_AUTO, with a warning
+* AUTO is the default: GND probes the receiver + local encoders and picks the
+* low-latency mirroring path when both support it, else the media receiver. */
+typedef enum {
+  CC_MIRRORING_PREF_AUTO,
+  CC_MIRRORING_PREF_FORCE_ON,
+  CC_MIRRORING_PREF_FORCE_OFF,
+} CcMirroringPref;
+
+CcMirroringPref cc_mirroring_preference (void);
 
 /* --- pure helpers (no socket, unit-testable) --- */
 
-/* Fill @stream with codec defaults for its kind plus a cryptographically
- * random ssrc (openscreen range: audio 1..50000, video 50001..100000),
- * aes_key and aes_iv_mask. */
+/* Fill @stream with codec defaults for @codec plus a cryptographically random
+ * ssrc (openscreen range: audio 1..50000, video 50001..100000), aes_key and
+ * aes_iv_mask. */
 gboolean cc_webrtc_stream_init_random (CcWebrtcStream *stream,
-                                       gboolean        is_video,
+                                       CcWebrtcCodec   codec,
                                        gint            index);
 
 /* Build the OFFER envelope { type:OFFER, seqNum, offer:{ castMode,
- * supportedStreams:[video, audio] } } as a JSON string. Caller frees. */
-gchar *cc_webrtc_build_offer (const CcWebrtcStream *video,
+ * supportedStreams:[…] } } as a JSON string. The video codecs are offered
+ * H.264-first (preferred) then VP8; @h264_video may be NULL to offer VP8 only
+ * (no local H.264 encoder). The receiver picks one video codec and reports the
+ * accepted index in the ANSWER. Caller frees. */
+gchar *cc_webrtc_build_offer (const CcWebrtcStream *h264_video,
+                              const CcWebrtcStream *vp8_video,
                               const CcWebrtcStream *audio,
                               gint                  seq_num);
 

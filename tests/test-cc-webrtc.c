@@ -16,25 +16,36 @@ fill_seq (guint8 *buf, gsize len, guint8 start)
     buf[i] = (guint8) (start + i);
 }
 
-/* A fixed video (vp8) + audio (opus) offer must serialise with the mirroring
- * castMode, two supportedStreams and the right codec/payload/timeBase, with
- * per-stream aesKey/aesIvMask as exactly 32 lowercase hex chars. */
+/* An h264 + vp8 + audio (opus) offer must serialise with the mirroring
+ * castMode, three supportedStreams (H.264 first, then VP8, then audio) and the
+ * right codec/payload/timeBase, with per-stream aesKey/aesIvMask as exactly 32
+ * lowercase hex chars. */
 static void
 test_build_offer (void)
 {
-  CcWebrtcStream video = { 0 };
+  CcWebrtcStream h264 = { 0 };
+  CcWebrtcStream vp8 = { 0 };
   CcWebrtcStream audio = { 0 };
 
-  video.index = 0;
-  video.is_video = TRUE;
-  video.codec_name = "vp8";
-  video.rtp_payload_type = 100;
-  video.rtp_timebase = 90000;
-  video.ssrc = 60000;
-  fill_seq (video.aes_key, sizeof video.aes_key, 0x00);
-  fill_seq (video.aes_iv_mask, sizeof video.aes_iv_mask, 0x10);
+  h264.index = 0;
+  h264.is_video = TRUE;
+  h264.codec_name = "h264";
+  h264.rtp_payload_type = 101;
+  h264.rtp_timebase = 90000;
+  h264.ssrc = 70000;
+  fill_seq (h264.aes_key, sizeof h264.aes_key, 0x40);
+  fill_seq (h264.aes_iv_mask, sizeof h264.aes_iv_mask, 0x50);
 
-  audio.index = 1;
+  vp8.index = 1;
+  vp8.is_video = TRUE;
+  vp8.codec_name = "vp8";
+  vp8.rtp_payload_type = 100;
+  vp8.rtp_timebase = 90000;
+  vp8.ssrc = 60000;
+  fill_seq (vp8.aes_key, sizeof vp8.aes_key, 0x00);
+  fill_seq (vp8.aes_iv_mask, sizeof vp8.aes_iv_mask, 0x10);
+
+  audio.index = 2;
   audio.is_video = FALSE;
   audio.codec_name = "opus";
   audio.rtp_payload_type = 96;
@@ -43,7 +54,7 @@ test_build_offer (void)
   fill_seq (audio.aes_key, sizeof audio.aes_key, 0x20);
   fill_seq (audio.aes_iv_mask, sizeof audio.aes_iv_mask, 0x30);
 
-  g_autofree gchar *json = cc_webrtc_build_offer (&video, &audio, 7);
+  g_autofree gchar *json = cc_webrtc_build_offer (&h264, &vp8, &audio, 7);
   g_assert_nonnull (json);
 
   g_autoptr(JsonParser) parser = json_parser_new ();
@@ -68,10 +79,42 @@ test_build_offer (void)
 
   g_assert_true (json_reader_read_member (reader, "supportedStreams"));
   g_assert_true (json_reader_is_array (reader));
-  g_assert_cmpint (json_reader_count_elements (reader), ==, 2);
+  g_assert_cmpint (json_reader_count_elements (reader), ==, 3);
 
-  /* stream 0: video (vp8) */
+  /* stream 0: video (h264), the preferred codec listed first */
   g_assert_true (json_reader_read_element (reader, 0));
+
+  g_assert_true (json_reader_read_member (reader, "type"));
+  g_assert_cmpstr (json_reader_get_string_value (reader), ==, "video_source");
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "codecName"));
+  g_assert_cmpstr (json_reader_get_string_value (reader), ==, "h264");
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "rtpPayloadType"));
+  g_assert_cmpint (json_reader_get_int_value (reader), ==, 101);
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "timeBase"));
+  g_assert_cmpstr (json_reader_get_string_value (reader), ==, "1/90000");
+  json_reader_end_member (reader);
+
+  /* H.264 must NOT constrain the codec: no profile/level/codecParameter. */
+  g_assert_false (json_reader_read_member (reader, "profile"));
+  json_reader_end_member (reader);
+  g_assert_false (json_reader_read_member (reader, "level"));
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "resolutions"));
+  g_assert_true (json_reader_is_array (reader));
+  g_assert_cmpint (json_reader_count_elements (reader), ==, 2);
+  json_reader_end_member (reader);
+
+  json_reader_end_element (reader);   /* h264 */
+
+  /* stream 1: video (vp8) */
+  g_assert_true (json_reader_read_element (reader, 1));
 
   g_assert_true (json_reader_read_member (reader, "type"));
   g_assert_cmpstr (json_reader_get_string_value (reader), ==, "video_source");
@@ -106,10 +149,10 @@ test_build_offer (void)
   g_assert_cmpint (json_reader_count_elements (reader), ==, 2);
   json_reader_end_member (reader);
 
-  json_reader_end_element (reader);   /* video */
+  json_reader_end_element (reader);   /* vp8 */
 
-  /* stream 1: audio (opus) */
-  g_assert_true (json_reader_read_element (reader, 1));
+  /* stream 2: audio (opus) */
+  g_assert_true (json_reader_read_element (reader, 2));
 
   g_assert_true (json_reader_read_member (reader, "type"));
   g_assert_cmpstr (json_reader_get_string_value (reader), ==, "audio_source");
@@ -177,6 +220,55 @@ test_parse_answer_ok (void)
   cc_webrtc_answer_clear (&out);
 }
 
+/* An ANSWER carrying display.dimensions is parsed into has_display + the
+ * width/height and the frameRate fraction string. */
+static void
+test_parse_answer_display (void)
+{
+  const gchar *ans =
+    "{\"type\":\"ANSWER\",\"seqNum\":7,\"result\":\"ok\","
+    "\"answer\":{\"udpPort\":36916,\"sendIndexes\":[0,2],\"ssrcs\":[306349,866108],"
+    "\"display\":{\"dimensions\":{\"width\":1920,\"height\":1080,\"frameRate\":\"30000/1001\"}}}}";
+
+  CcWebrtcAnswer out = { 0 };
+
+  g_autoptr(GError) error = NULL;
+
+  g_assert_true (cc_webrtc_parse_answer (ans, 7, &out, &error));
+  g_assert_no_error (error);
+  g_assert_true (out.ok);
+  g_assert_true (out.has_display);
+  g_assert_cmpuint (out.display_width, ==, 1920);
+  g_assert_cmpuint (out.display_height, ==, 1080);
+  g_assert_cmpfloat (out.display_framerate, >, 29.9);
+  g_assert_cmpfloat (out.display_framerate, <, 30.0);
+
+  cc_webrtc_answer_clear (&out);
+}
+
+/* An ANSWER without a display object leaves has_display FALSE (sender defaults
+ * to 1080p). */
+static void
+test_parse_answer_no_display (void)
+{
+  const gchar *ans =
+    "{\"type\":\"ANSWER\",\"seqNum\":7,\"result\":\"ok\","
+    "\"answer\":{\"udpPort\":36916,\"sendIndexes\":[1,2],\"ssrcs\":[306349,866108]}}";
+
+  CcWebrtcAnswer out = { 0 };
+
+  g_autoptr(GError) error = NULL;
+
+  g_assert_true (cc_webrtc_parse_answer (ans, 7, &out, &error));
+  g_assert_no_error (error);
+  g_assert_true (out.ok);
+  g_assert_false (out.has_display);
+  g_assert_cmpuint (out.display_width, ==, 0);
+  g_assert_cmpuint (out.display_height, ==, 0);
+
+  cc_webrtc_answer_clear (&out);
+}
+
 /* A seqNum that does not match the outstanding OFFER must be rejected. */
 static void
 test_parse_answer_seqnum_mismatch (void)
@@ -222,18 +314,29 @@ test_parse_answer_error_result (void)
 static void
 test_stream_init_random (void)
 {
-  CcWebrtcStream video = { 0 };
+  CcWebrtcStream h264 = { 0 };
+  CcWebrtcStream vp8 = { 0 };
   CcWebrtcStream audio = { 0 };
 
-  cc_webrtc_stream_init_random (&video, TRUE, 0);
-  cc_webrtc_stream_init_random (&audio, FALSE, 1);
+  cc_webrtc_stream_init_random (&h264, CC_WEBRTC_CODEC_H264, 0);
+  cc_webrtc_stream_init_random (&vp8, CC_WEBRTC_CODEC_VP8, 1);
+  cc_webrtc_stream_init_random (&audio, CC_WEBRTC_CODEC_OPUS, 2);
 
-  g_assert_cmpstr (video.codec_name, ==, "vp8");
-  g_assert_cmpint (video.rtp_payload_type, ==, 100);
-  g_assert_cmpint (video.rtp_timebase, ==, 90000);
-  g_assert_cmpuint (video.ssrc, >=, 50001);
-  g_assert_cmpuint (video.ssrc, <=, 100000);
+  g_assert_true (h264.is_video);
+  g_assert_cmpstr (h264.codec_name, ==, "h264");
+  g_assert_cmpint (h264.rtp_payload_type, ==, 101);
+  g_assert_cmpint (h264.rtp_timebase, ==, 90000);
+  g_assert_cmpuint (h264.ssrc, >=, 50001);
+  g_assert_cmpuint (h264.ssrc, <=, 100000);
 
+  g_assert_true (vp8.is_video);
+  g_assert_cmpstr (vp8.codec_name, ==, "vp8");
+  g_assert_cmpint (vp8.rtp_payload_type, ==, 100);
+  g_assert_cmpint (vp8.rtp_timebase, ==, 90000);
+  g_assert_cmpuint (vp8.ssrc, >=, 50001);
+  g_assert_cmpuint (vp8.ssrc, <=, 100000);
+
+  g_assert_false (audio.is_video);
   g_assert_cmpstr (audio.codec_name, ==, "opus");
   g_assert_cmpint (audio.rtp_payload_type, ==, 96);
   g_assert_cmpint (audio.rtp_timebase, ==, 48000);
@@ -247,6 +350,8 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/cc/webrtc/build-offer", test_build_offer);
   g_test_add_func ("/cc/webrtc/parse-answer-ok", test_parse_answer_ok);
+  g_test_add_func ("/cc/webrtc/parse-answer-display", test_parse_answer_display);
+  g_test_add_func ("/cc/webrtc/parse-answer-no-display", test_parse_answer_no_display);
   g_test_add_func ("/cc/webrtc/parse-answer-seqnum-mismatch", test_parse_answer_seqnum_mismatch);
   g_test_add_func ("/cc/webrtc/parse-answer-error-result", test_parse_answer_error_result);
   g_test_add_func ("/cc/webrtc/stream-init-random", test_stream_init_random);
