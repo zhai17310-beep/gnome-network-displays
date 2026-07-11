@@ -40,6 +40,13 @@ void ap_pairing_start (ApPairing     *self,
 void ap_pairing_provide_pin (ApPairing   *self,
                              const gchar *pin);
 
+/* TRUE when @error (as delivered to an ApPairDoneFunc / the session error
+ * callback) is the failure a receiver returns when it no longer recognizes our
+ * controller identity, i.e. a pair-verify/-setup Authentication rejection. Lets
+ * a caller tell an identity rejection (retry with a fresh pair-setup) apart from
+ * a transport/protocol failure without matching on the message text itself. */
+gboolean ap_pairing_error_is_auth (const gchar *error);
+
 /* Persistent controller identity established by a successful HomeKit pair-setup.
  * Store it after the first pairing ("First Time Only" receivers keep the matching
  * accessory record); on later connections skip pair-setup entirely and

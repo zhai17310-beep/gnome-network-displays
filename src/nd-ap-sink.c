@@ -50,6 +50,16 @@ struct _NdApSink
 
   ApMediaFactory *factory;
   ApSession      *session;
+  GMutex          session_lock; /* guards @session against the streaming threads */
+
+  /* Verify -> pair-setup fallback state. When a reconnect with a stored identity
+   * is rejected (the receiver no longer holds our controller record), the stale
+   * identity is discarded and a fresh pair-setup is attempted exactly once per
+   * connect attempt. @retry_source_id defers that restart out of the failing
+   * session's RTSP callback. */
+  gboolean used_stored_identity;
+  gboolean pairing_retry_used;
+  guint    retry_source_id;
 };
 
 enum {
@@ -251,22 +261,90 @@ nd_ap_sink_finalize (GObject *object)
   g_clear_pointer (&self->name, g_free);
   g_clear_pointer (&self->display_name, g_free);
   g_clear_pointer (&self->device_id, g_free);
+  g_mutex_clear (&self->session_lock);
 
   G_OBJECT_CLASS (nd_ap_sink_parent_class)->finalize (object);
+}
+
+/* The streaming threads take their own reference on the session for each frame
+ * they push, so the main thread can stop and drop it at any time. */
+static ApSession *
+nd_ap_sink_dup_session (NdApSink *self)
+{
+  ApSession *session;
+
+  g_mutex_lock (&self->session_lock);
+  session = self->session ? ap_session_ref (self->session) : NULL;
+  g_mutex_unlock (&self->session_lock);
+  return session;
+}
+
+static void
+nd_ap_sink_set_session (NdApSink *self, ApSession *session)
+{
+  ApSession *old;
+
+  g_mutex_lock (&self->session_lock);
+  old = self->session;
+  self->session = session;
+  g_mutex_unlock (&self->session_lock);
+
+  /* Stops it: no more callbacks into this sink, connections closed. */
+  ap_session_free (old);
+}
+
+typedef struct
+{
+  ApMediaFactory *factory;   /* owned */
+} ApTeardown;
+
+/* Force the GStreamer pipelines to NULL and drop the factory. set_state(NULL)
+ * blocks until the live pipewiresrc streaming thread stops, which — when the
+ * stop was triggered by the ScreenCast portal session closing — can take as
+ * long as PipeWire needs to notice its remote is gone. Run off the main thread
+ * so the UI does not freeze; the factory is solely owned here by then. */
+static gpointer
+ap_factory_teardown_thread (gpointer data)
+{
+  ApTeardown *t = data;
+
+  ap_media_factory_set_pipeline_state (t->factory, GST_STATE_NULL);
+  g_object_unref (t->factory);
+  g_free (t);
+  return NULL;
 }
 
 static void
 nd_ap_sink_sink_stop_stream_int (NdApSink *self)
 {
+  if (self->retry_source_id)
+    {
+      g_source_remove (self->retry_source_id);
+      self->retry_source_id = 0;
+    }
+
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
 
   if (self->factory)
     {
-      ap_media_factory_set_pipeline_state (self->factory, GST_STATE_NULL);
-      g_clear_object (&self->factory);
+      ApTeardown *t;
+      GThread *thread;
+
+      /* Sever the factory's paths back into this sink and the main context
+       * before handing it off: stop delivering frames (the new-frame/new-audio
+       * handlers push into the session) and detach the bus signal watches. */
+      g_signal_handlers_disconnect_by_data (self->factory, self);
+      ap_media_factory_detach_bus (self->factory);
+
+      t = g_new0 (ApTeardown, 1);
+      t->factory = g_steal_pointer (&self->factory);
+      thread = g_thread_new ("ap-teardown", ap_factory_teardown_thread, t);
+      g_thread_unref (thread);
     }
-  g_clear_pointer (&self->session, ap_session_free);
+
+  /* A frame already past the handler disconnect holds its own reference. */
+  nd_ap_sink_set_session (self, NULL);
 }
 
 static void
@@ -356,6 +434,7 @@ static void
 nd_ap_sink_init (NdApSink *self)
 {
   self->uuid = g_uuid_string_random ();
+  g_mutex_init (&self->session_lock);
   self->state = ND_SINK_STATE_DISCONNECTED;
   self->port = 7000;
   self->interface = 0;
@@ -477,9 +556,8 @@ load_identity_file (NdApSink *self, ApPairIdentity *id)
 }
 
 static void
-save_identity_file (NdApSink *self, const ApPairIdentity *id)
+save_identity_file (const gchar *path, const ApPairIdentity *id)
 {
-  g_autofree gchar *path = ap_identity_path (self);
   g_autofree gchar *dir = g_path_get_dirname (path);
 
   g_mkdir_with_parents (dir, 0700);
@@ -492,58 +570,148 @@ save_identity_file (NdApSink *self, const ApPairIdentity *id)
     g_warning ("NdApSink: could not save pairing identity to %s", path);
 }
 
-static gboolean
-load_identity (NdApSink *self, ApPairIdentity *id)
+/* Keyring calls are asynchronous: a locked keyring prompts, and the session's
+ * RTSP and timers must keep running meanwhile. */
+typedef struct
 {
-  const gchar *key = ap_identity_key (self);
+  NdApSink      *self;         /* owned */
+  GCancellable  *cancellable;  /* owned: the stream this lookup is for */
+  gchar         *path;         /* file fallback */
+  ApPairIdentity id;           /* to store */
+} IdentityOp;
+
+static void
+identity_op_free (IdentityOp *op)
+{
+  g_clear_object (&op->self);
+  g_clear_object (&op->cancellable);
+  g_free (op->path);
+  explicit_bzero (&op->id, sizeof (op->id));
+  g_free (op);
+}
+
+/* The stored identity (keyring first, then the file) is known: start the
+ * session, reconnecting without a code when there is one. */
+static void
+identity_lookup_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  IdentityOp *op = user_data;
+  NdApSink *self = op->self;
 
   g_autoptr(GError) error = NULL;
-  gchar *secret;
+  gchar *secret = secret_password_lookup_finish (res, &error);
+  ApPairIdentity id;
+  gboolean found = FALSE;
 
-  if (key &&
-      (secret = secret_password_lookup_sync (ap_identity_schema (), NULL, &error,
-                                             "device", key, NULL)) != NULL)
+  if (secret)
     {
       gsize raw_len = 0;
       guchar *raw = g_base64_decode (secret, &raw_len);
-      gboolean ok = FALSE;
 
-      ok = identity_from_bytes (id, raw, raw_len);
-      if (raw)
-        {
-          explicit_bzero (raw, raw_len);
-          g_free (raw);
-        }
+      found = identity_from_bytes (&id, raw, raw_len);
+      explicit_bzero (raw, raw_len);
+      g_free (raw);
       secret_password_free (secret);
-      if (ok)
-        return TRUE;
     }
-  if (error)
+  else if (error)
     g_debug ("NdApSink: keyring lookup unavailable (%s); trying file", error->message);
 
-  return load_identity_file (self, id);
+  /* Stopped (or restarted) meanwhile. */
+  if (g_cancellable_is_cancelled (op->cancellable) || !self->session)
+    {
+      explicit_bzero (&id, sizeof (id));
+      identity_op_free (op);
+      return;
+    }
+
+  if (!found)
+    found = load_identity_file (self, &id);
+  if (found)
+    {
+      g_debug ("NdApSink: reconnecting with stored identity (device_id=%s)", id.device_id);
+      ap_session_set_identity (self->session, &id);
+      self->used_stored_identity = TRUE;
+      explicit_bzero (&id, sizeof (id));
+    }
+
+  identity_op_free (op);
+  ap_session_start (self->session);
+}
+
+static void
+load_identity_and_start (NdApSink *self)
+{
+  IdentityOp *op;
+
+  if (!ap_identity_key (self))
+    {
+      ap_session_start (self->session);
+      return;
+    }
+
+  op = g_new0 (IdentityOp, 1);
+  op->self = g_object_ref (self);
+  op->cancellable = g_object_ref (self->cancellable);
+  secret_password_lookup (ap_identity_schema (), op->cancellable, identity_lookup_cb, op,
+                          "device", ap_identity_key (self), NULL);
+}
+
+static void
+identity_store_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  IdentityOp *op = user_data;
+
+  g_autoptr(GError) error = NULL;
+
+  if (secret_password_store_finish (res, &error))
+    g_debug ("NdApSink: stored pairing identity in the keyring");
+  else
+    {
+      g_debug ("NdApSink: keyring store unavailable (%s); using file fallback",
+               error ? error->message : "unknown error");
+      save_identity_file (op->path, &op->id);
+    }
+  identity_op_free (op);
 }
 
 static void
 save_identity (NdApSink *self, const ApPairIdentity *id)
 {
-  const gchar *key = ap_identity_key (self);
-  g_autofree gchar *b64 = g_base64_encode ((const guchar *) id, sizeof (*id));
+  IdentityOp *op;
+  g_autofree gchar *b64 = NULL;
 
-  g_autoptr(GError) error = NULL;
+  if (!ap_identity_key (self))
+    return;
 
-  if (key &&
-      secret_password_store_sync (ap_identity_schema (), SECRET_COLLECTION_DEFAULT,
-                                  "GNOME Network Displays AirPlay identity", b64,
-                                  NULL, &error, "device", key, NULL))
-    {
-      g_debug ("NdApSink: stored pairing identity in the keyring");
-      return;
-    }
-  if (error)
-    g_debug ("NdApSink: keyring store unavailable (%s); using file fallback", error->message);
+  op = g_new0 (IdentityOp, 1);
+  b64 = g_base64_encode ((const guchar *) id, sizeof (*id));
+  op->path = ap_identity_path (self);
+  op->id = *id;
+  secret_password_store (ap_identity_schema (), SECRET_COLLECTION_DEFAULT,
+                         "GNOME Network Displays AirPlay identity", b64,
+                         NULL, identity_store_cb, op, "device", ap_identity_key (self), NULL);
+  explicit_bzero (b64, strlen (b64));
+}
 
-  save_identity_file (self, id);
+static void
+identity_clear_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  secret_password_clear_finish (res, NULL);
+}
+
+/* Drop a stored identity the receiver has rejected, from both backends (the
+ * keyring entry and the file fallback), so the next connect starts a clean
+ * pair-setup instead of re-attempting the dead pair-verify. */
+static void
+delete_identity (NdApSink *self)
+{
+  g_autofree gchar *path = ap_identity_path (self);
+
+  if (ap_identity_key (self))
+    secret_password_clear (ap_identity_schema (), NULL, identity_clear_cb, NULL,
+                           "device", ap_identity_key (self), NULL);
+  if (g_unlink (path) == 0)
+    g_debug ("NdApSink: removed stale pairing identity file %s", path);
 }
 
 /* The media factory needs a desktop video source: relay its request up to the
@@ -560,18 +728,20 @@ factory_create_source_cb (NdApSink *self, ApMediaFactory *factory)
 /* One encoded H.264 access unit from the factory: hand it to the session, which
  * stamps and encrypts it onto the mirror data channel. */
 static void
-factory_new_frame_cb (ApMediaFactory *factory, GstSample *sample, NdApSink *self)
+factory_new_frame_cb (ApMediaFactory *factory, GstSample *sample, guint64 capture_ntp, NdApSink *self)
 {
   GstBuffer *buf = sample ? gst_sample_get_buffer (sample) : NULL;
+  ApSession *session;
   GstMapInfo map;
 
-  if (!self->session || !buf)
+  if (!buf || !(session = nd_ap_sink_dup_session (self)))
     return;
   if (gst_buffer_map (buf, &map, GST_MAP_READ))
     {
-      ap_session_push_au (self->session, map.data, map.size);
+      ap_session_push_au (session, map.data, map.size, capture_ntp);
       gst_buffer_unmap (buf, &map);
     }
+  ap_session_unref (session);
 }
 
 /* The encode pipeline reported EOS or a fault via the factory's "end-stream":
@@ -610,18 +780,20 @@ factory_create_audio_source_cb (NdApSink *self, ApMediaFactory *factory)
  * session repacketizes it onto the type-96 RTP audio channel; it is a no-op
  * until that stream has been negotiated in SETUP. */
 static void
-factory_new_audio_frame_cb (ApMediaFactory *factory, GstSample *sample, NdApSink *self)
+factory_new_audio_frame_cb (ApMediaFactory *factory, GstSample *sample, guint64 capture_ntp, NdApSink *self)
 {
   GstBuffer *buf = sample ? gst_sample_get_buffer (sample) : NULL;
+  ApSession *session;
   GstMapInfo map;
 
-  if (!self->session || !buf)
+  if (!buf || !(session = nd_ap_sink_dup_session (self)))
     return;
   if (gst_buffer_map (buf, &map, GST_MAP_READ))
     {
-      ap_session_push_audio (self->session, map.data, map.size);
+      ap_session_push_audio (session, map.data, map.size, capture_ntp);
       gst_buffer_unmap (buf, &map);
     }
+  ap_session_unref (session);
 }
 
 static void
@@ -635,6 +807,8 @@ ap_session_keyframe_cb (gpointer user_data)
 
 static void session_error_cb (gpointer     user_data,
                               const gchar *message);
+
+static gboolean ap_pairing_retry_cb (gpointer user_data);
 
 static void
 session_ready_cb (gpointer user_data)
@@ -661,6 +835,35 @@ session_error_cb (gpointer user_data, const gchar *message)
 {
   NdApSink *self = user_data;
 
+  /* Already re-pairing after an earlier rejection: ignore any late error from
+   * the spent session so it cannot clobber the pending restart into ERROR. */
+  if (self->retry_source_id)
+    return;
+
+  /* Reconnecting with a stored identity that the receiver no longer recognizes:
+   * it rejected our pair-verify with an Authentication error. Discard the stale
+   * identity and fall back ONCE to a fresh persistent pair-setup, which re-
+   * registers the controller (prompting for the on-screen PIN if the device
+   * asks) and persists the new identity on success. A second auth failure, or
+   * any non-auth error (network, protocol), stays terminal as before. */
+  if (self->used_stored_identity && !self->pairing_retry_used &&
+      ap_pairing_error_is_auth (message))
+    {
+      g_debug ("NdApSink: stored identity rejected by the receiver; "
+               "discarding it and re-pairing from scratch");
+      self->pairing_retry_used = TRUE;
+      self->used_stored_identity = FALSE;
+      delete_identity (self);
+
+      /* Defer the teardown: this runs inside the failing session's RTSP reply
+       * callback, so the session must not be freed synchronously here. */
+      self->retry_source_id = g_idle_add (ap_pairing_retry_cb, self);
+
+      self->state = ND_SINK_STATE_WAIT_SOCKET;
+      g_object_notify (G_OBJECT (self), "state");
+      return;
+    }
+
   g_warning ("NdApSink: %s", message ? message : "session error");
   self->state = ND_SINK_STATE_ERROR;
   g_object_notify (G_OBJECT (self), "state");
@@ -681,6 +884,33 @@ session_paired_cb (gpointer user_data, const ApPairIdentity *identity)
   save_identity (ND_AP_SINK (user_data), identity);
 }
 
+/* Deferred verify -> pair-setup fallback: tear down the rejected session (its
+ * RTSP connection is spent) and reconnect for a fresh persistent pair-setup. No
+ * identity is set on the new session, so ap_session_start() runs pair-setup
+ * (raising pin-required if the receiver shows a code) and persists the new
+ * identity via session_paired_cb on success. Runs on the main loop, after the
+ * failing session's callback has unwound, so freeing that session is safe. */
+static gboolean
+ap_pairing_retry_cb (gpointer user_data)
+{
+  NdApSink *self = user_data;
+
+  self->retry_source_id = 0;
+
+  nd_ap_sink_set_session (self, ap_session_new (self->ip, self->port));
+  ap_session_set_callbacks (self->session,
+                            session_ready_cb, session_error_cb,
+                            session_pin_cb, session_paired_cb, self);
+  ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
+  if (self->requested_width > 0 && self->requested_height > 0)
+    ap_session_set_resolution (self->session, (guint16) self->requested_width,
+                               (guint16) self->requested_height);
+
+  ap_session_start (self->session);
+
+  return G_SOURCE_REMOVE;
+}
+
 static NdSink *
 nd_ap_sink_sink_start_stream (NdSink *sink)
 {
@@ -688,7 +918,6 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
   GStrv missing_video = NULL;
   GStrv missing_audio = NULL;
   gboolean have_codecs;
-  ApPairIdentity id;
 
   g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
   g_assert (self->factory == NULL && self->session == NULL);
@@ -731,7 +960,7 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
 
   /* AirPlay protocol control session: pair (reusing a stored identity when we have one),
    * SETUP/RECORD, then open the ChaCha20-Poly1305 mirror data channel. */
-  self->session = ap_session_new (self->ip, self->port);
+  nd_ap_sink_set_session (self, ap_session_new (self->ip, self->port));
   ap_session_set_callbacks (self->session,
                             session_ready_cb, session_error_cb,
                             session_pin_cb, session_paired_cb, self);
@@ -740,21 +969,17 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
     ap_session_set_resolution (self->session, (guint16) self->requested_width,
                                (guint16) self->requested_height);
 
-  if (load_identity (self, &id))
-    {
-      g_debug ("NdApSink: reconnecting with stored identity (device_id=%s)", id.device_id);
-      ap_session_set_identity (self->session, &id);
-      explicit_bzero (&id, sizeof (id));
-    }
-
+  self->used_stored_identity = FALSE;
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");
 
+  self->pairing_retry_used = FALSE;
   self->cancellable = g_cancellable_new ();
 
-  /* The encode pipeline is built later, in session_ready_cb, once pairing and
-   * SETUP have completed and the app has connected our "create-source". */
-  ap_session_start (self->session);
+  /* The session starts once any stored identity is loaded. The encode pipeline
+   * is built later, in session_ready_cb, once pairing and SETUP have completed
+   * and the app has connected our "create-source". */
+  load_identity_and_start (self);
 
   return g_object_ref (sink);
 

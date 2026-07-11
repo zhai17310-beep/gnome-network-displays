@@ -35,6 +35,8 @@ gboolean ap_media_factory_lookup_encoders (ApMediaFactory *self,
 
 gboolean ap_media_factory_create_pipeline (ApMediaFactory *self);
 
+void ap_media_factory_detach_bus (ApMediaFactory *self);
+
 gboolean ap_media_factory_set_pipeline_state (ApMediaFactory *self,
                                               GstState        state);
 

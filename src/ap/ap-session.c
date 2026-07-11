@@ -72,6 +72,101 @@ struct _ApSession
   gboolean              stopping;
 };
 
+/* The shared A/V presentation-latency budget, in milliseconds.
+ *
+ * The sender stamps BOTH streams with presentation times on one receiver-synced
+ * clock (the WFD/MPEG-TS model): video frames carry capture_time + B in their
+ * mirror header, and the audio SYNC maps the sample clock so a sample captured
+ * at T plays at T + B. On a receiver that honors both, lip-sync is exact at any
+ * B. Real mirroring receivers are less obliging: the receiver measurably
+ * renders VIDEO as fast as its pipeline allows regardless of the timestamp, and
+ * schedules only AUDIO at the SYNC-requested instant — B then sets how far
+ * audio trails the picture, and syncing means matching B to the receiver's
+ * video latency (receiver: audio led at 250, lagged at 400 → ~300). Hence the
+ * default; GND_AP_LATENCY_MS (250-2000) calibrates (audio lags → lower,
+ * audio leads → raise). The 250 floor is the receiver's minimum realtime-audio
+ * playout latency (the declared latencyMin). */
+#define AP_AV_LATENCY_MS_DEFAULT 300
+#define AP_AV_LATENCY_MS_MIN 250
+#define AP_AV_LATENCY_MS_MAX 2000
+
+/* A/V skew allowance, subtracted from the VIDEO timestamps only (video is
+ * stamped capture + B - S). A receiver that presents frames AT their timestamp
+ * and plays audio AT the SYNC-requested instant needs none of this, so the
+ * default is 0. Positive S compensates a receiver that only STARTS decoding at
+ * the timestamp (presents late by its decode time → audio would lead); negative
+ * S compensates one whose speaker chain adds latency after the SYNC playout
+ * point (audio comes out late → audio would lag). Receiver-specific and not
+ * measurable from the sender: calibrate via GND_AP_AV_SKEW_MS (-250-250;
+ * audio leads → raise, audio lags → lower). */
+#define AP_AV_SKEW_MS_DEFAULT 0
+
+static double
+ap_env_ms (const gchar *name, double def, double min, double max)
+{
+  const gchar *env = g_getenv (name);
+  gchar *end = NULL;
+  double v;
+
+  if (!env || !*env)
+    return def;
+
+  v = g_ascii_strtod (env, &end);
+  if (end == env || v < min || v > max)
+    {
+      g_warning ("ApSession: ignoring %s='%s' (want %.0f-%.0f ms)",
+                 name, env, min, max);
+      return def;
+    }
+  return v;
+}
+
+static double
+ap_av_latency_ms (void)
+{
+  static gsize once = 0;
+  static double cached = AP_AV_LATENCY_MS_DEFAULT;
+
+  if (g_once_init_enter (&once))
+    {
+      cached = ap_env_ms ("GND_AP_LATENCY_MS", AP_AV_LATENCY_MS_DEFAULT,
+                          AP_AV_LATENCY_MS_MIN, AP_AV_LATENCY_MS_MAX);
+      g_debug ("ApSession: A/V presentation latency %.0f ms", cached);
+      g_once_init_leave (&once, 1);
+    }
+
+  return cached;
+}
+
+/* The video timestamp offset (budget minus the decode allowance) as mirror-NTP
+ * (2^32/s) fixed point. */
+static guint64
+ap_av_video_offset_ntp (void)
+{
+  static gsize once = 0;
+  static guint64 cached = 0;
+
+  if (g_once_init_enter (&once))
+    {
+      double skew = ap_env_ms ("GND_AP_AV_SKEW_MS", AP_AV_SKEW_MS_DEFAULT,
+                               -250.0, 250.0);
+      double ms = MAX (ap_av_latency_ms () - skew, 0.0);
+
+      g_debug ("ApSession: video offset %.0f ms (skew %.0f ms)", ms, skew);
+      cached = (guint64) (ms / 1000.0 * 4294967296.0);
+      g_once_init_leave (&once, 1);
+    }
+
+  return cached;
+}
+
+/* The budget in audio samples (44100/s) — the audio SYNC playout latency. */
+static guint32
+ap_av_latency_samples (void)
+{
+  return (guint32) (ap_av_latency_ms () / 1000.0 * 44100.0 + 0.5);
+}
+
 /* ---- mirror / NTP clock (2^32 ticks per second on CLOCK_MONOTONIC) ---- */
 static guint64
 mono_ntp (void)
@@ -233,7 +328,7 @@ push_au_idle (gpointer data)
 }
 
 void
-ap_session_push_au (ApSession *self, const guint8 *annexb, gsize len)
+ap_session_push_au (ApSession *self, const guint8 *annexb, gsize len, guint64 capture_ntp)
 {
   AuJob *j;
 
@@ -248,14 +343,17 @@ ap_session_push_au (ApSession *self, const guint8 *annexb, gsize len)
       return;
     }
 
-  /* Stamp on the mirror clock (the same one the timing responder reports) now,
-   * on the calling (encoder) thread, then hand off to the main context so the
-   * transport's socket writes never race the encoder thread. */
+  /* Schedule the frame for capture_time + the shared A/V latency (the same
+   * mirror clock the timing responder reports and the audio SYNC references),
+   * so the receiver renders it together with the equally-delayed audio. Using
+   * the appsink-supplied capture instant (not "now" at this post-encode handoff)
+   * keeps encoder/queue latency out of the timestamp. Then hand off to the main
+   * context so the transport's socket writes never race the encoder thread. */
   j = g_new (AuJob, 1);
   j->self = self;
   j->data = g_memdup2 (annexb, len);
   j->len = len;
-  j->ts = mono_ntp ();
+  j->ts = (capture_ntp ? capture_ntp : mono_ntp ()) + ap_av_video_offset_ntp ();
   g_atomic_ref_count_inc (&self->refcount);   /* released in push_au_idle */
   g_atomic_int_inc (&self->pending_au);
   g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT, push_au_idle, j, NULL);
@@ -267,6 +365,7 @@ typedef struct
   ApSession *self;
   guint8    *pcm;
   gsize      len;
+  guint64    capture_ntp;
 } PcmJob;
 
 static gboolean
@@ -276,7 +375,7 @@ push_audio_idle (gpointer data)
   ApSession *self = j->self;
 
   if (!self->stopping && self->audio_transport)
-    ap_audio_transport_push_pcm (self->audio_transport, j->pcm, j->len);
+    ap_audio_transport_push_pcm (self->audio_transport, j->pcm, j->len, j->capture_ntp);
 
   g_free (j->pcm);
   g_free (j);
@@ -285,7 +384,7 @@ push_audio_idle (gpointer data)
 }
 
 void
-ap_session_push_audio (ApSession *self, const guint8 *pcm, gsize len)
+ap_session_push_audio (ApSession *self, const guint8 *pcm, gsize len, guint64 capture_ntp)
 {
   PcmJob *j;
 
@@ -293,11 +392,14 @@ ap_session_push_audio (ApSession *self, const guint8 *pcm, gsize len)
     return;
 
   /* Hand off to the session's main context so the audio transport's UDP writes
-   * (and its RTP/SYNC sequencing state) never race the GStreamer audio thread. */
+   * (and its RTP/SYNC sequencing state) never race the GStreamer audio thread.
+   * capture_ntp anchors this PCM to the same shared capture clock as the video,
+   * so the SYNC maps rtptime to capture time rather than send time. */
   j = g_new (PcmJob, 1);
   j->self = self;
   j->pcm = g_memdup2 (pcm, len);
   j->len = len;
+  j->capture_ntp = capture_ntp;
   g_atomic_ref_count_inc (&self->refcount);   /* released in push_audio_idle */
   g_main_context_invoke_full (self->context, G_PRIORITY_DEFAULT, push_audio_idle, j, NULL);
 }
@@ -459,7 +561,8 @@ do_stream_setup (ApSession *self)
    * frame, ChaCha20-Poly1305 keyed by shk = shared_secret[0:32]. Bind the audio
    * transport first so its control port can be advertised. */
   self->audio_transport = ap_audio_transport_new (self->host, self->shared_secret,
-                                                  self->shared_secret_len);
+                                                  self->shared_secret_len,
+                                                  ap_av_latency_samples ());
   if (self->audio_transport)
     {
       plist_t a = plist_new_dict ();
@@ -473,6 +576,10 @@ do_stream_setup (ApSession *self)
       ap_plist_dict_add_data (a, "shk", self->shared_secret, 32);
       ap_plist_dict_add_uint (a, "controlPort",
                               ap_audio_transport_get_control_port (self->audio_transport));
+      /* The reference sender's constants, which receivers demonstrably accept:
+       * [250 ms, 2 s]. The playout latency actually used is the SYNC packets'
+       * (the shared A/V budget), whose 250-2000 ms clamp keeps it inside this
+       * declared envelope — so the untested wire surface stays untouched. */
       ap_plist_dict_add_uint (a, "latencyMin", 11025);
       ap_plist_dict_add_uint (a, "latencyMax", 88200);
       ap_plist_dict_add_bool (a, "isMedia", 1);

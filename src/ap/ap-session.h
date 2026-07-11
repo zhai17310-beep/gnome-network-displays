@@ -96,12 +96,14 @@ gboolean ap_session_is_ready (ApSession *self);
  * session's main context, stamped on the mirror clock. */
 void ap_session_push_au (ApSession    *self,
                          const guint8 *annexb,
-                         gsize         len);
+                         gsize         len,
+                         guint64       capture_ntp);
 
 /* Feed interleaved 44100/S16LE/stereo desktop PCM for the AirPlay protocol realtime
  * audio stream (a no-op until the audio stream is negotiated). */
 void ap_session_push_audio (ApSession    *self,
                             const guint8 *pcm,
-                            gsize         len);
+                            gsize         len,
+                            guint64       capture_ntp);
 
 G_END_DECLS

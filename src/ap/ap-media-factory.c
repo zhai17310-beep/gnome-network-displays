@@ -17,6 +17,7 @@
 
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
+#include <time.h>
 
 struct _ApMediaFactory
 {
@@ -26,6 +27,7 @@ struct _ApMediaFactory
   /* Realtime audio capture runs in its own pipeline so a capture-source fault
   * cannot fail the video pipeline's state changes or tear the mirror down. */
   GstElement  *audio_pipeline;
+  gboolean     bus_watched;  /* signal watches attached to both pipelines' buses */
   ApGstElement video_encoder;
 
   /* Requested output resolution (0 = automatic; capped to the receiver's
@@ -59,6 +61,64 @@ static const gchar *ap_gst_elements[] = {
   [AP_ELEMENT_VIDEO_NONE] = NULL,
 };
 
+/* mono NTP (2^32 ticks/s on CLOCK_MONOTONIC) — the mirror clock shared with the
+ * session's timing responder and the audio transport's SYNC. */
+static guint64
+mono_ntp_now (void)
+{
+  struct timespec t;
+  guint64 frac;
+
+  clock_gettime (CLOCK_MONOTONIC, &t);
+  frac = (guint64) ((double) t.tv_nsec * 4294967296.0 / 1e9);
+  return ((guint64) t.tv_sec << 32) | frac;
+}
+
+/* Capture instant of a just-pulled sample, in the mirror mono-NTP domain. The
+ * appsink emits post-encode/-queue, so "now" is later than when the frame was
+ * captured; subtract the buffer's age in the pipeline clock (now running-time
+ * minus the buffer's running-time) to recover the capture time. Both the video
+ * and audio appsinks use this, giving one shared, encode-latency-free capture
+ * timeline that the receiver can align. Falls back to "now" without a PTS. */
+static guint64
+sample_capture_ntp (GstAppSink *appsink, GstSample *sample)
+{
+  guint64 now = mono_ntp_now ();
+  GstBuffer *buf = gst_sample_get_buffer (sample);
+  GstClockTime pts = buf ? GST_BUFFER_PTS (buf) : GST_CLOCK_TIME_NONE;
+  GstSegment *seg;
+
+  g_autoptr(GstClock) clock = NULL;
+  GstClockTime base, now_rt, buf_rt;
+  GstClockTimeDiff age;
+
+  if (!GST_CLOCK_TIME_IS_VALID (pts))
+    return now;
+
+  clock = gst_element_get_clock (GST_ELEMENT (appsink));
+  if (!clock)
+    return now;
+
+  seg = gst_sample_get_segment (sample);
+  buf_rt = seg ? gst_segment_to_running_time (seg, GST_FORMAT_TIME, pts) : pts;
+  if (!GST_CLOCK_TIME_IS_VALID (buf_rt))
+    return now;
+
+  base = gst_element_get_base_time (GST_ELEMENT (appsink));
+  now_rt = gst_clock_get_time (clock) - base;
+  age = (GstClockTimeDiff) now_rt - (GstClockTimeDiff) buf_rt;
+
+  /* A non-positive or implausible age means the clock/base-time is not what we
+   * assume (e.g. base-time unset, so "age" is the whole clock reading). Fall
+   * back to send time rather than emitting a wildly back-dated — or underflowed
+   * — timestamp, which the receiver would reject and play nothing at all. */
+  if (age <= 0 || age > 5 * GST_SECOND)
+    return now;
+
+  /* age (ns) -> NTP 2^32 fixed point, then back-date "now" to capture time. */
+  return now - (guint64) ((double) age * 4294967296.0 / 1e9);
+}
+
 /* appsink handed us an encoded access unit: re-emit it for the sink to frame
  * and encrypt onto the mirror data channel. */
 static GstFlowReturn
@@ -71,7 +131,8 @@ on_new_sample (GstAppSink *appsink, gpointer user_data)
   if (sample == NULL)
     return GST_FLOW_OK;
 
-  g_signal_emit (self, signals[SIGNAL_NEW_FRAME], 0, sample);
+  g_signal_emit (self, signals[SIGNAL_NEW_FRAME], 0, sample,
+                 sample_capture_ntp (appsink, sample));
   return GST_FLOW_OK;
 }
 
@@ -87,7 +148,8 @@ on_new_audio_sample (GstAppSink *appsink, gpointer user_data)
   if (sample == NULL)
     return GST_FLOW_OK;
 
-  g_signal_emit (self, signals[SIGNAL_NEW_AUDIO_FRAME], 0, sample);
+  g_signal_emit (self, signals[SIGNAL_NEW_AUDIO_FRAME], 0, sample,
+                 sample_capture_ntp (appsink, sample));
   return GST_FLOW_OK;
 }
 
@@ -490,7 +552,36 @@ ap_media_factory_create_pipeline (ApMediaFactory *self)
       gst_object_unref (audio_bus);
     }
 
+  self->bus_watched = TRUE;
+
   return ap_media_factory_set_pipeline_state (self, GST_STATE_READY);
+}
+
+/* Remove the bus signal watches so no bus message can dispatch into this factory
+ * on the main context. Idempotent; must be called on the thread that owns the
+ * main context before the pipelines are torn down off-thread. */
+void
+ap_media_factory_detach_bus (ApMediaFactory *self)
+{
+  g_return_if_fail (AP_IS_MEDIA_FACTORY (self));
+
+  if (!self->bus_watched)
+    return;
+  self->bus_watched = FALSE;
+
+  if (GST_IS_ELEMENT (self->pipeline))
+    {
+      GstBus *bus = gst_element_get_bus (self->pipeline);
+      gst_bus_remove_signal_watch (bus);
+      gst_object_unref (bus);
+    }
+
+  if (GST_IS_ELEMENT (self->audio_pipeline))
+    {
+      GstBus *bus = gst_element_get_bus (self->audio_pipeline);
+      gst_bus_remove_signal_watch (bus);
+      gst_object_unref (bus);
+    }
 }
 
 static gboolean
@@ -565,12 +656,12 @@ ap_media_factory_finalize (GObject *object)
 
   g_debug ("ApMediaFactory: finalizing");
 
+  /* Idempotent: a caller tearing the factory down off the main thread detaches
+   * the bus first; this covers the in-place teardown path. */
+  ap_media_factory_detach_bus (self);
+
   if (GST_IS_ELEMENT (self->pipeline))
     {
-      GstBus *bus = gst_element_get_bus (self->pipeline);
-      gst_bus_remove_signal_watch (bus);
-      gst_object_unref (bus);
-
       gst_element_set_state (self->pipeline, GST_STATE_NULL);
       gst_object_unref (self->pipeline);
       self->pipeline = NULL;
@@ -578,10 +669,6 @@ ap_media_factory_finalize (GObject *object)
 
   if (GST_IS_ELEMENT (self->audio_pipeline))
     {
-      GstBus *bus = gst_element_get_bus (self->audio_pipeline);
-      gst_bus_remove_signal_watch (bus);
-      gst_object_unref (bus);
-
       gst_element_set_state (self->audio_pipeline, GST_STATE_NULL);
       gst_object_unref (self->audio_pipeline);
       self->audio_pipeline = NULL;
@@ -613,17 +700,19 @@ ap_media_factory_class_init (ApMediaFactoryClass *klass)
                   0, g_signal_accumulator_first_wins, NULL, NULL,
                   GST_TYPE_ELEMENT, 0);
 
-  /* Carries a GstSample (encoded H.264 access unit + caps). */
+  /* Carries a GstSample (encoded H.264 access unit + caps) and the frame's
+   * capture instant in the mirror mono-NTP domain (G_TYPE_UINT64). */
   signals[SIGNAL_NEW_FRAME] =
     g_signal_new ("new-frame", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
                   0, NULL, NULL, NULL,
-                  G_TYPE_NONE, 1, GST_TYPE_SAMPLE);
+                  G_TYPE_NONE, 2, GST_TYPE_SAMPLE, G_TYPE_UINT64);
 
-  /* Carries a GstSample (a realtime audio frame + caps). */
+  /* Carries a GstSample (a realtime audio frame + caps) and its capture instant
+   * in the mirror mono-NTP domain (G_TYPE_UINT64). */
   signals[SIGNAL_NEW_AUDIO_FRAME] =
     g_signal_new ("new-audio-frame", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,
                   0, NULL, NULL, NULL,
-                  G_TYPE_NONE, 1, GST_TYPE_SAMPLE);
+                  G_TYPE_NONE, 2, GST_TYPE_SAMPLE, G_TYPE_UINT64);
 
   signals[SIGNAL_END_STREAM] =
     g_signal_new ("end-stream", AP_TYPE_MEDIA_FACTORY, G_SIGNAL_RUN_LAST,

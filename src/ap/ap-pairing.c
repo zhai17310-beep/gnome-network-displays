@@ -16,6 +16,11 @@
 
 #define AP_PAIR_BUFSIZE 1024
 
+/* The exact error a receiver's Authentication TLV maps to. Kept as a single
+ * definition so ap_pairing_error_is_auth() can recognize it without the
+ * caller having to match on the wording. */
+#define AP_PAIR_ERR_AUTHENTICATION "device rejected the setup code (authentication)"
+
 struct _ApPairing
 {
   ApRtspClient   *rtsp;       /* borrowed */
@@ -143,7 +148,7 @@ parse_response (const guint8 *body, gsize len, const gchar **err)
       guint8 code = (e->size >= 1) ? e->value[0] : 0;
       tlv_free (r);
       *err = (code == AP2_TLVError_Authentication) ?
-             "device rejected the setup code (authentication)" :
+             AP_PAIR_ERR_AUTHENTICATION :
              "device returned a pairing error";
       return NULL;
     }
@@ -315,6 +320,12 @@ ap_pairing_provide_pin (ApPairing *self, const gchar *pin)
     return;
   g_debug ("ApPairing: resuming pair-setup with the PIN");
   send_setup2 (self);
+}
+
+gboolean
+ap_pairing_error_is_auth (const gchar *error)
+{
+  return g_strcmp0 (error, AP_PAIR_ERR_AUTHENTICATION) == 0;
 }
 
 /* M4: verify the server proof; on success the SRP session key is the shared

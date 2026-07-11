@@ -24,11 +24,16 @@ G_BEGIN_DECLS
 typedef struct _ApAudioTransport ApAudioTransport;
 
 /* @shared_secret is the pair-verify X25519 ECDH secret; the audio key is its
- * first 32 bytes. Binds the sender's control UDP socket immediately so its port
- * can be advertised in SETUP (see _get_control_port). Returns NULL on failure. */
+ * first 32 bytes. @latency_samples is the shared A/V presentation-latency budget
+ * in 44100/s samples: the SYNC packets tell the receiver a sample captured at T
+ * plays at T + latency, matching the video timestamps' identical offset so the
+ * receiver renders both together. Binds the sender's control UDP socket
+ * immediately so its port can be advertised in SETUP (see _get_control_port).
+ * Returns NULL on failure. */
 ApAudioTransport *ap_audio_transport_new (const gchar  *host,
                                           const guint8 *shared_secret,
-                                          gsize         shared_secret_len);
+                                          gsize         shared_secret_len,
+                                          guint32       latency_samples);
 void ap_audio_transport_free (ApAudioTransport *self);
 
 /* The bound local control port, to advertise as `controlPort` in the type-96
@@ -43,9 +48,12 @@ gboolean ap_audio_transport_set_remote (ApAudioTransport *self,
 
 /* Push interleaved 44100/S16LE/stereo PCM (as produced by the media factory).
  * Frames are buffered and flushed one RTP packet (352 frames) at a time.
- * A no-op until _set_remote() has been called. */
+ * A no-op until _set_remote() has been called. capture_ntp is the capture
+ * instant (mirror mono-NTP 2^32/s) of this buffer's first sample, used to anchor
+ * the SYNC clock mapping to capture time; 0 falls back to send-time. */
 void ap_audio_transport_push_pcm (ApAudioTransport *self,
                                   const guint8     *pcm,
-                                  gsize             len);
+                                  gsize             len,
+                                  guint64           capture_ntp);
 
 G_END_DECLS

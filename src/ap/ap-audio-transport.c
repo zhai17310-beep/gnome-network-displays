@@ -17,13 +17,13 @@
 #define AP_AUDIO_STRIDE 4                                     /* S16LE stereo */
 #define AP_AUDIO_SPF 352                                      /* frames / RTP packet */
 #define AP_AUDIO_PACKET_BYTES (AP_AUDIO_SPF * AP_AUDIO_STRIDE)    /* 1408 */
-#define AP_AUDIO_LATENCY 11025                                /* 250 ms @ 44100 */
 #define AP_AUDIO_SYNC_PERIOD 126                              /* SYNC every N packets */
 
 struct _ApAudioTransport
 {
   gchar   *host;               /* receiver IP */
   guint8   key[32];            /* shared_secret[0:32] = the shk audio key */
+  guint32  latency;            /* shared A/V presentation budget, 44100/s samples */
 
   GSocket *data_sock;          /* RTP audio -> receiver dataPort */
   GSocket *control_sock;       /* SYNC -> receiver controlPort; bound at _new */
@@ -37,6 +37,14 @@ struct _ApAudioTransport
   guint32 ssrc;                /* fixed per session (part of the AAD) */
   guint64 nonce_counter;       /* monotonic; also transmitted so the peer decrypts */
   guint   sync;                /* packets since the last SYNC */
+
+  /* Capture-clock anchor: sample at RTP timestamp @anchor_rtp was captured at
+   * @anchor_ntp (mirror mono-NTP). Refreshed from each pushed buffer's PTS so
+   * the SYNC maps rtptime -> capture time (not send time), matching the video
+   * stamps. @have_anchor is FALSE until the first timestamped buffer. */
+  gboolean have_anchor;
+  guint32  anchor_rtp;
+  guint64  anchor_ntp;
 
   /* One-packet PCM accumulator. */
   guint8 pcm[AP_AUDIO_PACKET_BYTES];
@@ -154,7 +162,8 @@ make_udp_socket (guint16 *out_port, GError **error)
 ApAudioTransport *
 ap_audio_transport_new (const gchar  *host,
                         const guint8 *shared_secret,
-                        gsize         shared_secret_len)
+                        gsize         shared_secret_len,
+                        guint32       latency_samples)
 {
   ApAudioTransport *self;
   GError *error = NULL;
@@ -164,7 +173,15 @@ ap_audio_transport_new (const gchar  *host,
 
   self = g_new0 (ApAudioTransport, 1);
   self->host = g_strdup (host);
+  self->latency = latency_samples;
   memcpy (self->key, shared_secret, 32);
+
+  /* Start the RTP sample clock at a small random offset above the latency, as
+   * the reference sender's randomized initial rtptime does: the first SYNC's
+   * "now playing" field (rtptime - latency) then never wraps below zero, and a
+   * zero start would fingerprint the stream as synthetic. The capture anchor
+   * pairs rtptime with capture time regardless of where the clock starts. */
+  self->timestamp = latency_samples + ((guint32) audio_mono_ntp () & 0xffff);
 
   /* Per-session RTP SSRC (the reference sender randomizes this). It is echoed
    * in each packet's AAD from the header, so any consistent nonzero value works;
@@ -274,9 +291,21 @@ send_sync (ApAudioTransport *self, guint32 rtptime, gboolean first)
 {
   guint8 header[8] = { 0 };
   guint8 payload[12];
-  guint64 ntp = audio_mono_ntp ();
+  guint64 ntp;
   GOutputVector vec[2] = { { header, 8 }, { payload, 12 } };
   GError *error = NULL;
+
+  /* Map rtptime -> capture NTP via the anchor (sample @anchor_rtp captured at
+   * @anchor_ntp), so the receiver schedules audio off the same capture clock as
+   * the video timestamps. Without an anchor yet, fall back to send time. */
+  if (self->have_anchor)
+    {
+      gint64 dsamples = (gint64) (gint32) (rtptime - self->anchor_rtp);
+      gint64 dntp = (gint64) ((double) dsamples * 4294967296.0 / 44100.0);
+      ntp = self->anchor_ntp + dntp;
+    }
+  else
+    ntp = audio_mono_ntp ();
 
   header[0] = first ? 0x90 : 0x80;   /* v=2, x set on the first sync */
   header[1] = 0xd4;                  /* m=1, pt=84 */
@@ -286,7 +315,10 @@ send_sync (ApAudioTransport *self, guint32 rtptime, gboolean first)
    * silent lip-sync error on those; real AP2 receivers ignore the field, so
    * this is safe there and correct everywhere. */
   put16be (header + 2, 4);
-  put32be (header + 4, rtptime - AP_AUDIO_LATENCY);
+  /* "Now playing" = the transmit position minus the shared A/V budget: a sample
+  * captured at T comes out of the speaker at T + latency, the same offset the
+  * video timestamps carry, so the receiver renders the two streams together. */
+  put32be (header + 4, rtptime - self->latency);
 
   put32be (payload + 0, (guint32) (ntp >> 32));
   put32be (payload + 4, (guint32) (ntp & 0xffffffff));
@@ -358,10 +390,22 @@ flush_packet (ApAudioTransport *self)
 void
 ap_audio_transport_push_pcm (ApAudioTransport *self,
                              const guint8     *pcm,
-                             gsize             len)
+                             gsize             len,
+                             guint64           capture_ntp)
 {
   if (!self || !self->ready || !pcm)
     return;
+
+  /* Anchor the SYNC clock to capture time: the first sample of this buffer lands
+   * at accumulator offset pcm_len, i.e. RTP timestamp @timestamp + pcm_len/stride,
+   * and was captured at capture_ntp. Refreshing every buffer tracks out any
+   * capture-clock-vs-monotonic skew. */
+  if (capture_ntp)
+    {
+      self->anchor_rtp = self->timestamp + (guint32) (self->pcm_len / AP_AUDIO_STRIDE);
+      self->anchor_ntp = capture_ntp;
+      self->have_anchor = TRUE;
+    }
 
   while (len > 0)
     {
