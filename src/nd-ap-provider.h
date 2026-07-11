@@ -25,4 +25,13 @@ void nd_ap_provider_stop_browsing (NdApProvider *provider);
 
 gboolean nd_ap_provider_is_browsing (NdApProvider *provider);
 
+/* Inject a sink for a known receiver without mDNS discovery. Returns the
+ * existing sink if one with the same IP is already known. */
+NdSink * nd_ap_provider_add_manual_sink (NdApProvider *provider,
+                                         const gchar  *name,
+                                         const gchar  *ip);
+
+gboolean nd_ap_provider_remove_manual_sink (NdApProvider *provider,
+                                            NdSink       *sink);
+
 G_END_DECLS

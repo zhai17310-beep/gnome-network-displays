@@ -102,6 +102,7 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
 {
   gint i;
   gint best_priority = G_MININT;
+  gboolean best_manual = TRUE;
   NdSink *best_sink = NULL;
   NdSink *preferred_sink = NULL;
 
@@ -114,20 +115,27 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
       nd_meta_sink_has_sink (meta_sink, meta_sink->current_sink))
     return;
 
+  /* Without a preference, a discovered child beats every manual one: a manual
+   * sink is a guess (forced, or remembered from an earlier session) that may
+   * be stale. */
   for (i = 0; i < meta_sink->sinks->len; i++)
     {
       NdSink *sink;
       gint priority;
+      gboolean manual;
       sink = g_ptr_array_index (meta_sink->sinks, i);
 
       g_object_get (sink, "priority", &priority, NULL);
-      if (priority == best_priority)
+      manual = g_object_get_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY) != NULL;
+      if (best_sink && manual == best_manual && priority == best_priority)
         g_debug ("MetaSink: Found two sinks with identical priority! Preferred order is undefined. Priority: %i", priority);
 
-      if (priority > best_priority)
+      if (best_sink == NULL ||
+          (manual == best_manual ? priority > best_priority : !manual))
         {
           best_sink = sink;
           best_priority = priority;
+          best_manual = manual;
         }
 
       if (meta_sink->preferred_protocol >= 0)

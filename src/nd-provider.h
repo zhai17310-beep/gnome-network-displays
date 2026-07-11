@@ -47,10 +47,17 @@ struct _NdProviderIface
                        NdSink     *sink);
   void (* sink_removed) (NdProvider *provider,
                          NdSink     *sink);
+
+  /* optional */
+  gboolean (*remove_manual_sink) (NdProvider *provider,
+                                  NdSink     *sink);
 };
 
 GType nd_provider_get_type (void) G_GNUC_CONST;
 
 GList * nd_provider_get_sinks (NdProvider *provider);
+
+gboolean nd_provider_remove_manual_sink (NdProvider *provider,
+                                         NdSink     *sink);
 
 G_END_DECLS

@@ -37,12 +37,26 @@
 
         * protocol     (u): value representing the protocol used by the sink.
 
-        Possible values for protocol:
+        Possible values for protocol (NdSinkProtocol):
 
-        0: Unknown,
-        1: WiFi Display P2P,
-        2: WiFi Display MICE,
-        3: Chromecast,
+        0: Meta (internal),
+        1: Dummy WiFi Display P2P (internal),
+        2: Dummy Chromecast (internal),
+        3: WiFi Display P2P,
+        4: WiFi Display MICE,
+        5: Chromecast,
+        6: AirPlay protocol,
+
+        (-1 additionally means "automatic" where a protocol preference is
+        expected, e.g. SetDisplayProtocol and preferred-protocol.)
+
+        * protocols-available (ai): protocols the display was discovered (or
+                                    proven) reachable by. Only present for
+                                    multi-protocol displays.
+        * protocols-unproven  (ai): protocols forced via ForceDisplayProtocol
+                                    that have not carried a successful stream
+                                    yet. Omitted when empty.
+        * preferred-protocol  (i):  the pinned protocol, or -1 for automatic.
 
         * stream-unit-name (s): The systemd unit name of the active stream.
                                 Only present for sinks that are currently streaming.
@@ -116,6 +130,31 @@
     </method>
 
     <!--
+        ForceDisplayProtocol:
+        @short_description: Force a protocol discovery has not confirmed onto an
+                            online display with a known address.
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value to force (4: WiFi Display MICE,
+                   5: Chromecast, 6: AirPlay protocol)
+        @success: Boolean indicating if a manual sink was injected (or already
+                  existed)
+
+        Injects a manual, unproven sink for @protocol at the display's known IP
+        and pins the preference to it. The protocol is listed in
+        protocols-unproven — not protocols-available — until a stream over it
+        reaches the streaming state, so clients must not record it as an
+        ability before then. If connecting fails, the daemon removes the manual
+        sink, resets the preference to automatic and emits
+        DisplayProtocolFailed.
+    -->
+    <method name="ForceDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
         ProvidePin:
         @short_description: Supply the pairing code for a streaming display
 
@@ -142,6 +181,25 @@
     -->
     <signal name="PinRequired">
       <arg name="stream_unit_name" type="s" />
+    </signal>
+
+    <!--
+        DisplayProtocolFailed:
+        @short_description: A forced, unproven protocol failed to stream
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value that failed
+        @protocol_name: Human-readable protocol name
+
+        Emitted when a stream over a forced (manual, unproven) protocol ends in
+        an error. The daemon has already removed the manual sink and reset the
+        display's preference to automatic; clients should tell the user the
+        display likely does not support the protocol.
+    -->
+    <signal name="DisplayProtocolFailed">
+      <arg name="sink_uuid" type="s" />
+      <arg name="protocol" type="i" />
+      <arg name="protocol_name" type="s" />
     </signal>
 
     <!--

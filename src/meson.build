@@ -243,3 +243,14 @@ p2p_client_event_test = executable('test-p2p-client-event',
   build_by_default: false,
 )
 test('p2p-client-event', p2p_client_event_test)
+
+# Forced sinks go with the last discovered sink of their display.
+meta_provider_test = executable('test-meta-provider',
+  '../tests/test-meta-provider.c', 'nd-meta-provider.c', 'nd-meta-sink.c',
+  'nd-provider.c', 'nd-sink.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  build_by_default: false,
+)
+test('meta-provider', meta_provider_test)

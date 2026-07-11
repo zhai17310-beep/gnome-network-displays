@@ -85,3 +85,25 @@ nd_provider_get_sinks (NdProvider *provider)
 
   return iface->get_sinks (provider);
 }
+
+/**
+ * nd_provider_remove_manual_sink
+ * @provider: the #NdProvider
+ * @sink: a sink
+ *
+ * Drop @sink if it is a manual sink of @provider; one that is streaming goes
+ * when its stream ends.
+ *
+ * Returns: Whether @sink was a manual sink of @provider.
+ */
+gboolean
+nd_provider_remove_manual_sink (NdProvider *provider,
+                                NdSink     *sink)
+{
+  NdProviderIface *iface = ND_PROVIDER_GET_IFACE (provider);
+
+  if (iface->remove_manual_sink == NULL)
+    return FALSE;
+
+  return iface->remove_manual_sink (provider, sink);
+}

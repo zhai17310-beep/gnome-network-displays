@@ -37,6 +37,10 @@ typedef struct
   GArray *protocols_available;
   gint    preferred_protocol;
 
+  /* Protocols forced via ForceDisplayProtocol that have not carried a
+   * successful stream yet — selectable, but never recorded as abilities. */
+  GArray *protocols_unproven;
+
   /* Last-seen IP address, used to learn the MAC for Wake-on-LAN (may be NULL) */
   char *ip;
 
@@ -57,6 +61,7 @@ display_info_free (gpointer data)
   g_free (s->uuid);
   g_free (s->display_name);
   g_clear_pointer (&s->protocols_available, g_array_unref);
+  g_clear_pointer (&s->protocols_unproven, g_array_unref);
   g_free (s->ip);
   g_free (s->missing_video_codecs);
   g_free (s->missing_audio_codecs);
@@ -268,6 +273,16 @@ static gboolean
 nd_display_state_is_active (guint state)
 {
   return state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR);
+}
+
+/* TRUE when @protocols (a gint array, possibly NULL) contains @protocol. */
+static gboolean
+protocols_array_contains (GArray *protocols, gint protocol)
+{
+  for (guint i = 0; protocols && i < protocols->len; i++)
+    if (g_array_index (protocols, gint, i) == protocol)
+      return TRUE;
+  return FALSE;
 }
 
 static void nd_client_prompt_pin (NdClient    *self,
@@ -677,8 +692,11 @@ on_protocol_action_activated (GSimpleAction *action,
                                              on_set_protocol_finished,
                                              NULL);
 
-  /* Remember it across runs, keyed by the stable display name. */
-  if (entry->info->display_name && *entry->info->display_name)
+  /* Remember it across runs, keyed by the stable display name — but never a
+   * forced-but-unproven choice; the proving path persists it once a stream
+   * over it succeeds (see update_displays_from_variant). */
+  if (entry->info->display_name && *entry->info->display_name &&
+      !protocols_array_contains (entry->info->protocols_unproven, protocol))
     nd_display_store_save_protocol (self->display_store,
                                     entry->info->display_name, protocol);
 
@@ -687,6 +705,64 @@ on_protocol_action_activated (GSimpleAction *action,
 
   /* Update the menu to move the checkmark. */
   update_resolution_menu (self, entry);
+}
+
+static void
+on_force_protocol_finished (GObject      *source_object,
+                            GAsyncResult *res,
+                            gpointer      user_data)
+{
+  g_autoptr(GError) error = NULL;
+  gboolean success = FALSE;
+
+  if (!nd_dbus_manager_call_force_display_protocol_finish (ND_DBUS_MANAGER (source_object),
+                                                           &success,
+                                                           res,
+                                                           &error))
+    {
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("NdClient: ForceDisplayProtocol call failed: %s",
+                   error ? error->message : "no error");
+      return;
+    }
+
+  g_debug ("NdClient: ForceDisplayProtocol %s",
+           success ? "succeeded" : "returned FALSE");
+
+  if (!success)
+    nd_client_show_toast (ND_CLIENT (user_data),
+                          g_strdup (_("Could not force protocol — it may be disabled")));
+}
+
+/* Force a protocol discovery has not confirmed onto this display. The daemon
+ * echoes the result via protocols-unproven/preferred-protocol on the next
+ * Displays update; nothing is persisted until the protocol proves itself
+ * with a real stream (see update_displays_from_variant). */
+static void
+on_force_protocol_action_activated (GSimpleAction *action,
+                                    GVariant      *parameter,
+                                    gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+  const gchar *entry_uuid = NULL;
+  gint protocol = -1;
+
+  if (!parameter || !self->manager)
+    return;
+
+  g_variant_get (parameter, "(&si)", &entry_uuid, &protocol);
+
+  if (!entry_uuid || !*entry_uuid)
+    return;
+
+  nd_dbus_manager_call_force_display_protocol (self->manager,
+                                               entry_uuid,
+                                               protocol,
+                                               self->cancellable,
+                                               on_force_protocol_finished,
+                                               self);
+
+  g_debug ("NdClient: Force protocol for %s → %d", entry_uuid, protocol);
 }
 
 /* ------------------------------------------------------------
@@ -738,6 +814,30 @@ on_row_activated (AdwActionRow *row, gpointer user_data)
                                      nd_display_entry_ref (entry));
 }
 
+/* TRUE when @protocol's toggle is on daemon-side (a disabled protocol can be
+ * neither forced nor re-injected). */
+static gboolean
+client_protocol_enabled (NdClient *self, gint protocol)
+{
+  if (!self->manager)
+    return FALSE;
+
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      return nd_dbus_manager_get_wfd_mice_enabled (self->manager);
+
+    case ND_SINK_PROTOCOL_CC:
+      return nd_dbus_manager_get_cc_enabled (self->manager);
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      return nd_dbus_manager_get_ap_enabled (self->manager);
+
+    default:
+      return FALSE;
+    }
+}
+
 /* ------------------------------------------------------------
  * Build/update resolution menu with checkmark on selected item
  * ------------------------------------------------------------ */
@@ -778,29 +878,49 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
   gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
 
-  /* Protocol selector: its own button, shown only when the display is reachable
-   * by more than one protocol, so the user can pin (and persist) their choice. */
+  /* Protocol selector: its own button, shown when the display is reachable by
+   * more than one protocol (available or forced-but-unproven) or when an
+   * undiscovered protocol could still be forced onto its known address. */
   if (entry->protocol_button)
     {
-      gboolean multi = entry->info->protocols_available &&
-                       entry->info->protocols_available->len > 1;
+      g_autoptr(GArray) protos = g_array_new (FALSE, FALSE, sizeof (gint));
+      g_autoptr(GMenu) proto_menu = NULL;
+      g_autoptr(GMenu) force_menu = NULL;
+      gboolean show = FALSE;
 
-      if (multi)
+      /* Union of available and unproven protocols: unproven ones stay
+       * selectable so a forced protocol can be streamed (and proven). */
+      for (guint i = 0; entry->info->protocols_available &&
+           i < entry->info->protocols_available->len; i++)
+        {
+          gint proto = g_array_index (entry->info->protocols_available, gint, i);
+          if (!protocols_array_contains (protos, proto))
+            g_array_append_val (protos, proto);
+        }
+      for (guint i = 0; entry->info->protocols_unproven &&
+           i < entry->info->protocols_unproven->len; i++)
+        {
+          gint proto = g_array_index (entry->info->protocols_unproven, gint, i);
+          if (!protocols_array_contains (protos, proto))
+            g_array_append_val (protos, proto);
+        }
+
+      if (protos->len > 1)
         {
           gint preferred = entry->info->preferred_protocol;
-          GMenu *proto_menu = g_menu_new ();
           g_autofree gchar *auto_label = (preferred < 0) ?
                                          g_strdup_printf ("%s ✓", _("Automatic")) :
                                          g_strdup (_("Automatic"));
           g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
 
+          proto_menu = g_menu_new ();
           g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
                                                    g_variant_new ("(si)", entry->info->uuid, -1));
           g_menu_append_item (proto_menu, auto_item);
 
-          for (guint i = 0; i < entry->info->protocols_available->len; i++)
+          for (guint i = 0; i < protos->len; i++)
             {
-              gint proto = g_array_index (entry->info->protocols_available, gint, i);
+              gint proto = g_array_index (protos, gint, i);
               g_autofree gchar *label = NULL;
               g_autoptr(GMenuItem) item = NULL;
 
@@ -814,12 +934,51 @@ update_resolution_menu (NdClient *self, NdDisplayEntry *entry)
                                                        g_variant_new ("(si)", entry->info->uuid, proto));
               g_menu_append_item (proto_menu, item);
             }
-
-          gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (proto_menu));
-          g_object_unref (proto_menu);
         }
 
-      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), multi);
+      /* Protocols with no discovered sink the user may still force, when the
+       * display has a known IP and the protocol is enabled on the daemon. */
+      if (self->manager && entry->info->ip && *entry->info->ip)
+        {
+          static const gint candidates[] = {
+            ND_SINK_PROTOCOL_WFD_MICE, ND_SINK_PROTOCOL_CC, ND_SINK_PROTOCOL_AIRPLAY,
+          };
+
+          for (gsize i = 0; i < G_N_ELEMENTS (candidates); i++)
+            {
+              gint proto = candidates[i];
+              g_autoptr(GMenuItem) item = NULL;
+
+              /* The display's own protocol is never forceable: the daemon
+               * only publishes the protocol lists for multi-protocol
+               * displays, so it may be missing from @protos. */
+              if (!client_protocol_enabled (self, proto) ||
+                  protocols_array_contains (protos, proto) ||
+                  proto == (gint) entry->info->protocol)
+                continue;
+
+              item = g_menu_item_new (nd_pretty_protocol_name ((NdSinkProtocol) proto), NULL);
+              g_menu_item_set_action_and_target_value (item, "win.force-protocol",
+                                                       g_variant_new ("(si)", entry->info->uuid, proto));
+              if (!force_menu)
+                force_menu = g_menu_new ();
+              g_menu_append_item (force_menu, item);
+            }
+        }
+
+      if (proto_menu || force_menu)
+        {
+          g_autoptr(GMenu) menu = g_menu_new ();
+
+          if (proto_menu)
+            g_menu_append_section (menu, NULL, G_MENU_MODEL (proto_menu));
+          if (force_menu)
+            g_menu_append_section (menu, _("Not Detected"), G_MENU_MODEL (force_menu));
+          gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (menu));
+          show = TRUE;
+        }
+
+      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), show);
     }
 
   /* Make the popover scrollable for the long resolution list */
@@ -855,6 +1014,7 @@ static void
 apply_saved_settings (NdClient *self, NdDisplayEntry *entry)
 {
   NdDisplaySettings s = { 0, };
+  gboolean injected = FALSE;
 
   if (!entry->info || !entry->info->display_name || !*entry->info->display_name)
     return;
@@ -865,9 +1025,45 @@ apply_saved_settings (NdClient *self, NdDisplayEntry *entry)
   entry->height = s.height;
   entry->frequency = s.framerate;
 
+  /* Re-inject remembered abilities discovery has not (yet) confirmed, so the
+   * display stays streamable over them (they were proven in a past session).
+   * Not while connecting/streaming: injection changes the preferred sink. */
+  if (self->manager && entry->info->ip && *entry->info->ip &&
+      !nd_display_state_is_active (entry->info->state))
+    {
+      for (gsize i = 0; i < s.n_protocols; i++)
+        {
+          gint proto = s.protocols[i];
+
+          if (proto != ND_SINK_PROTOCOL_WFD_MICE &&
+              proto != ND_SINK_PROTOCOL_CC &&
+              proto != ND_SINK_PROTOCOL_AIRPLAY)
+            continue;
+          /* Skip protocols disabled daemon-side (the force menu does too). */
+          if (!client_protocol_enabled (self, proto))
+            continue;
+          if (protocols_array_contains (entry->info->protocols_available, proto) ||
+              protocols_array_contains (entry->info->protocols_unproven, proto) ||
+              proto == (gint) entry->info->protocol)
+            continue;
+
+          g_debug ("NdClient: Re-injecting remembered protocol %d for %s",
+                   proto, entry->info->display_name);
+          nd_dbus_manager_call_force_display_protocol (self->manager,
+                                                       entry->info->uuid,
+                                                       proto,
+                                                       self->cancellable,
+                                                       on_force_protocol_finished,
+                                                       self);
+          injected = TRUE;
+        }
+    }
+
   /* Re-apply the saved protocol preference so the daemon honors it on reconnect
-   * (its meta-sink otherwise defaults to Automatic). */
-  if (s.preferred_protocol >= 0 && self->manager)
+   * (its meta-sink otherwise defaults to Automatic). Also needed after an
+   * injection above, which pins the preference to the injected protocol —
+   * queued after the force calls, so the saved preference wins. */
+  if (self->manager && (s.preferred_protocol >= 0 || injected))
     {
       entry->info->preferred_protocol = s.preferred_protocol;
       nd_dbus_manager_call_set_display_protocol (self->manager,
@@ -892,7 +1088,8 @@ create_display_entry (NdClient *self, DisplayInfo *info)
   entry->info  = info;
   entry->group = self->displays_group;
 
-  apply_saved_settings (self, entry);
+  /* Remembered settings are applied by the caller once the update's IP and
+   * protocol sets have been folded into @info (see apply_saved_settings). */
 
   /* Create the row */
   entry->row = ADW_ACTION_ROW (adw_action_row_new ());
@@ -1147,6 +1344,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       /* Only present when the display is reachable by more than one protocol
        * (protocols-available / preferred-protocol) or when it has an IP. */
       g_autoptr(GVariantIter) protocols_iter = NULL;
+      g_autoptr(GVariantIter) unproven_iter = NULL;
       gint preferred_protocol = -1;
       const gchar *ip = NULL;
       gboolean awaiting_pin = FALSE;
@@ -1163,6 +1361,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "missing-muxer-codecs", "^as", &missing_muxer);
       g_variant_lookup (display_dict, "missing-firewall-zone", "&s", &missing_firewall_zone);
       g_variant_lookup (display_dict, "protocols-available", "ai", &protocols_iter);
+      g_variant_lookup (display_dict, "protocols-unproven", "ai", &unproven_iter);
       g_variant_lookup (display_dict, "preferred-protocol", "i", &preferred_protocol);
       g_variant_lookup (display_dict, "ip", "&s", &ip);
 
@@ -1178,6 +1377,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       guint32 old_state = (entry && entry->info) ? entry->info->state : ND_SINK_STATE_DISCONNECTED;
       const gchar *old_ip = (entry && entry->info) ? entry->info->ip : NULL;
       gboolean ip_first_learned = entry && (!old_ip || !*old_ip) && ip && *ip;
+      gboolean is_new = entry == NULL;
 
       /* Record the display reachable at @ip (learning its MAC) before creating or
        * loading its entry, so saved settings resolve to the canonical (MAC-keyed)
@@ -1247,6 +1447,17 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       if (missing_firewall_zone && *missing_firewall_zone)
         entry->info->missing_firewall_zone = g_strdup (missing_firewall_zone);
 
+      /* Remember the previous unproven set to detect a forced protocol
+       * becoming proven below. */
+      g_autoptr(GArray) old_unproven = NULL;
+      if (entry->info->protocols_unproven && entry->info->protocols_unproven->len > 0)
+        {
+          old_unproven = g_array_new (FALSE, FALSE, sizeof (gint));
+          g_array_append_vals (old_unproven,
+                               entry->info->protocols_unproven->data,
+                               entry->info->protocols_unproven->len);
+        }
+
       /* Refresh protocol availability + the daemon's preferred protocol (they
        * appear/change as more sinks for the same display are discovered). */
       if (entry->info->protocols_available)
@@ -1259,25 +1470,68 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
           while (g_variant_iter_loop (protocols_iter, "i", &p))
             g_array_append_val (entry->info->protocols_available, p);
         }
+      if (entry->info->protocols_unproven)
+        g_array_set_size (entry->info->protocols_unproven, 0);
+      else
+        entry->info->protocols_unproven = g_array_new (FALSE, FALSE, sizeof (gint));
+      if (unproven_iter)
+        {
+          gint p;
+          while (g_variant_iter_loop (unproven_iter, "i", &p))
+            g_array_append_val (entry->info->protocols_unproven, p);
+        }
       entry->info->preferred_protocol = preferred_protocol;
+
+      /* A forced protocol just proved itself (moved from unproven to
+       * available): persist the user's protocol selection now — abilities are
+       * recorded below from protocols-available, which now includes it. */
+      if (old_unproven && entry->info->display_name && *entry->info->display_name)
+        for (guint i = 0; i < old_unproven->len; i++)
+          {
+            gint p = g_array_index (old_unproven, gint, i);
+
+            if (p == entry->info->preferred_protocol &&
+                protocols_array_contains (entry->info->protocols_available, p) &&
+                !protocols_array_contains (entry->info->protocols_unproven, p))
+              nd_display_store_save_protocol (self->display_store,
+                                              entry->info->display_name, p);
+          }
 
       /* Persist the display's protocol abilities (its meta-sink's protocol set),
        * so a remembered display keeps its full capability set while offline.
-       * Only write when the set actually changed, to avoid churning the file. */
-      if (entry->info->display_name && *entry->info->display_name &&
-          entry->info->protocols_available && entry->info->protocols_available->len > 0)
+       * Recording is additive-only: merge the stored list with the currently
+       * available set — a stored ability is never removed automatically, so a
+       * protocols-available list shrunk by transient mDNS failures (or by an
+       * injected-but-unproven protocol) cannot erase a remembered ability.
+       * Only write when the union actually changed, to avoid churning the
+       * file. */
+      if (entry->info->display_name && *entry->info->display_name)
         {
           NdDisplaySettings s = { 0, };
-          const gint *cur = (const gint *) entry->info->protocols_available->data;
-          gsize n_cur = entry->info->protocols_available->len;
-          gboolean changed = TRUE;
+          g_autoptr(GArray) merged = g_array_new (FALSE, FALSE, sizeof (gint));
+          gboolean changed;
 
           if (nd_display_store_load (self->display_store, entry->info->display_name, &s))
-            changed = !nd_protocol_lists_equal (s.protocols, s.n_protocols, cur, n_cur);
+            for (gsize i = 0; i < s.n_protocols; i++)
+              g_array_append_val (merged, s.protocols[i]);
+
+          for (guint i = 0; entry->info->protocols_available &&
+               i < entry->info->protocols_available->len; i++)
+            {
+              gint p = g_array_index (entry->info->protocols_available, gint, i);
+
+              if (!protocols_array_contains (merged, p))
+                g_array_append_val (merged, p);
+            }
+
+          changed = merged->len > 0 &&
+                    !nd_protocol_lists_equal (s.protocols, s.n_protocols,
+                                              (const gint *) merged->data, merged->len);
           nd_display_settings_clear (&s);
           if (changed)
             nd_display_store_save_protocols (self->display_store,
-                                             entry->info->display_name, cur, n_cur);
+                                             entry->info->display_name,
+                                             (const gint *) merged->data, merged->len);
         }
 
       /* Surface a generic streaming failure via a toast. Missing-codec and
@@ -1297,11 +1551,12 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       if (ip && *ip)
         entry->info->ip = g_strdup (ip);
 
-      /* If this is the first update to carry an IP for an already-created
-       * display, its canonical (MAC-keyed) settings are only now resolvable —
-       * (re-)apply them so a resolution/protocol saved under another protocol's
-       * name still takes effect this session. */
-      if (ip_first_learned)
+      /* Apply remembered settings for a new entry now that its IP and protocol
+      * sets are folded in (so remembered abilities can be re-injected), and
+      * again when a later update first carries an IP — only then are the
+      * canonical (MAC-keyed) settings resolvable, so a resolution/protocol
+      * saved under another protocol's name still takes effect this session. */
+      if (is_new || ip_first_learned)
         apply_saved_settings (self, entry);
 
       /* Rebuild the menu so the Protocol section and checkmarks track the
@@ -1372,6 +1627,7 @@ on_manager_properties_changed (GDBusProxy *proxy,
 {
   NdClient *self = ND_CLIENT (user_data);
   gboolean need_page_update = FALSE;
+  gboolean protocols_toggled = FALSE;
 
   g_debug ("NdClient: on_manager_properties_changed called");
 
@@ -1399,29 +1655,46 @@ on_manager_properties_changed (GDBusProxy *proxy,
       adw_switch_row_set_active (self->cc_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
+      protocols_toggled = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "ApEnabled", NULL)))
     {
       adw_switch_row_set_active (self->ap_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
+      protocols_toggled = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "WfdP2pEnabled", NULL)))
     {
       adw_switch_row_set_active (self->wfd_p2p_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
+      protocols_toggled = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "WfdMiceEnabled", NULL)))
     {
       adw_switch_row_set_active (self->wfd_mice_enabled_switch, g_variant_get_boolean (v));
       g_variant_unref (v);
       need_page_update = TRUE;
+      protocols_toggled = TRUE;
     }
   if ((v = g_variant_lookup_value (changed_properties, "Discovering", NULL)))
     {
       g_variant_unref (v);
       need_page_update = TRUE;
+    }
+
+  /* Rebuild each row's protocol menu: the "Not Detected" force entries are
+   * gated on the daemon's *Enabled properties, so a toggle changes them even
+   * without an accompanying Displays update. */
+  if (protocols_toggled)
+    {
+      GHashTableIter iter;
+      gpointer value;
+
+      g_hash_table_iter_init (&iter, self->displays);
+      while (g_hash_table_iter_next (&iter, NULL, &value))
+        update_resolution_menu (self, value);
     }
 
   if (need_page_update)
@@ -1633,6 +1906,54 @@ on_manager_pin_required (NdDBusManager *proxy,
   nd_client_prompt_pin (self, stream_unit_name);
 }
 
+/* The daemon dropped a forced protocol whose stream ended in an error (the
+* manual sink is already removed and the preference reset to automatic). */
+static void
+on_manager_display_protocol_failed (NdDBusManager *proxy,
+                                    const gchar   *sink_uuid,
+                                    gint           protocol,
+                                    const gchar   *protocol_name,
+                                    gpointer       user_data)
+{
+  NdClient *self = ND_CLIENT (user_data);
+
+  g_debug ("NdClient: forced protocol %d failed for %s",
+           protocol, sink_uuid ? sink_uuid : "(null)");
+
+  nd_client_show_toast (self,
+                        g_strdup_printf (_("Could not connect via %s. The display may not support it."),
+                                         (protocol_name && *protocol_name) ?
+                                         protocol_name :
+                                         nd_pretty_protocol_name ((NdSinkProtocol) protocol)));
+
+  /* Mirror the monolith: the daemon reset the preference to automatic when it
+   * dropped the forced sink, so restore the previously saved preference. */
+  if (self->manager && sink_uuid && *sink_uuid)
+    {
+      NdDisplayEntry *entry = g_hash_table_lookup (self->displays, sink_uuid);
+
+      if (entry && entry->info &&
+          entry->info->display_name && *entry->info->display_name)
+        {
+          NdDisplaySettings s = { 0, };
+
+          if (nd_display_store_load (self->display_store,
+                                     entry->info->display_name, &s) &&
+              s.preferred_protocol >= 0)
+            {
+              entry->info->preferred_protocol = s.preferred_protocol;
+              nd_dbus_manager_call_set_display_protocol (self->manager,
+                                                         sink_uuid,
+                                                         s.preferred_protocol,
+                                                         self->cancellable,
+                                                         on_set_protocol_finished,
+                                                         NULL);
+            }
+          nd_display_settings_clear (&s);
+        }
+    }
+}
+
 typedef struct
 {
   GWeakRef client;
@@ -1715,6 +2036,12 @@ on_manager_ready (GObject      *source,
   g_signal_connect_object (self->manager,
                            "pin-required",
                            G_CALLBACK (on_manager_pin_required),
+                           self, 0);
+
+  /* A forced (unproven) protocol failed to stream: surface the error. */
+  g_signal_connect_object (self->manager,
+                           "display-protocol-failed",
+                           G_CALLBACK (on_manager_display_protocol_failed),
                            self, 0);
 
   /* Sync protocol enable switches from daemon state */
@@ -1919,10 +2246,20 @@ on_about_action (GSimpleAction *action, GVariant *param, gpointer user_data)
 {
   NdClient *self = ND_CLIENT (user_data);
   AdwDialog *about = adw_about_dialog_new ();
+  const char *developers[] = {
+    "Benjamin Berg",
+    "Christian Glombek",
+    "The GNOME Network Displays Contributors",
+    NULL
+  };
 
   adw_about_dialog_set_application_name (ADW_ABOUT_DIALOG (about), _("Network Displays"));
   adw_about_dialog_set_application_icon (ADW_ABOUT_DIALOG (about), "org.gnome.NetworkDisplays");
   adw_about_dialog_set_developer_name (ADW_ABOUT_DIALOG (about), _("The GNOME Project"));
+  adw_about_dialog_set_version (ADW_ABOUT_DIALOG (about), PACKAGE_VERSION);
+  adw_about_dialog_set_copyright (ADW_ABOUT_DIALOG (about), "© 2020–2026 The GNOME Project");
+  adw_about_dialog_set_developers (ADW_ABOUT_DIALOG (about), developers);
+  adw_about_dialog_set_translator_credits (ADW_ABOUT_DIALOG (about), _("translator-credits"));
   adw_about_dialog_set_license_type (ADW_ABOUT_DIALOG (about), GTK_LICENSE_GPL_3_0);
   adw_about_dialog_set_website (ADW_ABOUT_DIALOG (about),
                                 "https://gitlab.gnome.org/GNOME/gnome-network-displays");
@@ -1974,6 +2311,16 @@ nd_client_init (NdClient *self)
                     self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
   g_object_unref (proto_action);
+
+  /* Force an undiscovered protocol onto an online display */
+  GSimpleAction *force_action = g_simple_action_new ("force-protocol",
+                                                     G_VARIANT_TYPE ("(si)"));
+  g_signal_connect (force_action,
+                    "activate",
+                    G_CALLBACK (on_force_protocol_action_activated),
+                    self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (force_action));
+  g_object_unref (force_action);
 
   /* Build the preferences dialog (this creates the protocol switch rows) */
   nd_client_build_preferences (self);

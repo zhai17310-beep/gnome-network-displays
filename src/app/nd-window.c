@@ -129,6 +129,11 @@ struct _NdWindow
   /* Currently streaming entry (if any) */
   NdSinkEntry *streaming_entry;
 
+  /* Re-entrancy guard for nd_window_resync_sinks: injecting a manual sink
+   * inside the resync loop emits provider signals that call straight back. */
+  gboolean resync_in_progress;
+  gboolean resync_pending;
+
   /* Protocol enabled state */
   gboolean cc_enabled;
   gboolean ap_enabled;
@@ -144,10 +149,12 @@ struct _NdWindow
   AdwPreferencesGroup *displays_group;
   AdwActionRow        *placeholder_row;
 
-  GtkSwitch           *cc_enabled_switch;
-  GtkSwitch           *ap_enabled_switch;
-  GtkSwitch           *wfd_p2p_enabled_switch;
-  GtkSwitch           *wfd_mice_enabled_switch;
+  /* Protocol enable switches (rows in the preferences dialog, built in C) */
+  AdwSwitchRow *cc_enabled_switch;
+  AdwSwitchRow *ap_enabled_switch;
+  AdwSwitchRow *wfd_p2p_enabled_switch;
+  AdwSwitchRow *wfd_mice_enabled_switch;
+  AdwDialog    *preferences_dialog;
 };
 
 G_DEFINE_TYPE (NdWindow, gnome_nd_window, ADW_TYPE_APPLICATION_WINDOW)
@@ -166,6 +173,20 @@ static void on_sink_removed (NdMetaProvider *provider,
 
 static void update_resolution_menu (NdWindow    *self,
                                     NdSinkEntry *entry);
+static gchar * sink_get_ip (NdSink *sink);
+static void save_sink_protocols (NdWindow *self,
+                                 NdSink   *sink);
+static NdSink * meta_sink_find_child_by_protocol (NdMetaSink *meta_sink,
+                                                  gint        protocol);
+static gboolean window_can_force_protocol (NdWindow *self,
+                                           gint      protocol);
+static NdSink * window_add_manual_sink (NdWindow    *self,
+                                        gint         protocol,
+                                        const gchar *name,
+                                        const gchar *ip);
+static gboolean window_remove_manual_sink (NdWindow *self,
+                                           gint      protocol,
+                                           NdSink   *sink);
 
 /* ------------------------------------------------------------
  * Pretty print helpers
@@ -219,11 +240,22 @@ update_visible_page (NdWindow *self)
  * Protocol switch handlers
  * ------------------------------------------------------------ */
 #ifdef HAVE_AVAHI
+/* Rebuild every row's protocol menu: the "Not Detected" force entries are
+ * gated on the provider pointers, so a toggle changes their contents. */
 static void
-on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+window_update_all_protocol_menus (NdWindow *self)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  GHashTableIter iter;
+  gpointer value;
 
+  g_hash_table_iter_init (&iter, self->sink_entries);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    update_resolution_menu (self, value);
+}
+
+static void
+nd_window_set_cc_enabled (NdWindow *self, gboolean enabled)
+{
   self->cc_enabled = enabled;
   if (self->config)
     nd_config_set_cc_enabled (self->config, enabled);
@@ -244,19 +276,27 @@ on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
     }
   else if (!enabled && self->cc_provider != NULL)
     {
-      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->cc_provider));
-      g_clear_object (&self->cc_provider);
+      /* Clear the pointer first so the menu rebuilds triggered by the
+       * synchronous sink-removed cascade no longer offer the protocol. */
+      NdCCProvider *provider = g_steal_pointer (&self->cc_provider);
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (provider));
+      g_object_unref (provider);
       g_debug ("NdWindow: Disabled Chromecast provider");
     }
 
+  window_update_all_protocol_menus (self);
   update_visible_page (self);
 }
 
 static void
-on_ap_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+on_cc_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  nd_window_set_cc_enabled (self, adw_switch_row_get_active (row));
+}
 
+static void
+nd_window_set_ap_enabled (NdWindow *self, gboolean enabled)
+{
   self->ap_enabled = enabled;
   if (self->config)
     nd_config_set_ap_enabled (self->config, enabled);
@@ -277,19 +317,27 @@ on_ap_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
     }
   else if (!enabled && self->ap_provider != NULL)
     {
-      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->ap_provider));
-      g_clear_object (&self->ap_provider);
+      /* Clear the pointer first so the menu rebuilds triggered by the
+       * synchronous sink-removed cascade no longer offer the protocol. */
+      NdApProvider *provider = g_steal_pointer (&self->ap_provider);
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (provider));
+      g_object_unref (provider);
       g_debug ("NdWindow: Disabled AirPlay provider");
     }
 
+  window_update_all_protocol_menus (self);
   update_visible_page (self);
 }
 
 static void
-on_mice_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+on_ap_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  nd_window_set_ap_enabled (self, adw_switch_row_get_active (row));
+}
 
+static void
+nd_window_set_wfd_mice_enabled (NdWindow *self, gboolean enabled)
+{
   self->wfd_mice_enabled = enabled;
   if (self->config)
     nd_config_set_wfd_mice_enabled (self->config, enabled);
@@ -310,20 +358,30 @@ on_mice_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw
     }
   else if (!enabled && self->mice_provider != NULL)
     {
-      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (self->mice_provider));
-      g_clear_object (&self->mice_provider);
+      /* Clear the pointer first so the menu rebuilds triggered by the
+       * synchronous sink-removed cascade no longer offer the protocol. */
+      NdWFDMiceProvider *provider = g_steal_pointer (&self->mice_provider);
+      nd_meta_provider_remove_provider (self->meta_provider, ND_PROVIDER (provider));
+      g_object_unref (provider);
       g_debug ("NdWindow: Disabled WFD MICE (Avahi) provider");
     }
 
+  window_update_all_protocol_menus (self);
   update_visible_page (self);
+}
+
+static void
+on_mice_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
+{
+  nd_window_set_wfd_mice_enabled (self, adw_switch_row_get_active (row));
 }
 #endif
 
 #ifdef HAVE_SYSTEMD_RESOLVED
 static void
-on_cc_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+on_cc_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
 
   self->cc_enabled = enabled;
   if (self->config)
@@ -339,9 +397,9 @@ on_cc_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *s
 }
 
 static void
-on_mice_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+on_mice_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
 
   self->wfd_mice_enabled = enabled;
   if (self->config)
@@ -358,9 +416,9 @@ on_mice_sd_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch 
 #endif
 
 static void
-on_wfd_p2p_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, GtkSwitch *sw)
+on_wfd_p2p_enabled_switch_toggled (NdWindow *self, GParamSpec *pspec, AdwSwitchRow *row)
 {
-  gboolean enabled = gtk_switch_get_active (sw);
+  gboolean enabled = adw_switch_row_get_active (row);
 
   self->wfd_p2p_enabled = enabled;
   if (self->config)
@@ -716,9 +774,53 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
   /* Update the row */
   update_sink_row (self, entry);
 
+  /* A forced (unproven) sink that reaches STREAMING is proven: record the
+   * ability and persist the protocol selection now. */
+  if (state == ND_SINK_STATE_STREAMING && ND_IS_META_SINK (entry->sink))
+    {
+      NdSinkProtocol proto = ND_SINK_PROTOCOL_META;
+      NdSink *child;
+
+      g_object_get (entry->sink, "protocol", &proto, NULL);
+      child = meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), (gint) proto);
+      if (child && g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY))
+        {
+          g_autofree gchar *key = NULL;
+
+          g_debug ("NdWindow: Forced protocol %d proven by a live stream", (gint) proto);
+          g_object_set_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY, NULL);
+          save_sink_protocols (self, entry->sink);
+
+          g_object_get (entry->sink, "display-name", &key, NULL);
+          if (key && *key)
+            nd_display_store_save_protocol (self->display_store, key, (gint) proto);
+        }
+    }
+
   /* Handle disconnection or error - clean up streaming state */
   if (state == ND_SINK_STATE_DISCONNECTED || (state & ND_SINK_STATE_ERROR))
     {
+      /* Capture a failed forced protocol before tearing the stream down: the
+       * manual sink must be dropped and the previous preference restored. */
+      gboolean failed_forced = FALSE;
+      gint failed_protocol = -1;
+      NdSink *failed_child = NULL;
+
+      if ((state & ND_SINK_STATE_ERROR) && ND_IS_META_SINK (entry->sink))
+        {
+          NdSinkProtocol proto = ND_SINK_PROTOCOL_META;
+
+          g_object_get (entry->sink, "protocol", &proto, NULL);
+          failed_child = meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), (gint) proto);
+          if (failed_child &&
+              g_object_get_data (G_OBJECT (failed_child), ND_SINK_MANUAL_KEY) &&
+              g_object_get_data (G_OBJECT (failed_child), ND_SINK_UNPROVEN_KEY))
+            {
+              failed_forced = TRUE;
+              failed_protocol = (gint) proto;
+            }
+        }
+
       g_debug ("NdWindow: Stream ended (state=%s), cleaning up",
                state == ND_SINK_STATE_DISCONNECTED ? "disconnected" : "error");
 
@@ -747,6 +849,28 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
       g_object_set (self->meta_provider, "discover", TRUE, NULL);
       update_visible_page (self);
       update_sink_row (self, entry);
+
+      /* A forced, still-unproven protocol failed: tell the user, restore the
+       * previously saved preference (or automatic) and drop the manual sink.
+       * No mid-stream fallback or auto-restart on another protocol. */
+      if (failed_forced)
+        {
+          g_autofree gchar *key = NULL;
+          NdDisplaySettings s = { 0, };
+          gint restored = -1;
+
+          nd_window_show_toast (self,
+                                g_strdup_printf (_("Could not connect via %s. The display may not support it."),
+                                                 nd_pretty_protocol_name (failed_protocol)));
+
+          g_object_get (entry->sink, "display-name", &key, NULL);
+          if (key && *key && nd_display_store_load (self->display_store, key, &s))
+            restored = s.preferred_protocol;
+          nd_display_settings_clear (&s);
+
+          nd_meta_sink_set_preferred_protocol (ND_META_SINK (entry->sink), restored);
+          window_remove_manual_sink (self, failed_protocol, failed_child);
+        }
     }
 }
 
@@ -983,12 +1107,64 @@ on_protocol_action_activated (GSimpleAction *action,
 
   {
     g_autofree gchar *key = NULL;
-    g_object_get (entry->sink, "display-name", &key, NULL);
-    if (key && *key)
-      nd_display_store_save_protocol (self->display_store, key, protocol);
+    NdSink *child = NULL;
+
+    if (protocol >= 0)
+      child = meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), protocol);
+
+    /* Do not persist a forced-but-unproven choice; the proving path saves it
+     * once a stream over it reaches STREAMING. */
+    if (!(child && g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY)))
+      {
+        g_object_get (entry->sink, "display-name", &key, NULL);
+        if (key && *key)
+          nd_display_store_save_protocol (self->display_store, key, protocol);
+      }
   }
 
   g_debug ("NdWindow: Set preferred protocol for %s → %d", sink_uuid, protocol);
+  update_resolution_menu (self, entry);
+}
+
+/* Force a protocol discovery has not confirmed on this (online) display:
+ * inject a manual, unproven sink at its known address and pin the preference
+ * to it. Nothing is persisted until a stream over it reaches STREAMING. */
+static void
+on_force_protocol_action_activated (GSimpleAction *action,
+                                    GVariant      *parameter,
+                                    gpointer       user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  const gchar *sink_uuid = NULL;
+  gint protocol = -1;
+  g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
+
+  if (!parameter)
+    return;
+
+  g_variant_get (parameter, "(&si)", &sink_uuid, &protocol);
+  if (!sink_uuid || !*sink_uuid)
+    return;
+
+  NdSinkEntry *entry = g_hash_table_lookup (self->sink_entries, sink_uuid);
+  if (!entry || !ND_IS_META_SINK (entry->sink))
+    return;
+
+  g_object_get (entry->sink, "display-name", &name, NULL);
+  ip = sink_get_ip (entry->sink);
+  if (!name || !*name || !ip)
+    return;
+
+  if (!window_add_manual_sink (self, protocol, name, ip))
+    {
+      g_warning ("NdWindow: Could not force protocol %d for %s", protocol, name);
+      return;
+    }
+
+  nd_meta_sink_set_preferred_protocol (ND_META_SINK (entry->sink), protocol);
+
+  g_debug ("NdWindow: Forced protocol for %s → %d", sink_uuid, protocol);
   update_resolution_menu (self, entry);
 }
 
@@ -1031,25 +1207,29 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
   gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
 
-  /* Protocol selector: its own button, shown only when the display is reachable
-   * by more than one protocol, so the user can pin (and persist) their choice. */
+  /* Protocol selector: its own button, shown when the display is reachable by
+   * more than one protocol (pin + persist a choice) or when an undiscovered
+   * protocol could still be forced onto its known address. */
   if (entry->protocol_button)
     {
-      gboolean multi = FALSE;
+      gboolean show = FALSE;
 
       if (ND_IS_META_SINK (entry->sink))
         {
           g_autoptr(GPtrArray) child_sinks = NULL;
+          g_autoptr(GMenu) proto_menu = NULL;
+          g_autoptr(GMenu) force_menu = NULL;
+
           g_object_get (entry->sink, "sinks", &child_sinks, NULL);
 
           if (child_sinks && child_sinks->len > 1)
             {
               gint preferred = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
-              GMenu *proto_menu = g_menu_new ();
               g_autofree gchar *auto_label = g_strdup_printf ("%s%s", _("Automatic"),
                                                               preferred < 0 ? " ✓" : "");
               g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
 
+              proto_menu = g_menu_new ();
               g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
                                                        g_variant_new ("(si)", uuid, -1));
               g_menu_append_item (proto_menu, auto_item);
@@ -1069,14 +1249,47 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
                                                            g_variant_new ("(si)", uuid, (gint) proto));
                   g_menu_append_item (proto_menu, item);
                 }
+            }
 
-              gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (proto_menu));
-              g_object_unref (proto_menu);
-              multi = TRUE;
+          /* Protocols with no discovered child the user may still force, when
+           * the display has a routable IP and the provider is running. */
+          {
+            static const gint candidates[] = {
+              ND_SINK_PROTOCOL_WFD_MICE, ND_SINK_PROTOCOL_CC, ND_SINK_PROTOCOL_AIRPLAY,
+            };
+            g_autofree gchar *ip = sink_get_ip (entry->sink);
+
+            for (gsize i = 0; ip && i < G_N_ELEMENTS (candidates); i++)
+              {
+                g_autoptr(GMenuItem) item = NULL;
+
+                if (meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), candidates[i]) ||
+                    !window_can_force_protocol (self, candidates[i]))
+                  continue;
+
+                item = g_menu_item_new (nd_pretty_protocol_name (candidates[i]), NULL);
+                g_menu_item_set_action_and_target_value (item, "win.force-protocol",
+                                                         g_variant_new ("(si)", uuid, candidates[i]));
+                if (!force_menu)
+                  force_menu = g_menu_new ();
+                g_menu_append_item (force_menu, item);
+              }
+          }
+
+          if (proto_menu || force_menu)
+            {
+              g_autoptr(GMenu) menu = g_menu_new ();
+
+              if (proto_menu)
+                g_menu_append_section (menu, NULL, G_MENU_MODEL (proto_menu));
+              if (force_menu)
+                g_menu_append_section (menu, _("Not Detected"), G_MENU_MODEL (force_menu));
+              gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (menu));
+              show = TRUE;
             }
         }
 
-      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), multi);
+      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), show);
     }
 
   /* Make popover scrollable */
@@ -1279,8 +1492,207 @@ sink_get_ip (NdSink *sink)
   return ip;
 }
 
-/* Persist the display's protocol abilities (its meta-sink's protocol set) when
-* they change, so a remembered display keeps its capabilities while offline. */
+/* First child of @meta_sink speaking @protocol (borrowed), or NULL. */
+static NdSink *
+meta_sink_find_child_by_protocol (NdMetaSink *meta_sink, gint protocol)
+{
+  g_autoptr(GPtrArray) children = NULL;
+
+  g_object_get (meta_sink, "sinks", &children, NULL);
+  for (guint i = 0; children && i < children->len; i++)
+    {
+      NdSink *child = g_ptr_array_index (children, i);
+      NdSinkProtocol p;
+
+      g_object_get (child, "protocol", &p, NULL);
+      if ((gint) p == protocol)
+        return child;
+    }
+
+  return NULL;
+}
+
+/* TRUE when a manual sink for @protocol could be injected right now (the
+ * matching mDNS provider is enabled and running). */
+static gboolean
+window_can_force_protocol (NdWindow *self, gint protocol)
+{
+#ifdef HAVE_AVAHI
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      return self->mice_provider != NULL;
+
+    case ND_SINK_PROTOCOL_CC:
+      return self->cc_provider != NULL;
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      return self->ap_provider != NULL;
+
+    default:
+      return FALSE;
+    }
+#else
+  return FALSE;
+#endif
+}
+
+/* Inject (or return the already-known) manual sink for @protocol at @ip. */
+static NdSink *
+window_add_manual_sink (NdWindow    *self,
+                        gint         protocol,
+                        const gchar *name,
+                        const gchar *ip)
+{
+#ifdef HAVE_AVAHI
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      if (self->mice_provider)
+        return nd_wfd_mice_provider_add_manual_sink (self->mice_provider, name, ip);
+      break;
+
+    case ND_SINK_PROTOCOL_CC:
+      if (self->cc_provider)
+        return nd_cc_provider_add_manual_sink (self->cc_provider, name, ip);
+      break;
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      if (self->ap_provider)
+        return nd_ap_provider_add_manual_sink (self->ap_provider, name, ip);
+      break;
+
+    default:
+      break;
+    }
+#endif
+  return NULL;
+}
+
+static gboolean
+window_remove_manual_sink (NdWindow *self,
+                           gint      protocol,
+                           NdSink   *sink)
+{
+#ifdef HAVE_AVAHI
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      if (self->mice_provider)
+        return nd_wfd_mice_provider_remove_manual_sink (self->mice_provider, sink);
+      break;
+
+    case ND_SINK_PROTOCOL_CC:
+      if (self->cc_provider)
+        return nd_cc_provider_remove_manual_sink (self->cc_provider, sink);
+      break;
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      if (self->ap_provider)
+        return nd_ap_provider_remove_manual_sink (self->ap_provider, sink);
+      break;
+
+    default:
+      break;
+    }
+#endif
+  return FALSE;
+}
+
+/* Inject manual sinks for the store-recorded protocol abilities that have no
+ * discovered child yet (mDNS may fail while the display is clearly online).
+ * Idempotent; these abilities were proven in a past session, so the injected
+ * sinks are not marked unproven.
+ *
+ * Must never run inside a provider signal emission: a discovered sink
+ * superseding a manual placeholder emits sink-removed before sink-added, and
+ * an injection in that gap re-creates the placeholder it is replacing. Use
+ * schedule_inject_saved_protocol_sinks() from resync paths. */
+static void
+inject_saved_protocol_sinks (NdWindow *self, NdSink *sink)
+{
+  g_autofree gchar *key = NULL;
+  g_autofree gchar *ip = NULL;
+  NdDisplaySettings settings = { 0, };
+
+  if (!ND_IS_META_SINK (sink))
+    return;
+
+  g_object_get (sink, "display-name", &key, NULL);
+  ip = sink_get_ip (sink);
+  if (!key || !*key || !ip)
+    return;
+
+  if (!nd_display_store_load (self->display_store, key, &settings))
+    return;
+
+  for (gsize i = 0; i < settings.n_protocols; i++)
+    {
+      gint proto = settings.protocols[i];
+      NdSink *added;
+
+      if (proto != ND_SINK_PROTOCOL_WFD_MICE &&
+          proto != ND_SINK_PROTOCOL_CC &&
+          proto != ND_SINK_PROTOCOL_AIRPLAY)
+        continue;
+      if (meta_sink_find_child_by_protocol (ND_META_SINK (sink), proto))
+        continue;
+
+      added = window_add_manual_sink (self, proto, key, ip);
+      if (added)
+        g_object_set_data (G_OBJECT (added), ND_SINK_UNPROVEN_KEY, NULL);
+    }
+
+  nd_display_settings_clear (&settings);
+}
+
+typedef struct
+{
+  NdWindow *self;
+  NdSink   *sink;
+} InjectIdleData;
+
+static void
+inject_idle_data_free (gpointer user_data)
+{
+  InjectIdleData *data = user_data;
+
+  g_object_unref (data->sink);
+  g_object_unref (data->self);
+  g_free (data);
+}
+
+static gboolean
+inject_saved_protocol_sinks_idle_cb (gpointer user_data)
+{
+  InjectIdleData *data = user_data;
+  g_autofree gchar *uuid = NULL;
+
+  /* The meta sink may have gone away while this idle was pending. */
+  g_object_get (data->sink, "uuid", &uuid, NULL);
+  if (uuid && g_hash_table_contains (data->self->sink_entries, uuid))
+    inject_saved_protocol_sinks (data->self, data->sink);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_inject_saved_protocol_sinks (NdWindow *self, NdSink *sink)
+{
+  InjectIdleData *data;
+
+  data = g_new0 (InjectIdleData, 1);
+  data->self = g_object_ref (self);
+  data->sink = g_object_ref (sink);
+  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE,
+                   inject_saved_protocol_sinks_idle_cb,
+                   data, inject_idle_data_free);
+}
+
+/* Persist the display's protocol abilities (its meta-sink's protocol set) as
+ * they are proven, so a remembered display keeps its capabilities while
+ * offline. Recording is additive-only: the stored list is merged with the
+ * currently proven set and a stored ability is never removed automatically. */
 static void
 save_sink_protocols (NdWindow *self, NdSink *sink)
 {
@@ -1289,7 +1701,7 @@ save_sink_protocols (NdWindow *self, NdSink *sink)
   g_autoptr(GPtrArray) children = NULL;
   g_autoptr(GArray) protos = NULL;
   NdDisplaySettings s = { 0, };
-  gboolean changed = TRUE;
+  gboolean changed;
 
   if (!ND_IS_META_SINK (sink))
     return;
@@ -1299,23 +1711,46 @@ save_sink_protocols (NdWindow *self, NdSink *sink)
     return;
 
   g_object_get (sink, "sinks", &children, NULL);
-  if (!children || children->len < 2)   /* only record real multi-protocol abilities */
+  if (!children)
     return;
 
+  /* Start from the stored abilities and add the newly proven protocols. */
   protos = g_array_new (FALSE, FALSE, sizeof (gint));
+  if (nd_display_store_load (self->display_store, name, &s))
+    for (gsize i = 0; i < s.n_protocols; i++)
+      g_array_append_val (protos, s.protocols[i]);
+
   for (guint i = 0; i < children->len; i++)
     {
+      NdSink *child = g_ptr_array_index (children, i);
       NdSinkProtocol p = 0;
       gint pi;
+      gboolean known = FALSE;
 
-      g_object_get (g_ptr_array_index (children, i), "protocol", &p, NULL);
+      /* Forced-but-unproven sinks are not abilities (yet). */
+      if (g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY))
+        continue;
+
+      g_object_get (child, "protocol", &p, NULL);
       pi = (gint) p;
-      g_array_append_val (protos, pi);
+      for (guint j = 0; j < protos->len && !known; j++)
+        known = (g_array_index (protos, gint, j) == pi);
+      if (!known)
+        g_array_append_val (protos, pi);
     }
 
-  if (nd_display_store_load (self->display_store, name, &s))
-    changed = !nd_protocol_lists_equal (s.protocols, s.n_protocols,
-                                        (const gint *) protos->data, protos->len);
+  /* Record abilities even for a single-protocol display: a Chromecast-only TV is
+   * no less able than a three-protocol one, and skipping it left its saved entry
+   * with no "protocols" at all — so it listed no abilities and its protocol could
+   * never be re-injected when it came back. */
+  if (protos->len == 0)
+    {
+      nd_display_settings_clear (&s);
+      return;
+    }
+
+  changed = !nd_protocol_lists_equal (s.protocols, s.n_protocols,
+                                      (const gint *) protos->data, protos->len);
   nd_display_settings_clear (&s);
 
   if (changed)
@@ -1359,6 +1794,7 @@ create_sink_entry (NdWindow *self, NdSink *sink)
           }
 
         save_sink_protocols (self, sink);
+        schedule_inject_saved_protocol_sinks (self, sink);
       }
   }
 
@@ -1560,6 +1996,8 @@ sync_offline_displays (NdWindow *self)
 /* ------------------------------------------------------------
  * Resync sinks from provider (like daemon approach)
  * ------------------------------------------------------------ */
+static void nd_window_resync_sinks_locked (NdWindow *self);
+
 static void
 nd_window_resync_sinks (NdWindow *self)
 {
@@ -1570,6 +2008,28 @@ nd_window_resync_sinks (NdWindow *self)
       return;
     }
 
+  /* Injecting a manual sink inside the resync loop emits provider signals
+   * that re-enter this function; defer the nested run until the current pass
+   * is done, or a new row would be created twice. */
+  if (self->resync_in_progress)
+    {
+      self->resync_pending = TRUE;
+      return;
+    }
+
+  self->resync_in_progress = TRUE;
+  do
+    {
+      self->resync_pending = FALSE;
+      nd_window_resync_sinks_locked (self);
+    }
+  while (self->resync_pending);
+  self->resync_in_progress = FALSE;
+}
+
+static void
+nd_window_resync_sinks_locked (NdWindow *self)
+{
   g_debug ("NdWindow: Resyncing sinks from provider");
 
   /* Get current sinks from provider */
@@ -1663,6 +2123,7 @@ nd_window_resync_sinks (NdWindow *self)
               update_sink_row (self, entry);
               update_resolution_menu (self, entry);
               save_sink_protocols (self, entry->sink);
+              schedule_inject_saved_protocol_sinks (self, entry->sink);
             }
         }
     }
@@ -1754,15 +2215,15 @@ gnome_nd_window_constructed (GObject *obj)
 
     g_debug ("NdWindow: Avahi client started");
 
-    /* Create providers based on initial switch states */
-    if (gtk_switch_get_active (self->cc_enabled_switch))
-      on_cc_enabled_switch_toggled (self, NULL, self->cc_enabled_switch);
+    /* Create providers based on the persisted protocol toggles */
+    if (self->cc_enabled)
+      nd_window_set_cc_enabled (self, TRUE);
 
-    if (gtk_switch_get_active (self->ap_enabled_switch))
-      on_ap_enabled_switch_toggled (self, NULL, self->ap_enabled_switch);
+    if (self->ap_enabled)
+      nd_window_set_ap_enabled (self, TRUE);
 
-    if (gtk_switch_get_active (self->wfd_mice_enabled_switch))
-      on_mice_enabled_switch_toggled (self, NULL, self->wfd_mice_enabled_switch);
+    if (self->wfd_mice_enabled)
+      nd_window_set_wfd_mice_enabled (self, TRUE);
   }
 #endif
 
@@ -1817,7 +2278,9 @@ gnome_nd_window_finalize (GObject *obj)
 static void
 gnome_nd_window_dispose (GObject *obj)
 {
-  G_GNUC_UNUSED NdWindow *self = ND_WINDOW (obj);
+  NdWindow *self = ND_WINDOW (obj);
+
+  g_clear_object (&self->preferences_dialog);
 
 #ifdef HAVE_AVAHI
   if (self->avahi_client)
@@ -1845,10 +2308,108 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, preferences_page);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, displays_group);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, placeholder_row);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, cc_enabled_switch);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, ap_enabled_switch);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_p2p_enabled_switch);
-  gtk_widget_class_bind_template_child (widget_class, NdWindow, wfd_mice_enabled_switch);
+}
+
+/* ------------------------------------------------------------
+ * Preferences dialog (protocol toggles) + primary-menu actions
+ * ------------------------------------------------------------ */
+static void
+nd_window_build_preferences (NdWindow *self)
+{
+  AdwPreferencesPage *page;
+  AdwPreferencesGroup *group;
+
+  self->preferences_dialog = ADW_DIALOG (adw_preferences_dialog_new ());
+
+  page = ADW_PREFERENCES_PAGE (adw_preferences_page_new ());
+
+  group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+  adw_preferences_group_set_title (group, _("Discovery Protocols"));
+  adw_preferences_group_set_description (
+    group, _("Choose which protocols to use when searching for displays."));
+
+  self->wfd_p2p_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->wfd_p2p_enabled_switch),
+                                 _("Miracast (Wi-Fi Direct)"));
+  adw_switch_row_set_active (self->wfd_p2p_enabled_switch, self->wfd_p2p_enabled);
+  adw_preferences_group_add (group, GTK_WIDGET (self->wfd_p2p_enabled_switch));
+
+  self->wfd_mice_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->wfd_mice_enabled_switch),
+                                 _("Miracast (mDNS)"));
+  adw_switch_row_set_active (self->wfd_mice_enabled_switch, self->wfd_mice_enabled);
+  adw_preferences_group_add (group, GTK_WIDGET (self->wfd_mice_enabled_switch));
+
+  self->cc_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->cc_enabled_switch),
+                                 _("Chromecast (mDNS)"));
+  adw_switch_row_set_active (self->cc_enabled_switch, self->cc_enabled);
+  adw_preferences_group_add (group, GTK_WIDGET (self->cc_enabled_switch));
+
+  self->ap_enabled_switch = ADW_SWITCH_ROW (adw_switch_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->ap_enabled_switch),
+                                 _("AirPlay protocol (mDNS)"));
+  adw_switch_row_set_active (self->ap_enabled_switch, self->ap_enabled);
+  adw_preferences_group_add (group, GTK_WIDGET (self->ap_enabled_switch));
+
+  adw_preferences_page_add (page, group);
+  adw_preferences_dialog_add (ADW_PREFERENCES_DIALOG (self->preferences_dialog), page);
+
+  /* The rows already reflect the persisted state, so connecting the toggle
+   * handlers only now cannot re-fire the create/destroy logic. */
+#ifdef HAVE_AVAHI
+  g_signal_connect_object (self->cc_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_cc_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->ap_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_ap_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->wfd_mice_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_mice_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+#endif
+
+#ifdef HAVE_SYSTEMD_RESOLVED
+  g_signal_connect_object (self->cc_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_cc_sd_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->wfd_mice_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_mice_sd_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+#endif
+
+  g_signal_connect_object (self->wfd_p2p_enabled_switch,
+                           "notify::active",
+                           (GCallback) on_wfd_p2p_enabled_switch_toggled,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  /* Held by the window so it can be presented repeatedly. */
+  g_object_ref_sink (self->preferences_dialog);
+}
+
+static void
+on_preferences_action_activated (GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+
+  if (!self->preferences_dialog)
+    nd_window_build_preferences (self);
+
+  adw_dialog_present (self->preferences_dialog, GTK_WIDGET (self));
 }
 
 static void
@@ -1856,10 +2417,20 @@ on_about_action_activated (GSimpleAction *action, GVariant *parameter, gpointer 
 {
   NdWindow *self = ND_WINDOW (user_data);
   AdwDialog *about = adw_about_dialog_new ();
+  const char *developers[] = {
+    "Benjamin Berg",
+    "Christian Glombek",
+    "The GNOME Network Displays Contributors",
+    NULL
+  };
 
   adw_about_dialog_set_application_name (ADW_ABOUT_DIALOG (about), _("Network Displays"));
   adw_about_dialog_set_application_icon (ADW_ABOUT_DIALOG (about), "org.gnome.NetworkDisplays");
   adw_about_dialog_set_developer_name (ADW_ABOUT_DIALOG (about), _("The GNOME Project"));
+  adw_about_dialog_set_version (ADW_ABOUT_DIALOG (about), PACKAGE_VERSION);
+  adw_about_dialog_set_copyright (ADW_ABOUT_DIALOG (about), "© 2020–2026 The GNOME Project");
+  adw_about_dialog_set_developers (ADW_ABOUT_DIALOG (about), developers);
+  adw_about_dialog_set_translator_credits (ADW_ABOUT_DIALOG (about), _("translator-credits"));
   adw_about_dialog_set_license_type (ADW_ABOUT_DIALOG (about), GTK_LICENSE_GPL_3_0);
   adw_about_dialog_set_website (ADW_ABOUT_DIALOG (about),
                                 "https://gitlab.gnome.org/GNOME/gnome-network-displays");
@@ -1890,20 +2461,13 @@ gnome_nd_window_init (NdWindow *self)
   self->display_store = nd_display_store_new ();
   self->offline_rows = g_ptr_array_new ();
 
-  /* Persisted protocol toggles (same config.ini the daemon uses). Reflect them
-   * in the switches now, before the initial state is read and before the toggle
-   * handlers are connected, so a value change here does not fire a handler. */
+  /* Persisted protocol toggles (same config.ini the daemon uses). The
+   * preferences dialog rows are built from these on first presentation. */
   self->config = nd_config_new ();
-  gtk_switch_set_active (self->wfd_p2p_enabled_switch, nd_config_get_wfd_p2p_enabled (self->config));
-  gtk_switch_set_active (self->wfd_mice_enabled_switch, nd_config_get_wfd_mice_enabled (self->config));
-  gtk_switch_set_active (self->cc_enabled_switch, nd_config_get_cc_enabled (self->config));
-  gtk_switch_set_active (self->ap_enabled_switch, nd_config_get_ap_enabled (self->config));
-
-  /* Set initial protocol states from switches */
-  self->cc_enabled = gtk_switch_get_active (self->cc_enabled_switch);
-  self->ap_enabled = gtk_switch_get_active (self->ap_enabled_switch);
-  self->wfd_p2p_enabled = gtk_switch_get_active (self->wfd_p2p_enabled_switch);
-  self->wfd_mice_enabled = gtk_switch_get_active (self->wfd_mice_enabled_switch);
+  self->cc_enabled = nd_config_get_cc_enabled (self->config);
+  self->ap_enabled = nd_config_get_ap_enabled (self->config);
+  self->wfd_p2p_enabled = nd_config_get_wfd_p2p_enabled (self->config);
+  self->wfd_mice_enabled = nd_config_get_wfd_mice_enabled (self->config);
 
   /* Create meta provider */
   self->meta_provider = nd_meta_provider_new ();
@@ -1963,52 +2527,22 @@ gnome_nd_window_init (NdWindow *self)
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (proto_action));
   g_object_unref (proto_action);
 
-  /* About dialog action (invoked from the main menu). */
+  /* Force an undiscovered protocol onto an online display */
+  GSimpleAction *force_action = g_simple_action_new ("force-protocol", G_VARIANT_TYPE ("(si)"));
+  g_signal_connect (force_action, "activate", G_CALLBACK (on_force_protocol_action_activated), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (force_action));
+  g_object_unref (force_action);
+
+  /* Primary-menu actions (the preferences dialog itself is built lazily). */
+  GSimpleAction *prefs_action = g_simple_action_new ("preferences", NULL);
+  g_signal_connect (prefs_action, "activate", G_CALLBACK (on_preferences_action_activated), self);
+  g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (prefs_action));
+  g_object_unref (prefs_action);
+
   GSimpleAction *about_action = g_simple_action_new ("about", NULL);
   g_signal_connect (about_action, "activate", G_CALLBACK (on_about_action_activated), self);
   g_action_map_add_action (G_ACTION_MAP (self), G_ACTION (about_action));
   g_object_unref (about_action);
-
-  /* Connect protocol switch handlers */
-#ifdef HAVE_AVAHI
-  g_signal_connect_object (self->cc_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_cc_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->ap_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_ap_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->wfd_mice_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_mice_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
-#endif
-
-#ifdef HAVE_SYSTEMD_RESOLVED
-  g_signal_connect_object (self->cc_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_cc_sd_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->wfd_mice_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_mice_sd_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
-#endif
-
-  g_signal_connect_object (self->wfd_p2p_enabled_switch,
-                           "notify::active",
-                           (GCallback) on_wfd_p2p_enabled_switch_toggled,
-                           self,
-                           G_CONNECT_SWAPPED);
 
   /* Initialize portal */
   self->portal = xdp_portal_initable_new (&error);

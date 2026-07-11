@@ -27,21 +27,28 @@
 #include "nd-wfd-mice-sink.h"
 #include "nd-provider-deferred-removal.h"
 
+#define RESOLVE_ATTEMPT_KEY "nd-resolve-attempt"
+#define RESOLVE_MAX_ATTEMPTS 3
+#define RESOLVE_RETRY_INTERVAL_SECONDS 2
+
 struct _NdWFDMiceProvider
 {
-  GObject            parent_instance;
+  GObject           parent_instance;
 
-  GPtrArray         *sinks;
-  GaClient          *avahi_client;
-  GaServiceBrowser  *browser;
-  GSocketService    *signalling_server;
+  GPtrArray        *sinks;
+  GaClient         *avahi_client;
+  GaServiceBrowser *browser;
+  GSocketService   *signalling_server;
+
+  /* Source ids of scheduled resolve retries (guint as pointer) */
+  GPtrArray *resolve_retries;
+
+  /* In-flight service resolvers (owned) */
+  GPtrArray         *resolvers;
 
   gboolean           discover;
 
   NdDeferredRemoval *deferred_removal;
-
-  /* In-flight service resolvers (owned) */
-  GPtrArray *resolvers;
 };
 
 enum {
@@ -114,6 +121,7 @@ nd_wfd_mice_provider_set_property (GObject      *object,
 }
 
 
+static void cancel_resolve_retries (NdWFDMiceProvider *provider);
 static void cancel_pending_resolvers (NdWFDMiceProvider *provider);
 
 static void
@@ -122,6 +130,7 @@ nd_wfd_mice_provider_dispose (GObject *object)
   NdWFDMiceProvider *provider = ND_WFD_MICE_PROVIDER (object);
 
   cancel_pending_resolvers (provider);
+  cancel_resolve_retries (provider);
 
   /* Stop and release the signalling server to free the socket */
   if (provider->signalling_server)
@@ -146,6 +155,7 @@ nd_wfd_mice_provider_finalize (GObject *object)
   g_clear_pointer (&provider->deferred_removal, nd_deferred_removal_free);
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
+  g_clear_pointer (&provider->resolve_retries, g_ptr_array_unref);
   g_clear_pointer (&provider->resolvers, g_ptr_array_unref);
 
   G_OBJECT_CLASS (nd_wfd_mice_provider_parent_class)->finalize (object);
@@ -194,6 +204,37 @@ compare_sinks (NdWFDMiceSink *a, NdWFDMiceSink *b)
          (a_iface == b_iface);
 }
 
+/* A real service was just discovered for this IP: drop any manually-added
+ * placeholder sink for the same IP so the display is not offered twice (the
+ * meta sink would otherwise expose two children of the same protocol). The
+ * discovered sink is proven, so this also lets the frontends record abilities.
+ * Runs before the duplicate-compare check: a manual sink carries the meta-sink
+ * display key as its name, so compare_sinks would never match it. */
+static void
+supersede_manual_sink (NdWFDMiceProvider *provider, const gchar *ip)
+{
+  for (guint i = 0; i < provider->sinks->len; i++)
+    {
+      NdSink *existing = g_ptr_array_index (provider->sinks, i);
+      g_autofree gchar *existing_ip = NULL;
+
+      if (!g_object_get_data (G_OBJECT (existing), ND_SINK_MANUAL_KEY))
+        continue;
+
+      g_object_get (existing, "ip", &existing_ip, NULL);
+      if (existing_ip == NULL || !g_str_equal (existing_ip, ip))
+        continue;
+
+      /* Keep a ref across the removal so the sink-removed signal is safe. */
+      g_autoptr(NdSink) ref = g_object_ref (existing);
+      nd_deferred_removal_cancel (provider->deferred_removal, existing);
+      g_debug ("NdWFDMiceProvider: Superseding manual sink (%s) with discovered service", ip);
+      g_ptr_array_remove_index (provider->sinks, i);
+      g_signal_emit_by_name (provider, "sink-removed", ref);
+      return;
+    }
+}
+
 static void
 resolver_found_cb (GaServiceResolver  *resolver,
                    AvahiIfIndex        iface,
@@ -234,6 +275,10 @@ resolver_found_cb (GaServiceResolver  *resolver,
     }
 
   sink = nd_wfd_mice_sink_new (name, ip, p2p_mac, interface);
+
+  /* Real discovery supersedes a forced manual placeholder for the same IP. */
+  supersede_manual_sink (provider, ip);
+
   guint existing_idx;
   if (g_ptr_array_find_with_equal_func (provider->sinks, sink,
                                         (GEqualFunc) compare_sinks, &existing_idx))
@@ -261,24 +306,100 @@ resolver_found_cb (GaServiceResolver  *resolver,
   g_signal_emit_by_name (provider, "sink-added", sink);
 }
 
+static void create_service_resolver (NdWFDMiceProvider *provider,
+                                     AvahiIfIndex       iface,
+                                     GaProtocol         proto,
+                                     const gchar       *name,
+                                     const gchar       *type,
+                                     const gchar       *domain,
+                                     guint              attempt);
+
+typedef struct
+{
+  NdWFDMiceProvider *provider; /* unowned: retries are removed before dispose */
+  AvahiIfIndex       iface;
+  GaProtocol         proto;
+  gchar             *name;
+  gchar             *type;
+  gchar             *domain;
+  guint              attempt;
+  guint              source_id;
+} ResolveRetryData;
+
+static void
+resolve_retry_data_free (gpointer user_data)
+{
+  ResolveRetryData *data = user_data;
+
+  g_free (data->name);
+  g_free (data->type);
+  g_free (data->domain);
+  g_free (data);
+}
+
+static gboolean
+resolve_retry_cb (gpointer user_data)
+{
+  ResolveRetryData *data = user_data;
+  NdWFDMiceProvider *provider = data->provider;
+
+  g_ptr_array_remove (provider->resolve_retries, GUINT_TO_POINTER (data->source_id));
+
+  g_debug ("NdWFDMiceProvider: Retrying resolve of \"%s\" (attempt %u of %u)",
+           data->name, data->attempt, RESOLVE_MAX_ATTEMPTS);
+  create_service_resolver (provider, data->iface, data->proto,
+                           data->name, data->type, data->domain, data->attempt);
+
+  return G_SOURCE_REMOVE;
+}
+
 static void
 resolver_failure_cb (GaServiceResolver *resolver,
                      GError            *error,
                      NdWFDMiceProvider *provider)
 {
-  g_warning ("NdWFDMiceProvider: Failed to resolve Avahi service: %s", error->message);
+  guint attempt = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (resolver),
+                                                       RESOLVE_ATTEMPT_KEY));
+
+  /* Only retry while browsing is still active */
+  if (attempt < RESOLVE_MAX_ATTEMPTS && provider->browser != NULL)
+    {
+      ResolveRetryData *data = g_new0 (ResolveRetryData, 1);
+
+      data->provider = provider;
+      data->attempt = attempt + 1;
+      g_object_get (resolver,
+                    "interface", &data->iface,
+                    "protocol", &data->proto,
+                    "name", &data->name,
+                    "type", &data->type,
+                    "domain", &data->domain,
+                    NULL);
+
+      g_debug ("NdWFDMiceProvider: Failed to resolve Avahi service \"%s\" (%s); retrying in %us",
+               data->name, error->message, RESOLVE_RETRY_INTERVAL_SECONDS);
+
+      data->source_id = g_timeout_add_seconds_full (G_PRIORITY_DEFAULT,
+                                                    RESOLVE_RETRY_INTERVAL_SECONDS,
+                                                    resolve_retry_cb,
+                                                    data,
+                                                    resolve_retry_data_free);
+      g_ptr_array_add (provider->resolve_retries, GUINT_TO_POINTER (data->source_id));
+    }
+  else
+    g_warning ("NdWFDMiceProvider: Failed to resolve Avahi service: %s", error->message);
+
   g_ptr_array_remove (provider->resolvers, resolver);
 }
 
 static void
-service_added_cb (GaServiceBrowser   *browser,
-                  AvahiIfIndex        iface,
-                  GaProtocol          proto,
-                  gchar              *name,
-                  gchar              *type,
-                  gchar              *domain,
-                  GaLookupResultFlags flags,
-                  NdWFDMiceProvider  *provider)
+create_service_resolver (NdWFDMiceProvider *provider,
+                         AvahiIfIndex       iface,
+                         GaProtocol         proto,
+                         const gchar       *name,
+                         const gchar       *type,
+                         const gchar       *domain,
+                         guint              attempt)
 {
   GaServiceResolver *resolver;
   GError *error = NULL;
@@ -290,6 +411,9 @@ service_added_cb (GaServiceBrowser   *browser,
                                       domain,
                                       GA_PROTOCOL_INET,
                                       GA_LOOKUP_NO_FLAGS);
+
+  g_object_set_data (G_OBJECT (resolver), RESOLVE_ATTEMPT_KEY,
+                     GUINT_TO_POINTER (attempt));
 
   g_signal_connect_object (resolver,
                            "found",
@@ -317,11 +441,32 @@ service_added_cb (GaServiceBrowser   *browser,
 }
 
 static void
+cancel_resolve_retries (NdWFDMiceProvider *provider)
+{
+  for (guint i = 0; i < provider->resolve_retries->len; i++)
+    g_source_remove (GPOINTER_TO_UINT (g_ptr_array_index (provider->resolve_retries, i)));
+  g_ptr_array_set_size (provider->resolve_retries, 0);
+}
+
+static void
 cancel_pending_resolvers (NdWFDMiceProvider *provider)
 {
   /* Dropping the last ref cancels the resolver; the handlers were connected
    * with g_signal_connect_object and disconnect automatically. */
   g_ptr_array_set_size (provider->resolvers, 0);
+}
+
+static void
+service_added_cb (GaServiceBrowser   *browser,
+                  AvahiIfIndex        iface,
+                  GaProtocol          proto,
+                  gchar              *name,
+                  gchar              *type,
+                  gchar              *domain,
+                  GaLookupResultFlags flags,
+                  NdWFDMiceProvider  *provider)
+{
+  create_service_resolver (provider, iface, proto, name, type, domain, 1);
 }
 
 static void
@@ -339,6 +484,10 @@ service_removed_cb (GaServiceBrowser   *browser,
   for (gint i = 0; i < provider->sinks->len; i++)
     {
       g_autoptr(NdWFDMiceSink) sink = g_object_ref (g_ptr_array_index (provider->sinks, i));
+
+      /* Manually added sinks are not tied to mDNS announcements */
+      if (g_object_get_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY))
+        continue;
 
       gchar *remote_name = NULL;
       gint interface = 0;
@@ -519,6 +668,7 @@ nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
 
   provider->discover = TRUE;
   provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  provider->resolve_retries = g_ptr_array_new ();
   provider->resolvers = g_ptr_array_new_with_free_func (g_object_unref);
   provider->deferred_removal = nd_deferred_removal_new (G_OBJECT (provider),
                                                         provider->sinks);
@@ -548,10 +698,18 @@ nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
 * NdProvider interface implementation
 ******************************************************************/
 
+static gboolean
+nd_wfd_mice_provider_provider_remove_manual_sink (NdProvider *provider,
+                                                  NdSink     *sink)
+{
+  return nd_wfd_mice_provider_remove_manual_sink (ND_WFD_MICE_PROVIDER (provider), sink);
+}
+
 static void
 nd_wfd_mice_provider_provider_iface_init (NdProviderIface *iface)
 {
   iface->get_sinks = nd_wfd_mice_provider_provider_get_sinks;
+  iface->remove_manual_sink = nd_wfd_mice_provider_provider_remove_manual_sink;
 }
 
 static GList *
@@ -594,6 +752,70 @@ gboolean
 nd_wfd_mice_provider_is_browsing (NdWFDMiceProvider *provider)
 {
   return provider->browser != NULL;
+}
+
+NdSink *
+nd_wfd_mice_provider_add_manual_sink (NdWFDMiceProvider *provider,
+                                      const gchar       *name,
+                                      const gchar       *ip)
+{
+  NdWFDMiceSink *sink;
+
+  g_return_val_if_fail (ND_IS_WFD_MICE_PROVIDER (provider), NULL);
+  g_return_val_if_fail (name != NULL && ip != NULL, NULL);
+
+  /* Idempotent: any existing sink with the same IP wins over a new manual one */
+  for (gint i = 0; i < provider->sinks->len; i++)
+    {
+      NdSink *existing = g_ptr_array_index (provider->sinks, i);
+      g_autofree gchar *existing_ip = NULL;
+
+      g_object_get (existing, "ip", &existing_ip, NULL);
+      if (existing_ip && g_str_equal (existing_ip, ip))
+        {
+          /* Forced again while its removal waits for a stream to end. */
+          if (g_object_get_data (G_OBJECT (existing), ND_SINK_MANUAL_KEY))
+            nd_deferred_removal_cancel (provider->deferred_removal, existing);
+          return existing;
+        }
+    }
+
+  sink = nd_wfd_mice_sink_new ((gchar *) name, (gchar *) ip, NULL, 0);
+  g_object_set_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY, GINT_TO_POINTER (1));
+  g_object_set_data (G_OBJECT (sink), ND_SINK_UNPROVEN_KEY, GINT_TO_POINTER (1));
+
+  g_debug ("NdWFDMiceProvider: Adding manual sink \"%s\" (%s)", name, ip);
+  g_ptr_array_add (provider->sinks, sink);
+  g_signal_emit_by_name (provider, "sink-added", sink);
+
+  return ND_SINK (sink);
+}
+
+gboolean
+nd_wfd_mice_provider_remove_manual_sink (NdWFDMiceProvider *provider,
+                                         NdSink            *sink)
+{
+  guint idx;
+
+  g_return_val_if_fail (ND_IS_WFD_MICE_PROVIDER (provider), FALSE);
+  g_return_val_if_fail (ND_IS_SINK (sink), FALSE);
+
+  if (!g_object_get_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY))
+    return FALSE;
+
+  if (!g_ptr_array_find (provider->sinks, sink, &idx))
+    return FALSE;
+
+  /* A stream over it keeps it until the stream ends. */
+  if (nd_deferred_removal_schedule (provider->deferred_removal, sink))
+    return TRUE;
+
+  g_autoptr(NdSink) ref = g_object_ref (sink);
+  g_debug ("NdWFDMiceProvider: Removing manual sink %p", (void *) sink);
+  g_ptr_array_remove_index (provider->sinks, idx);
+  g_signal_emit_by_name (provider, "sink-removed", sink);
+
+  return TRUE;
 }
 
 gboolean
@@ -649,14 +871,15 @@ nd_wfd_mice_provider_stop_browsing (NdWFDMiceProvider *provider)
 
   g_debug ("NdWFDMiceProvider: Stopping browsing for MICE devices");
 
+  /* Cancel in-flight resolvers and drop scheduled resolve retries */
+  cancel_pending_resolvers (provider);
+  cancel_resolve_retries (provider);
+
   /* Disconnect signal handlers before destroying the browser */
   g_signal_handlers_disconnect_by_data (provider->browser, provider);
 
   /* Clear the browser - this stops mDNS browsing */
   g_clear_object (&provider->browser);
-
-  /* Cancel in-flight resolvers */
-  cancel_pending_resolvers (provider);
 
   /* Remove all discovered sinks */
   while (provider->sinks->len > 0)

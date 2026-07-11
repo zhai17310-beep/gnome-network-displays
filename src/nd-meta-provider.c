@@ -119,6 +119,32 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   g_signal_emit_by_name (meta_provider, "sink-added", meta_sink);
 }
 
+/* A manual sink only stands in for a protocol of a display found by another
+ * one: once no discovered sink is left, the display is gone. */
+static void
+drop_orphaned_manual_sinks (NdMetaProvider *meta_provider, NdMetaSink *meta_sink)
+{
+  g_autoptr(GPtrArray) children = NULL;
+  g_autoptr(GPtrArray) manual = g_ptr_array_new_with_free_func (g_object_unref);
+
+  g_object_get (meta_sink, "sinks", &children, NULL);
+  for (guint i = 0; children != NULL && i < children->len; i++)
+    {
+      NdSink *child = g_ptr_array_index (children, i);
+
+      if (!g_object_get_data (G_OBJECT (child), ND_SINK_MANUAL_KEY))
+        return;
+      g_ptr_array_add (manual, g_object_ref (child));
+    }
+
+  /* Removal re-enters provider_sink_removed_cb and mutates the live list. */
+  for (guint i = 0; i < manual->len; i++)
+    for (guint j = 0; j < meta_provider->providers->len; j++)
+      if (nd_provider_remove_manual_sink (g_ptr_array_index (meta_provider->providers, j),
+                                          g_ptr_array_index (manual, i)))
+        break;
+}
+
 static void
 provider_sink_removed_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider *provider)
 {
@@ -156,6 +182,8 @@ provider_sink_removed_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvide
 
   /* update the meta sink list */
   g_signal_emit_by_name (meta_provider, "sink-removed", NULL);
+
+  drop_orphaned_manual_sinks (meta_provider, meta_sink);
 }
 
 static void

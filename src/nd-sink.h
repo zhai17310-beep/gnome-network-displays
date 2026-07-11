@@ -32,6 +32,12 @@ G_BEGIN_DECLS
 typedef struct _NdSink      NdSink;      /* dummy typedef */
 typedef struct _NdSinkIface NdSinkIface;
 
+/* GObject data keys marking special sinks: manual = injected without mDNS
+ * discovery; unproven = not yet carried a successful stream, excluded from
+ * stored ability recording. */
+#define ND_SINK_MANUAL_KEY "nd-sink-manual"
+#define ND_SINK_UNPROVEN_KEY "nd-sink-unproven"
+
 typedef enum {
   ND_SINK_STATE_DISCONNECTED       =      0x0,
   ND_SINK_STATE_ENSURE_FIREWALL    =     0x50,
