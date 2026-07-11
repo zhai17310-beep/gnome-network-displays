@@ -20,9 +20,12 @@
 #include "cc/cc-ctrl.h"
 #include "cc/cc-common.h"
 #include "cc/cc-http-server.h"
+#include "cc/cc-mirror-factory.h"
+#include "cc/cc-webrtc.h"
 #include "gnome-network-displays-config.h"
 #include "nd-cc-sink.h"
 #include "nd-enum-types.h"
+#include "nd-media-encoders.h"
 #include "nd-uri-helpers.h"
 
 struct _NdCCSink
@@ -48,6 +51,10 @@ struct _NdCCSink
 
   CcCtrl         ctrl;
   CcHttpServer  *http_server;
+  /* Cast mirroring (opt-in via GND_CC_MIRRORING): the encoded-RTP media
+   * sender, started once the OFFER/ANSWER negotiation succeeds. NULL on the
+   * default media path. */
+  CcMirrorFactory *mirror_factory;
 
   /* Resolution requested before the server exists (0 = automatic) */
   guint   requested_width;
@@ -264,6 +271,11 @@ nd_cc_sink_sink_stop_stream_int (NdCCSink *self)
   /* The controller only borrows the server. */
   self->ctrl.http_server = NULL;
   g_clear_object (&self->http_server);
+
+  /* cc_ctrl_finish already stopped it (pipelines to NULL, UDP socket closed)
+   * and cleared the ctrl's borrowed pointer; drop the owning ref. */
+  self->ctrl.mirror_factory = NULL;
+  g_clear_object (&self->mirror_factory);
 }
 
 static void
@@ -430,6 +442,31 @@ server_create_audio_source_cb (NdCCSink *self, CcHttpServer *server)
   return res;
 }
 
+/* Cast mirroring: relay the mirror factory's source requests to the same
+ * NdSink-level signals the default path uses, so the app/daemon feed the
+ * identical screencast and audio source bins. */
+static GstElement *
+mirror_create_source_cb (NdCCSink *self, CcMirrorFactory *factory)
+{
+  GstElement *res;
+
+  g_signal_emit_by_name (self, "create-source", &res);
+  g_debug ("NdCCSink: Create source signal emitted (mirroring)");
+
+  return res;
+}
+
+static GstElement *
+mirror_create_audio_source_cb (NdCCSink *self, CcMirrorFactory *factory)
+{
+  GstElement *res;
+
+  g_signal_emit_by_name (self, "create-audio-source", &res);
+  g_debug ("NdCCSink: Create audio source signal emitted (mirroring)");
+
+  return res;
+}
+
 static NdSink *
 nd_cc_sink_sink_start_stream (NdSink *sink)
 {
@@ -500,6 +537,62 @@ nd_cc_sink_sink_start_stream (NdSink *sink)
                            (GCallback) end_stream_callback,
                            self,
                            G_CONNECT_SWAPPED);
+
+  /* Cast mirroring (opt-in): create the encoded-RTP media sender alongside
+   * the default factory and wire the same source-provisioning signals. It is
+   * only started once the OFFER/ANSWER negotiation succeeds
+   * (cc_webrtc_handle_answer); on the mirroring path the HTTP server above is
+   * never started, and with GND_CC_MIRRORING unset this branch never runs. */
+  if (cc_mirroring_enabled ())
+    {
+      /* Pre-flight the mirroring encoders: the lookup above only covers the
+       * HTTP-muxed profiles. vp8enc is hard-required (Cast Streaming video is
+       * VP8); opusenc is best-effort — without it the mirror is video-only. */
+      if (!nd_media_element_present ("vp8enc"))
+        {
+          const char *missing[] = { "vp8enc", NULL };
+
+          g_clear_object (&self->missing_video_codec);
+          self->missing_video_codec = gtk_string_list_new ((const char *const *) missing);
+          g_object_notify (G_OBJECT (self), "missing-video-codec");
+
+          g_warning ("NdCCSink: vp8enc is missing; cannot start Cast mirroring");
+          goto error;
+        }
+
+      self->mirror_factory = cc_mirror_factory_new ();
+      self->ctrl.mirror_factory = self->mirror_factory;
+
+      if (!nd_media_element_present ("opusenc"))
+        {
+          g_warning ("NdCCSink: opusenc is missing; Cast mirroring will be video-only");
+          cc_mirror_factory_set_audio_enabled (self->mirror_factory, FALSE);
+        }
+
+      g_signal_connect_object (self->mirror_factory,
+                               "create-source",
+                               (GCallback) mirror_create_source_cb,
+                               self,
+                               G_CONNECT_SWAPPED);
+
+      g_signal_connect_object (self->mirror_factory,
+                               "create-audio-source",
+                               (GCallback) mirror_create_audio_source_cb,
+                               self,
+                               G_CONNECT_SWAPPED);
+
+      g_signal_connect_object (self->mirror_factory,
+                               "stream-started",
+                               (GCallback) stream_started_callback,
+                               self,
+                               G_CONNECT_SWAPPED);
+
+      g_signal_connect_object (self->mirror_factory,
+                               "end-stream",
+                               (GCallback) end_stream_callback,
+                               self,
+                               G_CONNECT_SWAPPED);
+    }
 
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");

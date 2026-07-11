@@ -3,6 +3,7 @@
 
 glib_dep = dependency('glib-2.0')
 gio_dep = dependency('gio-2.0')
+nettle_dep = dependency('nettle', version: '>= 3.6')
 
 # AirPlay crypto + TLV link the airplay static library and its deps.
 test_ap_crypto = executable(
@@ -49,6 +50,37 @@ test_ap_rtsp_client = executable(
   include_directories: include_directories('../src/ap'),
 )
 test('ap-rtsp-client', test_ap_rtsp_client)
+
+# Cast mirroring OFFER/ANSWER negotiation links the cc static library + deps.
+test_cc_webrtc = executable(
+  'test-cc-webrtc',
+  'test-cc-webrtc.c',
+  link_with: cc_cast_channel,
+  dependencies: [cc_deps, glib_dep, gio_dep],
+  include_directories: include_directories('../src/cc'),
+)
+test('cc-webrtc', test_cc_webrtc)
+
+# Cast mirroring media primitives (AES-128-CTR frame crypto + RTP packetizer):
+# pure and self-contained, so compile just the two needed .c files (+ nettle for
+# AES-CTR) directly rather than linking the whole cc static lib.
+test_cc_cast = executable(
+  'test-cc-cast',
+  'test-cc-cast.c', '../src/cc/cc-cast-crypto.c', '../src/cc/cc-cast-rtp.c',
+  dependencies: [glib_dep, nettle_dep],
+  include_directories: include_directories('../src/cc'),
+)
+test('cc-cast', test_cc_cast)
+
+# Cast mirroring RTCP (Sender Report builder + receiver feedback parser +
+# NTP/frame-id helpers): pure glib, compiled directly like the module above.
+test_cc_cast_rtcp = executable(
+  'test-cc-cast-rtcp',
+  'test-cc-cast-rtcp.c', '../src/cc/cc-cast-rtcp.c',
+  dependencies: [glib_dep],
+  include_directories: include_directories('../src/cc'),
+)
+test('cc-cast-rtcp', test_cc_cast_rtcp)
 
 # Small self-contained modules compiled directly.
 test_nd_wol = executable(

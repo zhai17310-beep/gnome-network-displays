@@ -33,8 +33,16 @@ typedef enum {
   CC_CTRL_STATE_APP_OPEN,
   CC_CTRL_STATE_READY,
   CC_CTRL_STATE_STREAMING,
+  CC_CTRL_STATE_WEBRTC_OFFER_SENT, /* Cast mirroring: OFFER sent, awaiting ANSWER */
+  CC_CTRL_STATE_MIRRORING,         /* Cast mirroring: ANSWER accepted (negotiated) */
   CC_CTRL_STATE_ERROR,
 } CcCtrlState;
+
+/* Opaque Cast mirroring negotiation context (see cc-webrtc.h). */
+typedef struct _CcWebrtc CcWebrtc;
+
+/* Opaque Cast mirroring media sender (see cc-mirror-factory.h). */
+typedef struct _CcMirrorFactory CcMirrorFactory;
 
 struct _CcCtrlClosure
 {
@@ -48,16 +56,24 @@ typedef struct _CcCtrlClosure CcCtrlClosure;
 struct _CcCtrl
 {
   /*< public >*/
-  CcComm         comm;
-  CcHttpServer  *http_server;
-  GCancellable  *cancellable;
-  CcCtrlClosure *closure;
+  CcComm        comm;
+  CcHttpServer *http_server;
+  /* Cast mirroring media sender; NULL on the default media path. Owned by the
+   * sink (like http_server) — this pointer is borrowed, started by
+   * cc-webrtc-session when the ANSWER lands and stopped in cc_ctrl_finish. */
+  CcMirrorFactory *mirror_factory;
+  GCancellable    *cancellable;
+  CcCtrlClosure   *closure;
 
   /*< private >*/
   CcCtrlState state;
   gchar      *session_id;
   guint       request_id;
   guint       ping_timeout_handle;
+
+  /* Cast mirroring (Cast Streaming) negotiation state; NULL on the default
+   * media path. Created when the mirroring app opens, freed in cc_ctrl_finish. */
+  CcWebrtc *webrtc;
 };
 
 typedef struct _CcCtrl CcCtrl;
@@ -67,5 +83,10 @@ gboolean cc_ctrl_connection_init (CcCtrl *ctrl,
                                   gchar  *remote_address);
 void cc_ctrl_send_media_request (CcCtrl *ctrl);
 void cc_ctrl_finish (CcCtrl *ctrl);
+
+/* Tear the connection down with @error (state -> ERROR, notifies the sink).
+ * Exposed so the Cast mirroring negotiator (cc-webrtc) can fail gracefully. */
+void cc_ctrl_error_close_connection_cb (gpointer userdata,
+                                        GError  *error);
 
 G_END_DECLS

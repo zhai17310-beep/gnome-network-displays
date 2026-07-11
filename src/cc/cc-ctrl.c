@@ -19,11 +19,22 @@
 #include "gnome-network-displays-config.h"
 #include "cc-ctrl.h"
 #include "cc-comm.h"
+#include "cc-webrtc.h"
+#include "cc-mirror-factory.h"
 
 /* FUNCTION DECLS */
 
 static void cc_ctrl_close_connection (CcCtrl *ctrl,
                                       GError *error);
+
+/* Which receiver app to launch: the low-latency Cast Streaming mirroring app
+ * when opted in via GND_CC_MIRRORING, otherwise the Default Media Receiver
+ * (the untouched HTTP-muxed path). */
+static const gchar *
+cc_ctrl_target_app_id (void)
+{
+  return cc_mirroring_enabled () ? CC_MIRROR_APP_ID : CC_APP_ID;
+}
 
 /* SEND HELPER FUNCTIONS */
 
@@ -160,13 +171,14 @@ cc_ctrl_send_get_app_availability (CcCtrl *ctrl, gchar *destination_id, gchar *a
 
   g_array_append_val (appIds, appId);
 
-  /* Also probe the low-latency Cast Streaming mirroring app so we can log whether
-   * this device supports it. Diagnostic only — the media path still launches
-   * @appId. */
-  {
-    gchar *mirror = (gchar *) CC_MIRROR_APP_ID;
-    g_array_append_val (appIds, mirror);
-  }
+  /* When the mirroring path is opted in, also probe the low-latency Cast
+   * Streaming app so we can log whether this device supports it. Left out of
+   * the default path so its probe is byte-for-byte unchanged. */
+  if (cc_mirroring_enabled ())
+    {
+      gchar *mirror = (gchar *) CC_MIRROR_APP_ID;
+      g_array_append_val (appIds, mirror);
+    }
 
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "GET_APP_AVAILABILITY",
@@ -350,6 +362,33 @@ cc_ctrl_app_init (CcCtrl *ctrl, GError **error)
   return TRUE;
 }
 
+/* Cast mirroring counterpart of cc_ctrl_app_init: open a virtual connection to
+ * the mirroring app's transportId and hand off to cc-webrtc to send the OFFER.
+ * Deliberately does NOT call cc_ctrl_send_load (no HTTP-muxed media path). */
+static gboolean
+cc_ctrl_mirror_init (CcCtrl *ctrl, const gchar *transport_id, GError **error)
+{
+  g_debug ("CcCtrl: Initializing Cast mirroring to transport %s", transport_id);
+
+  /* a per-destination virtual connection to the app's transportId */
+  if (!cc_ctrl_send_connect (ctrl, (gchar *) transport_id))
+    return FALSE; /* send_connect already closed the connection */
+
+  if (ctrl->webrtc == NULL)
+    ctrl->webrtc = cc_webrtc_new ();
+
+  if (!cc_webrtc_send_offer (ctrl, transport_id))
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_APP_COMMUNICATION_FAILED,
+                   "Failed to send Cast mirroring OFFER to %s", transport_id);
+      return FALSE;
+    }
+
+  ctrl->state = CC_CTRL_STATE_WEBRTC_OFFER_SENT;
+
+  return TRUE;
+}
+
 /* HANDLE MESSAGE */
 
 static void
@@ -357,7 +396,8 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
 {
   g_autoptr(GError) error = NULL;
 
-  gboolean media_available = FALSE;
+  const gchar *target_app = cc_ctrl_target_app_id ();
+  gboolean app_available = FALSE;
 
   if (!json_reader_read_member (reader, "availability"))
     {
@@ -365,8 +405,8 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
       return;
     }
 
-  if (json_reader_read_member (reader, CC_APP_ID))
-    media_available = (g_strcmp0 (json_reader_get_string_value (reader), "APP_AVAILABLE") == 0);
+  if (json_reader_read_member (reader, target_app))
+    app_available = (g_strcmp0 (json_reader_get_string_value (reader), "APP_AVAILABLE") == 0);
   json_reader_end_member (reader);
 
   /* Diagnostic (Cast Streaming bring-up): does this device support the
@@ -379,14 +419,14 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
 
   json_reader_end_member (reader);   /* availability */
 
-  if (media_available && cc_ctrl_send_launch_app (ctrl, CC_APP_ID))
+  if (app_available && cc_ctrl_send_launch_app (ctrl, (gchar *) target_app))
     return;
 
   {
     GError *error_ = g_error_new (CC_ERROR,
                                   CC_ERROR_APP_UNAVAILABLE,
                                   "%s app is not available on the Chromecast device",
-                                  CC_APP_ID);
+                                  target_app);
     g_warning ("CcCtrl: %s", error_->message);
     cc_ctrl_close_connection (ctrl, error_);
   }
@@ -419,7 +459,7 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
       if (ctrl->state >= CC_CTRL_STATE_LAUNCH_SENT)
         return;
 
-      if (!cc_ctrl_send_launch_app (ctrl, CC_APP_ID))
+      if (!cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id ()))
         return;
 
       ctrl->state = CC_CTRL_STATE_LAUNCH_SENT;
@@ -431,48 +471,95 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
   if (json_reader_read_element (reader, 0) && json_reader_read_element (reader, 0))
     {
+      const gchar *target_app = cc_ctrl_target_app_id ();
+
+      g_autofree gchar *appId = NULL;
+      g_autofree gchar *sessionId = NULL;
+      g_autofree gchar *transportId = NULL;
+
       if (json_reader_read_member (reader, "appId"))
+        appId = g_strdup (json_reader_get_string_value (reader));
+      json_reader_end_member (reader);
+
+      if (json_reader_read_member (reader, "sessionId"))
+        sessionId = g_strdup (json_reader_get_string_value (reader));
+      json_reader_end_member (reader);
+
+      /* transportId is only consumed on the Cast mirroring path (OFFER
+       * destination); the default media path uses the sessionId. */
+      if (json_reader_read_member (reader, "transportId"))
+        transportId = g_strdup (json_reader_get_string_value (reader));
+      json_reader_end_member (reader);
+
+      if (appId == NULL || sessionId == NULL)
+        return;
+
+      g_debug ("CcCtrl: Session id for app %s: %s", appId, sessionId);
+
+      if (g_strcmp0 (appId, target_app) == 0)
         {
-          const gchar *appId = json_reader_get_string_value (reader);
-          json_reader_end_member (reader);
+          GError *error = NULL;
 
-          if (json_reader_read_member (reader, "sessionId"))
+          /* The receiver emits several RECEIVER_STATUS updates as an app
+           * starts. Initialise only on the first: re-running would leak
+           * session_id and re-send CONNECT/LOAD (default) or a second OFFER
+           * (mirroring). */
+          if (ctrl->state >= CC_CTRL_STATE_APP_OPEN)
+            return;
+
+          g_debug ("CcCtrl: App is open");
+          ctrl->state = CC_CTRL_STATE_APP_OPEN;
+          ctrl->session_id = g_strdup (sessionId);
+
+          /* Cast mirroring: negotiate over the webrtc namespace instead of
+           * loading HTTP-muxed media. */
+          if (cc_mirroring_enabled () && g_strcmp0 (appId, CC_MIRROR_APP_ID) == 0)
             {
-              gchar *sessionId = (gchar *) json_reader_get_string_value (reader); /* pointer can be modified */
-              g_debug ("CcCtrl: Session id for app %s: %s", appId, sessionId);
-              json_reader_end_member (reader);
-
-              if (g_strcmp0 (appId, CC_APP_ID) == 0)
+              if (transportId == NULL)
                 {
-                  GError *error = NULL;
-
-                  g_debug ("CcCtrl: App is open");
-                  ctrl->state = CC_CTRL_STATE_APP_OPEN;
-                  ctrl->session_id = g_strdup (sessionId);
-
-                  if (!cc_ctrl_app_init (ctrl, &error))
-                    {
-                      if (!error)
-                        {
-                          error = g_error_new (CC_ERROR,
-                                               CC_ERROR_APP_COMMUNICATION_FAILED,
-                                               "Could not initialize \"%s\" app",
-                                               CC_APP_ID);
-                        }
-                      g_warning ("CcCtrl: %s", error->message);
-                      cc_ctrl_close_connection (ctrl, error);
-                      return;
-                    }
-
-                  ctrl->state = CC_CTRL_STATE_READY;
+                  error = g_error_new (CC_ERROR,
+                                       CC_ERROR_APP_COMMUNICATION_FAILED,
+                                       "Mirroring app open but RECEIVER_STATUS has no transportId");
+                  g_warning ("CcCtrl: %s", error->message);
+                  cc_ctrl_close_connection (ctrl, error);
                   return;
                 }
 
-              /* some other app is open, check if `CC_APP_ID` is available */
-              if (!cc_ctrl_send_get_app_availability (ctrl, CC_DEFAULT_RECEIVER_ID, CC_APP_ID))
-                return;
+              if (!cc_ctrl_mirror_init (ctrl, transportId, &error))
+                {
+                  if (error)
+                    {
+                      g_warning ("CcCtrl: %s", error->message);
+                      cc_ctrl_close_connection (ctrl, error);
+                    }
+                  return;
+                }
+
+              /* state is now WEBRTC_OFFER_SENT; await the ANSWER */
+              return;
             }
+
+          if (!cc_ctrl_app_init (ctrl, &error))
+            {
+              if (!error)
+                {
+                  error = g_error_new (CC_ERROR,
+                                       CC_ERROR_APP_COMMUNICATION_FAILED,
+                                       "Could not initialize \"%s\" app",
+                                       target_app);
+                }
+              g_warning ("CcCtrl: %s", error->message);
+              cc_ctrl_close_connection (ctrl, error);
+              return;
+            }
+
+          ctrl->state = CC_CTRL_STATE_READY;
+          return;
         }
+
+      /* some other app is open, check if the target app is available */
+      if (!cc_ctrl_send_get_app_availability (ctrl, CC_DEFAULT_RECEIVER_ID, (gchar *) target_app))
+        return;
     }
 }
 
@@ -494,9 +581,24 @@ cc_ctrl_handle_close (CcCtrl *ctrl, Cast__Channel__CastMessage *message)
       return;
     }
 
+  /* Cast mirroring: a CLOSE from the app transport mid-session means the
+   * receiver ended mirroring. Route it through the error-close path so
+   * everything (mirror factory, webrtc context, sink state) tears down,
+   * instead of silently relaunching the app under a live session. */
+  if (ctrl->state == CC_CTRL_STATE_WEBRTC_OFFER_SENT ||
+      ctrl->state == CC_CTRL_STATE_MIRRORING)
+    {
+      GError *error_ = g_error_new (CC_ERROR,
+                                    CC_ERROR_APP_COMMUNICATION_FAILED,
+                                    "Receiver closed the mirroring session");
+      g_warning ("CcCtrl: %s", error_->message);
+      cc_ctrl_error_close_connection_cb (ctrl, error_);
+      return;
+    }
+
   /* the app closed */
   g_debug ("CcCtrl: App sent a close message, launching again");
-  cc_ctrl_send_launch_app (ctrl, CC_APP_ID);
+  cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id ());
 }
 
 void
@@ -576,6 +678,14 @@ cc_ctrl_handle_received_msg (gpointer                    userdata,
 
     case CC_REC_MSG_TYPE_MEDIA_STATUS:
       cc_ctrl_handle_media_status (ctrl, message, reader);
+      break;
+
+    case CC_REC_MSG_TYPE_ANSWER:
+      cc_webrtc_handle_answer (ctrl, message->payload_utf8);
+      break;
+
+    case CC_REC_MSG_TYPE_CAPABILITIES_RESPONSE:
+      g_debug ("CcCtrl: Received CAPABILITIES_RESPONSE");
       break;
 
     case CC_REC_MSG_TYPE_PONG:
@@ -682,6 +792,18 @@ cc_ctrl_connection_init (CcCtrl *ctrl, gchar *remote_address)
 void
 cc_ctrl_finish (CcCtrl *ctrl)
 {
+  /* free the Cast mirroring negotiation context on every teardown path */
+  g_clear_pointer (&ctrl->webrtc, cc_webrtc_free);
+
+  /* Stop the Cast mirroring media sender on every teardown path: pipelines to
+   * NULL and the UDP socket closed. The factory object itself is owned (and
+   * freed) by the sink; this pointer is only borrowed. */
+  if (ctrl->mirror_factory != NULL)
+    {
+      cc_mirror_factory_stop (ctrl->mirror_factory);
+      ctrl->mirror_factory = NULL;
+    }
+
   if (ctrl->state == CC_CTRL_STATE_DISCONNECTED)
     return;
 

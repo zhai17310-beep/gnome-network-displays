@@ -302,6 +302,10 @@ cc_comm_make_connection (CcComm *comm, gchar *remote_address, GError **error)
     }
   g_debug ("CcComm: Local address: %s", comm->local_address);
 
+  /* remember the peer host so later phases (Cast mirroring) can log/use the
+   * remote RTP endpoint — the receiver IP is not carried in the ANSWER. */
+  comm->remote_address = g_strdup (remote_address);
+
   /* generate a unique sender id */
   comm->sender_id = g_strdup_printf ("%s%d", CC_DEFAULT_SENDER_ID, g_random_int_range (100, 1000));
 
@@ -393,6 +397,10 @@ cc_comm_build_message (Cast__Channel__CastMessage             *message,
       message->namespace_ = CC_NAMESPACE_MEDIA;
       break;
 
+    case CC_MESSAGE_TYPE_WEBRTC:
+      message->namespace_ = CC_NAMESPACE_WEBRTC;
+      break;
+
     default:
       g_assert_not_reached ();
     }
@@ -463,9 +471,11 @@ cc_comm_send_request (CcComm       *comm,
   memcpy (sock_buffer, &packed_size_be, 4);
   cast__channel__cast_message__pack (&message, 4 + sock_buffer);
 
+  /* An OFFER (WEBRTC) carries the media keys. */
   if (message_type != CC_MESSAGE_TYPE_PING &&
       message_type != CC_MESSAGE_TYPE_PONG &&
-      message_type != CC_MESSAGE_TYPE_AUTH)
+      message_type != CC_MESSAGE_TYPE_AUTH &&
+      message_type != CC_MESSAGE_TYPE_WEBRTC)
     {
       g_debug ("CcComm: Sending message:");
       cc_json_helper_dump_message (&message, FALSE);
@@ -491,6 +501,7 @@ cc_comm_finish (CcComm *comm)
 
   g_clear_pointer (&comm->sender_id, g_free);
   g_clear_pointer (&comm->local_address, g_free);
+  g_clear_pointer (&comm->remote_address, g_free);
   if (comm->input_source)
     {
       g_source_destroy (comm->input_source);

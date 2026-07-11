@@ -48,6 +48,7 @@ struct _CcComm
   /*< private >*/
   gchar   *sender_id;
   gchar   *local_address;
+  gchar   *remote_address; /* TLS peer host we connected to (Cast mirroring remote IP) */
   GSource *input_source;
 };
 
@@ -61,6 +62,7 @@ typedef enum {
   CC_MESSAGE_TYPE_PONG,
   CC_MESSAGE_TYPE_RECEIVER,
   CC_MESSAGE_TYPE_MEDIA,
+  CC_MESSAGE_TYPE_WEBRTC,   /* Cast mirroring OFFER/ANSWER (urn:x-cast:com.google.cast.webrtc) */
 } CcMessageType;
 
 gboolean cc_comm_make_connection (CcComm  *comm,

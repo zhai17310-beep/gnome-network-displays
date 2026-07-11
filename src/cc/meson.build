@@ -6,6 +6,12 @@ cc_sources = [
   'cc-json-helper.c',
   'cc-http-server.c',
   'cc-media-factory.c',
+  'cc-webrtc.c',
+  'cc-webrtc-session.c',
+  'cc-cast-crypto.c',
+  'cc-cast-rtcp.c',
+  'cc-cast-rtp.c',
+  'cc-mirror-factory.c',
 ]
 
 #enum_headers = files()
@@ -20,6 +26,15 @@ cc_deps = [
   dependency('json-glib-1.0', version: '>= 1.0'),
   dependency('libsoup-3.0', version: '>= 3.0'),
   dependency('gstreamer-rtsp-server-1.0'),
+  # Cast mirroring media sender (cc-mirror-factory.c) taps the encoded frames
+  # with appsinks, like the AirPlay mirror factory. gstreamer-video provides
+  # the upstream force-key-unit event used for RTCP PLI handling.
+  dependency('gstreamer-1.0', version: '>= 1.14'),
+  dependency('gstreamer-app-1.0', version: '>= 1.14'),
+  dependency('gstreamer-video-1.0', version: '>= 1.14'),
+  # AES-128-CTR frame crypto (cc-cast-crypto.c). nettle is already a linked dep
+  # of the AirPlay static lib; reused here to avoid pulling in OpenSSL.
+  dependency('nettle', version: '>= 3.6'),
 ]
 
 cc_cast_channel = static_library(
