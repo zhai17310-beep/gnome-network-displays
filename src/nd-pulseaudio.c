@@ -206,12 +206,15 @@ on_pa_nd_sink_got_info (pa_context         *c,
   g_debug ("NdPulseaudio: Creating sink for: %s", self->name);
   /* We have reached the list end without being cancelled first.
    * This means no screencast sink exist, and we need to create it. */
-  g_autofree gchar *module_args = g_strdup_printf ("sink_name=" ND_PA_SINK "_%.8s"
-                                                   " "
+  /* The property list must be a single quoted module argument; unquoted,
+   * everything after the first space parses as unknown top-level arguments
+   * and strict servers reject the load with "Invalid argument". */
+  g_autofree gchar *module_args = g_strdup_printf ("sink_name=%s_%.8s "
                                                    "rate=48000 "
-                                                   "sink_properties=device.class=\"sound\" "
+                                                   "sink_properties='device.class=\"sound\" "
                                                    "device.icon_name=\"network-wireless\" "
-                                                   "device.description=\"%s\"",
+                                                   "device.description=\"%s\"'",
+                                                   ND_PA_SINK,
                                                    self->uuid,
                                                    self->name);
   self->operation = pa_context_load_module (self->context,
