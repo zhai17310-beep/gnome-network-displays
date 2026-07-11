@@ -166,7 +166,8 @@ struct _NdClient
   /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
   GPtrArray *offline_rows;
 
-  /* Stream unit names with an open pairing-code dialog (dedup). */
+  /* Stream unit name → its open pairing-code dialog (held): dedup, and
+   * closing the prompts when the daemon that asked goes away. */
   GHashTable   *pin_prompts;
   /* Units whose prompt was dismissed: no catch-up while they still wait. */
   GHashTable   *pin_dismissed;
@@ -1790,30 +1791,48 @@ on_provide_pin_finished (GObject      *source,
                error ? error->message : "no error");
 }
 
-static void
-on_client_pin_response_cb (AdwAlertDialog *dialog,
-                           const char     *response,
-                           gpointer        user_data)
+/* What the shared pairing-code dialog is prompting for. The client is a weak
+ * reference: the dialog lives inside the window, so holding the window would
+ * keep both alive forever, and the dialog's final callback can come after the
+ * window has gone. */
+typedef struct
 {
-  NdClient *self = ND_CLIENT (user_data);
-  const char *unit = g_object_get_data (G_OBJECT (dialog), "stream-unit-name");
+  GWeakRef client;
+  gchar   *stream_unit_name;
+} NdClientPinRequest;
 
-  if (g_strcmp0 (response, "pair") == 0 && self->manager)
-    {
-      GtkEditable *entry = g_object_get_data (G_OBJECT (dialog), "pin-entry");
-      const char *pin = entry ? gtk_editable_get_text (entry) : NULL;
+static void
+nd_client_pin_request_free (gpointer user_data)
+{
+  NdClientPinRequest *request = user_data;
 
-      if (pin && *pin && unit && *unit)
-        nd_dbus_manager_call_provide_pin (self->manager, unit, pin,
-                                          self->cancellable,
-                                          on_provide_pin_finished, NULL);
-    }
+  g_weak_ref_clear (&request->client);
+  g_free (request->stream_unit_name);
+  g_free (request);
+}
+
+/* The dialog answers here exactly once: @pin is the four-digit code the user
+ * confirmed, or NULL if the prompt was cancelled or dismissed. */
+static void
+on_client_pin_provided_cb (const gchar *pin, gpointer user_data)
+{
+  NdClientPinRequest *request = user_data;
+
+  g_autoptr(NdClient) self = g_weak_ref_get (&request->client);
+
+  if (!self)
+    return;
+
+  if (pin != NULL && self->manager)
+    nd_dbus_manager_call_provide_pin (self->manager, request->stream_unit_name, pin,
+                                      self->cancellable,
+                                      on_provide_pin_finished, NULL);
 
   /* Dialog closed: allow a later re-prompt for this stream (e.g. wrong code). */
-  if (unit && *unit && self->pin_prompts)
-    g_hash_table_remove (self->pin_prompts, unit);
-  if (g_strcmp0 (response, "pair") != 0 && unit && *unit && self->pin_dismissed)
-    g_hash_table_add (self->pin_dismissed, g_strdup (unit));
+  if (self->pin_prompts)
+    g_hash_table_remove (self->pin_prompts, request->stream_unit_name);
+  if (pin == NULL && self->pin_dismissed)
+    g_hash_table_add (self->pin_dismissed, g_strdup (request->stream_unit_name));
 }
 
 /* Ask the user for the code shown on the receiver and send it back via
@@ -1824,10 +1843,9 @@ static void
 nd_client_prompt_pin (NdClient    *self,
                       const gchar *stream_unit_name)
 {
+  NdClientPinRequest *request;
   AdwDialog *dialog;
-  GtkWidget *entry;
   const char *display_name = NULL;
-  g_autofree gchar *body = NULL;
 
   if (!stream_unit_name || !*stream_unit_name)
     return;
@@ -1857,37 +1875,39 @@ nd_client_prompt_pin (NdClient    *self,
         }
     }
 
-  if (display_name && *display_name)
-    body = g_strdup_printf (_("Enter the code shown on %s to pair with it."),
-                            display_name);
-  else
-    body = g_strdup (_("Enter the code shown on the display to pair with it."));
+  request = g_new0 (NdClientPinRequest, 1);
+  g_weak_ref_init (&request->client, self);
+  request->stream_unit_name = g_strdup (stream_unit_name);
 
-  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"), body);
-  entry = gtk_entry_new ();
-  gtk_entry_set_input_purpose (GTK_ENTRY (entry), GTK_INPUT_PURPOSE_DIGITS);
-  gtk_entry_set_max_length (GTK_ENTRY (entry), 16);
-  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), entry);
+  dialog = nd_pin_dialog_present (GTK_WIDGET (self), display_name,
+                                  on_client_pin_provided_cb,
+                                  request, nd_client_pin_request_free);
+  if (dialog && self->pin_prompts)
+    g_hash_table_insert (self->pin_prompts, g_strdup (stream_unit_name),
+                         g_object_ref (dialog));
+}
 
-  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
-                                  "cancel", _("Cancel"),
-                                  "pair", _("Pair"),
-                                  NULL);
-  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "pair",
-                                            ADW_RESPONSE_SUGGESTED);
-  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "pair");
-  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
+/* Close every open pairing-code prompt: the daemon that asked is gone, and a
+ * code typed into one would reach its successor, or nobody. */
+static void
+nd_client_close_pin_prompts (NdClient *self)
+{
+  g_autoptr(GPtrArray) dialogs = NULL;
+  GHashTableIter iter;
+  gpointer dialog;
 
-  g_object_set_data (G_OBJECT (dialog), "pin-entry", entry);
-  g_object_set_data_full (G_OBJECT (dialog), "stream-unit-name",
-                          g_strdup (stream_unit_name), g_free);
-  g_signal_connect (dialog, "response",
-                    G_CALLBACK (on_client_pin_response_cb), self);
+  if (!self->pin_prompts)
+    return;
 
-  if (self->pin_prompts)
-    g_hash_table_add (self->pin_prompts, g_strdup (stream_unit_name));
+  /* Empty the table first: each prompt answers (and removes itself) as it closes. */
+  dialogs = g_ptr_array_new_with_free_func (g_object_unref);
+  g_hash_table_iter_init (&iter, self->pin_prompts);
+  while (g_hash_table_iter_next (&iter, NULL, &dialog))
+    g_ptr_array_add (dialogs, g_object_ref (dialog));
+  g_hash_table_remove_all (self->pin_prompts);
 
-  adw_dialog_present (dialog, GTK_WIDGET (self));
+  for (guint i = 0; i < dialogs->len; i++)
+    adw_dialog_force_close (ADW_DIALOG (g_ptr_array_index (dialogs, i)));
 }
 
 /* Live relay: the daemon fired PinRequired for a stream present in this session. */
@@ -2119,6 +2139,7 @@ on_daemon_vanished (GDBusConnection *connection,
 
   g_debug ("NdClient: Daemon vanished");
 
+  nd_client_close_pin_prompts (self);
   clear_display_rows (self);
   nd_client_reset_manager (self);
 
@@ -2282,7 +2303,7 @@ nd_client_init (NdClient *self)
 
   self->display_store = nd_display_store_new ();
   self->offline_rows = g_ptr_array_new ();
-  self->pin_prompts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  self->pin_prompts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
   self->pin_dismissed = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
   self->cancellable = g_cancellable_new ();

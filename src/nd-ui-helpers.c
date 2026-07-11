@@ -179,3 +179,630 @@ nd_resolution_options_get (gsize *n_options)
   *n_options = G_N_ELEMENTS (resolution_options);
   return resolution_options;
 }
+
+/* ------------------------------------------------------------
+ * NdPinEntry: four single-digit slots for the AirPlay protocol pairing code
+ * ------------------------------------------------------------ */
+
+/* Slot index, stashed on both the GtkEntry and its GtkEditable delegate. */
+#define ND_PIN_SLOT_INDEX_KEY "nd-pin-slot-index"
+
+/* Only sizing and a dimmed placeholder: no colours, so both themes are fine. */
+static const char pin_entry_css[] =
+  ".nd-pin-slot {"
+  "  font-size: 1.6em;"
+  "  font-weight: bold;"
+  "  min-width: 1.1em;"
+  "  padding: 6px 8px;"
+  "}"
+  ".nd-pin-dot {"
+  "  font-size: 1.6em;"
+  "  opacity: 0.4;"
+  "}";
+
+struct _NdPinEntry
+{
+  GtkWidget  parent_instance;
+
+  GtkWidget *overlays[ND_PIN_ENTRY_LENGTH];  /* the widget's own children */
+  GtkWidget *slots[ND_PIN_ENTRY_LENGTH];     /* GtkEntry, one digit each */
+  GtkWidget *dots[ND_PIN_ENTRY_LENGTH];      /* "○", shown while a slot is empty */
+
+  gchar      text[ND_PIN_ENTRY_LENGTH + 1];
+  gboolean   complete;
+
+  /* Set while a slot is rewritten from here, so that the digit filter and the
+   * change tracking let our own edits through untouched. */
+  gboolean updating;
+
+  guint    completed_idle_id;
+};
+
+G_DEFINE_TYPE (NdPinEntry, nd_pin_entry, GTK_TYPE_WIDGET)
+
+enum {
+  CHANGED,
+  COMPLETED,
+  N_SIGNALS
+};
+
+static guint signals[N_SIGNALS];
+
+static void
+nd_pin_entry_ensure_css (void)
+{
+  static gsize initialized = 0;
+  GdkDisplay *display = gdk_display_get_default ();
+
+  /* No display to add the provider to (yet): leave the one-time flag alone, so
+   * a later call with a display still installs the styling instead of finding
+   * it "already done" for the rest of the process. */
+  if (display == NULL)
+    return;
+
+  if (g_once_init_enter (&initialized))
+    {
+      g_autoptr(GtkCssProvider) provider = gtk_css_provider_new ();
+
+      gtk_css_provider_load_from_string (provider, pin_entry_css);
+      gtk_style_context_add_provider_for_display (display,
+                                                  GTK_STYLE_PROVIDER (provider),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+      g_once_init_leave (&initialized, 1);
+    }
+}
+
+/* The placeholder dot belongs to every empty slot except the one being typed
+ * into, where the caret speaks for itself. */
+static void
+nd_pin_entry_update_dots (NdPinEntry *self)
+{
+  for (guint i = 0; i < ND_PIN_ENTRY_LENGTH; i++)
+    {
+      const gchar *text = gtk_editable_get_text (GTK_EDITABLE (self->slots[i]));
+      gboolean empty = (text == NULL || *text == '\0');
+      gboolean focused = (gtk_widget_get_state_flags (self->slots[i]) &
+                          GTK_STATE_FLAG_FOCUS_WITHIN) != 0;
+
+      gtk_widget_set_visible (self->dots[i], empty && !focused);
+    }
+}
+
+static gboolean
+nd_pin_entry_emit_completed_cb (gpointer user_data)
+{
+  NdPinEntry *self = user_data;
+
+  self->completed_idle_id = 0;
+  g_signal_emit (self, signals[COMPLETED], 0);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* Deferred on purpose: the dialog answers ::completed by closing itself, which
+ * must not happen from inside the key-press or ::insert-text emission of the
+ * slot that produced the last digit. */
+static void
+nd_pin_entry_queue_completed (NdPinEntry *self)
+{
+  if (self->completed_idle_id != 0)
+    return;
+
+  self->completed_idle_id = g_idle_add_full (G_PRIORITY_DEFAULT_IDLE,
+                                             nd_pin_entry_emit_completed_cb,
+                                             g_object_ref (self),
+                                             g_object_unref);
+}
+
+/* Re-read the slots after any edit: assemble the code, track completion and
+ * tell the dialog about it. */
+static void
+nd_pin_entry_refresh (NdPinEntry *self)
+{
+  gboolean was_complete = self->complete;
+  gboolean complete = TRUE;
+  gsize n = 0;
+
+  for (guint i = 0; i < ND_PIN_ENTRY_LENGTH; i++)
+    {
+      const gchar *text = gtk_editable_get_text (GTK_EDITABLE (self->slots[i]));
+
+      if (text != NULL && *text != '\0')
+        self->text[n++] = text[0];
+      else
+        complete = FALSE;
+    }
+  self->text[n] = '\0';
+  self->complete = complete;
+
+  nd_pin_entry_update_dots (self);
+
+  g_signal_emit (self, signals[CHANGED], 0);
+
+  if (complete && !was_complete)
+    nd_pin_entry_queue_completed (self);
+}
+
+static void
+nd_pin_entry_set_slot (NdPinEntry  *self,
+                       guint        index,
+                       const gchar *text)
+{
+  self->updating = TRUE;
+  gtk_editable_set_text (GTK_EDITABLE (self->slots[index]), text);
+  self->updating = FALSE;
+}
+
+/* Empty every slot (without a refresh: the caller is about to rewrite them). */
+static void
+nd_pin_entry_clear (NdPinEntry *self)
+{
+  for (guint i = 0; i < ND_PIN_ENTRY_LENGTH; i++)
+    nd_pin_entry_set_slot (self, i, "");
+}
+
+/* Write @digits into the slots from @index rightwards and park the focus on
+ * the next slot to fill. */
+static void
+nd_pin_entry_fill (NdPinEntry  *self,
+                   guint        index,
+                   const gchar *digits)
+{
+  guint i = index;
+
+  for (const gchar *d = digits; *d != '\0' && i < ND_PIN_ENTRY_LENGTH; d++, i++)
+    {
+      const gchar one[2] = { *d, '\0' };
+
+      nd_pin_entry_set_slot (self, i, one);
+    }
+
+  gtk_widget_grab_focus (self->slots[MIN (i, ND_PIN_ENTRY_LENGTH - 1)]);
+
+  nd_pin_entry_refresh (self);
+}
+
+/* Digits only. Everything else — letters, emoji, the dashes in a pasted
+ * "12-34" — is dropped instead of reaching a slot. */
+static void
+slot_insert_text_cb (GtkEditable *delegate,
+                     const gchar *text,
+                     gint         length,
+                     gint        *position,
+                     gpointer     user_data)
+{
+  NdPinEntry *self = user_data;
+  guint index = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (delegate),
+                                                     ND_PIN_SLOT_INDEX_KEY));
+  gchar digits[ND_PIN_ENTRY_LENGTH + 1];
+  gsize n = 0;
+
+  /* Our own rewrites are already filtered. */
+  if (self->updating)
+    return;
+
+  for (gint i = 0; (length < 0 || i < length) && text[i] != '\0'; i++)
+    if (g_ascii_isdigit (text[i]) && n < ND_PIN_ENTRY_LENGTH)
+      digits[n++] = text[i];
+  digits[n] = '\0';
+
+  /* The slots are filled from here, never by the default handler. */
+  g_signal_stop_emission_by_name (delegate, "insert-text");
+
+  if (n == 0)
+    return;
+
+  /* More than one digit arriving at once is a pasted code, not typing: it is
+   * the code from its first digit, so the slots are cleared and it is written
+   * from slot 0. Spilling it from the focused slot instead would assemble (and
+   * auto-submit) a code that was never on screen — pasting "8149" with the
+   * focus on slot 3 would leave "??81". */
+  if (n > 1)
+    {
+      nd_pin_entry_clear (self);
+      index = 0;
+    }
+
+  nd_pin_entry_fill (self, index, digits);
+}
+
+/* Deletions (backspace inside a filled slot) land here. */
+static void
+slot_changed_cb (GtkEditable *slot,
+                 gpointer     user_data)
+{
+  NdPinEntry *self = user_data;
+
+  if (!self->updating)
+    nd_pin_entry_refresh (self);
+}
+
+static void
+slot_state_flags_changed_cb (GtkWidget    *slot,
+                             GtkStateFlags old_flags,
+                             gpointer      user_data)
+{
+  NdPinEntry *self = user_data;
+
+  nd_pin_entry_update_dots (self);
+}
+
+static gboolean
+slot_key_pressed_cb (GtkEventControllerKey *controller,
+                     guint                  keyval,
+                     guint                  keycode,
+                     GdkModifierType        state,
+                     gpointer               user_data)
+{
+  NdPinEntry *self = user_data;
+  GtkWidget *slot = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (controller));
+  guint index = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (slot), ND_PIN_SLOT_INDEX_KEY));
+  const gchar *text = gtk_editable_get_text (GTK_EDITABLE (slot));
+  gboolean empty = (text == NULL || *text == '\0');
+
+  /* Leave Ctrl+V and the like to the entry. */
+  if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK)) != 0)
+    return GDK_EVENT_PROPAGATE;
+
+  switch (keyval)
+    {
+    case GDK_KEY_Return:
+    case GDK_KEY_KP_Enter:
+    case GDK_KEY_ISO_Enter:
+      /* Enter confirms a finished code, and does nothing while it is short. */
+      if (self->complete)
+        nd_pin_entry_queue_completed (self);
+      return GDK_EVENT_STOP;
+
+    case GDK_KEY_BackSpace:
+      /* In an empty slot backspace steps back and clears the previous digit;
+       * in a filled one it just clears this digit. */
+      if (empty && index > 0)
+        {
+          nd_pin_entry_set_slot (self, index - 1, "");
+          gtk_widget_grab_focus (self->slots[index - 1]);
+          nd_pin_entry_refresh (self);
+          return GDK_EVENT_STOP;
+        }
+      return GDK_EVENT_PROPAGATE;
+
+    case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
+      if (index > 0)
+        gtk_widget_grab_focus (self->slots[index - 1]);
+      return GDK_EVENT_STOP;
+
+    case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
+      if (index + 1 < ND_PIN_ENTRY_LENGTH)
+        gtk_widget_grab_focus (self->slots[index + 1]);
+      return GDK_EVENT_STOP;
+
+    default:
+      return GDK_EVENT_PROPAGATE;
+    }
+}
+
+static gboolean
+nd_pin_entry_grab_focus (GtkWidget *widget)
+{
+  NdPinEntry *self = ND_PIN_ENTRY (widget);
+
+  return gtk_widget_grab_focus (self->slots[0]);
+}
+
+static void
+nd_pin_entry_dispose (GObject *object)
+{
+  NdPinEntry *self = ND_PIN_ENTRY (object);
+
+  g_clear_handle_id (&self->completed_idle_id, g_source_remove);
+
+  for (guint i = 0; i < ND_PIN_ENTRY_LENGTH; i++)
+    {
+      g_clear_pointer (&self->overlays[i], gtk_widget_unparent);
+      self->slots[i] = NULL;
+      self->dots[i] = NULL;
+    }
+
+  G_OBJECT_CLASS (nd_pin_entry_parent_class)->dispose (object);
+}
+
+static void
+nd_pin_entry_class_init (NdPinEntryClass *klass)
+{
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
+
+  object_class->dispose = nd_pin_entry_dispose;
+  widget_class->grab_focus = nd_pin_entry_grab_focus;
+
+  gtk_widget_class_set_layout_manager_type (widget_class, GTK_TYPE_BOX_LAYOUT);
+
+  signals[CHANGED] =
+    g_signal_new ("changed",
+                  ND_TYPE_PIN_ENTRY,
+                  G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 0);
+
+  signals[COMPLETED] =
+    g_signal_new ("completed",
+                  ND_TYPE_PIN_ENTRY,
+                  G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 0);
+}
+
+static void
+nd_pin_entry_init (NdPinEntry *self)
+{
+  GtkLayoutManager *layout;
+
+  nd_pin_entry_ensure_css ();
+
+  gtk_widget_add_css_class (GTK_WIDGET (self), "nd-pin-entry");
+  gtk_widget_set_halign (GTK_WIDGET (self), GTK_ALIGN_CENTER);
+
+  layout = gtk_widget_get_layout_manager (GTK_WIDGET (self));
+  gtk_box_layout_set_spacing (GTK_BOX_LAYOUT (layout), 8);
+  gtk_box_layout_set_homogeneous (GTK_BOX_LAYOUT (layout), TRUE);
+
+  for (guint i = 0; i < ND_PIN_ENTRY_LENGTH; i++)
+    {
+      GtkWidget *overlay, *slot, *dot;
+      GtkEventController *keys;
+      GtkEditable *delegate;
+
+      g_autofree gchar *a11y_label = NULL;
+
+      slot = gtk_entry_new ();
+      gtk_entry_set_max_length (GTK_ENTRY (slot), 1);
+      gtk_editable_set_width_chars (GTK_EDITABLE (slot), 1);
+      gtk_editable_set_max_width_chars (GTK_EDITABLE (slot), 1);
+      gtk_editable_set_alignment (GTK_EDITABLE (slot), 0.5);
+      gtk_entry_set_input_purpose (GTK_ENTRY (slot), GTK_INPUT_PURPOSE_DIGITS);
+      gtk_entry_set_input_hints (GTK_ENTRY (slot),
+                                 GTK_INPUT_HINT_NO_EMOJI | GTK_INPUT_HINT_NO_SPELLCHECK);
+      gtk_widget_add_css_class (slot, "nd-pin-slot");
+      g_object_set_data (G_OBJECT (slot), ND_PIN_SLOT_INDEX_KEY, GUINT_TO_POINTER (i));
+      /* One label per slot: a screen reader announcing "Pairing code digit"
+       * four times over says nothing about where the focus is. */
+      a11y_label = g_strdup_printf (_("Pairing code digit %u of %u"),
+                                    i + 1, (guint) ND_PIN_ENTRY_LENGTH);
+      gtk_accessible_update_property (GTK_ACCESSIBLE (slot),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                      a11y_label,
+                                      -1);
+
+      /* GtkEntry emits ::insert-text on its delegate, so the digit filter has
+       * to be connected there. */
+      delegate = gtk_editable_get_delegate (GTK_EDITABLE (slot));
+      g_object_set_data (G_OBJECT (delegate), ND_PIN_SLOT_INDEX_KEY, GUINT_TO_POINTER (i));
+      g_signal_connect (delegate, "insert-text", G_CALLBACK (slot_insert_text_cb), self);
+
+      g_signal_connect (slot, "changed", G_CALLBACK (slot_changed_cb), self);
+      g_signal_connect (slot, "state-flags-changed",
+                        G_CALLBACK (slot_state_flags_changed_cb), self);
+
+      /* Capture phase: Enter, backspace and the arrows have to be seen before
+       * the entry's own key bindings swallow them. */
+      keys = gtk_event_controller_key_new ();
+      gtk_event_controller_set_propagation_phase (keys, GTK_PHASE_CAPTURE);
+      g_signal_connect (keys, "key-pressed", G_CALLBACK (slot_key_pressed_cb), self);
+      gtk_widget_add_controller (slot, keys);
+
+      dot = gtk_label_new ("○");
+      gtk_widget_add_css_class (dot, "nd-pin-dot");
+      gtk_widget_set_can_target (dot, FALSE);
+      gtk_widget_set_can_focus (dot, FALSE);
+      gtk_widget_set_halign (dot, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (dot, GTK_ALIGN_CENTER);
+
+      overlay = gtk_overlay_new ();
+      gtk_overlay_set_child (GTK_OVERLAY (overlay), slot);
+      gtk_overlay_add_overlay (GTK_OVERLAY (overlay), dot);
+      gtk_widget_set_parent (overlay, GTK_WIDGET (self));
+
+      self->overlays[i] = overlay;
+      self->slots[i] = slot;
+      self->dots[i] = dot;
+    }
+
+  self->text[0] = '\0';
+  nd_pin_entry_update_dots (self);
+}
+
+GtkWidget *
+nd_pin_entry_new (void)
+{
+  return g_object_new (ND_TYPE_PIN_ENTRY, NULL);
+}
+
+const gchar *
+nd_pin_entry_get_text (NdPinEntry *self)
+{
+  g_return_val_if_fail (ND_IS_PIN_ENTRY (self), "");
+
+  return self->text;
+}
+
+gboolean
+nd_pin_entry_is_complete (NdPinEntry *self)
+{
+  g_return_val_if_fail (ND_IS_PIN_ENTRY (self), FALSE);
+
+  return self->complete;
+}
+
+void
+nd_pin_entry_focus_first (NdPinEntry *self)
+{
+  g_return_if_fail (ND_IS_PIN_ENTRY (self));
+
+  gtk_widget_grab_focus (self->slots[0]);
+}
+
+/* ------------------------------------------------------------
+ * The shared AirPlay protocol pairing-code dialog
+ * ------------------------------------------------------------ */
+
+#define ND_PIN_RESPONSE_PAIR "pair"
+#define ND_PIN_RESPONSE_CANCEL "cancel"
+#define ND_PIN_DIALOG_DATA_KEY "nd-pin-dialog"
+
+typedef struct
+{
+  NdPinDialogFunc callback;
+  gpointer        user_data;
+  GDestroyNotify  user_data_destroy;
+
+  /* Held, not borrowed: this data is only released when the dialog is
+   * finalized, which is after the dialog has dropped its widgets. A disposed
+   * NdPinEntry still answers get_text()/is_complete(). */
+  GtkWidget *pin_entry;
+  gboolean   answered;
+} NdPinDialogData;
+
+/* Hand the outcome to the owner, once per dialog. */
+static void
+nd_pin_dialog_answer (AdwAlertDialog *dialog,
+                      gboolean        confirmed)
+{
+  NdPinDialogData *data = g_object_get_data (G_OBJECT (dialog), ND_PIN_DIALOG_DATA_KEY);
+  NdPinEntry *pin_entry;
+  const gchar *pin = NULL;
+
+  if (data == NULL || data->answered)
+    return;
+
+  data->answered = TRUE;
+
+  pin_entry = ND_PIN_ENTRY (data->pin_entry);
+  if (confirmed && nd_pin_entry_is_complete (pin_entry))
+    pin = nd_pin_entry_get_text (pin_entry);
+
+  if (data->callback != NULL)
+    data->callback (pin, data->user_data);
+}
+
+static void
+nd_pin_dialog_data_free (gpointer user_data)
+{
+  NdPinDialogData *data = user_data;
+
+  /* The dialog went away without a response of its own (the window it was
+   * presented on was destroyed, say): the owner still gets its one callback,
+   * so that it can drop whatever it was holding for this prompt. */
+  if (!data->answered)
+    {
+      data->answered = TRUE;
+      if (data->callback != NULL)
+        data->callback (NULL, data->user_data);
+    }
+
+  if (data->user_data_destroy != NULL)
+    data->user_data_destroy (data->user_data);
+
+  g_clear_object (&data->pin_entry);
+  g_free (data);
+}
+
+static void
+nd_pin_dialog_response_cb (AdwAlertDialog *dialog,
+                           const gchar    *response,
+                           gpointer        user_data)
+{
+  nd_pin_dialog_answer (dialog, g_strcmp0 (response, ND_PIN_RESPONSE_PAIR) == 0);
+}
+
+/* The fourth digit landed, or Enter was pressed on a full code. */
+static void
+nd_pin_dialog_completed_cb (NdPinEntry     *pin_entry,
+                            AdwAlertDialog *dialog)
+{
+  nd_pin_dialog_answer (dialog, TRUE);
+  adw_dialog_close (ADW_DIALOG (dialog));
+}
+
+static void
+nd_pin_dialog_changed_cb (NdPinEntry     *pin_entry,
+                          AdwAlertDialog *dialog)
+{
+  adw_alert_dialog_set_response_enabled (dialog, ND_PIN_RESPONSE_PAIR,
+                                         nd_pin_entry_is_complete (pin_entry));
+}
+
+AdwDialog *
+nd_pin_dialog_present (GtkWidget      *parent,
+                       const gchar    *display_name,
+                       NdPinDialogFunc callback,
+                       gpointer        user_data,
+                       GDestroyNotify  user_data_destroy)
+{
+  AdwDialog *dialog;
+  GtkWidget *pin_entry;
+  NdPinDialogData *data;
+  g_autofree gchar *body = NULL;
+
+  /* No dialog to present, but @user_data is ours from here on: honor the
+   * "callback runs exactly once, then the data is released" contract, so the
+   * caller drops whatever it was holding for this prompt. */
+  if (!GTK_IS_WIDGET (parent))
+    {
+      g_critical ("%s: assertion 'GTK_IS_WIDGET (parent)' failed", G_STRFUNC);
+
+      if (callback != NULL)
+        callback (NULL, user_data);
+      if (user_data_destroy != NULL)
+        user_data_destroy (user_data);
+      return NULL;
+    }
+
+  if (display_name != NULL && *display_name != '\0')
+    body = g_strdup_printf (_("Enter the code shown on %s to pair with it."),
+                            display_name);
+  else
+    body = g_strdup (_("Enter the code shown on the display to pair with it."));
+
+  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"), body);
+
+  pin_entry = nd_pin_entry_new ();
+  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), pin_entry);
+
+  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
+                                  ND_PIN_RESPONSE_CANCEL, _("Cancel"),
+                                  ND_PIN_RESPONSE_PAIR, _("Pair"),
+                                  NULL);
+  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog),
+                                            ND_PIN_RESPONSE_PAIR,
+                                            ADW_RESPONSE_SUGGESTED);
+  /* There is nothing to send until all four digits are in. */
+  adw_alert_dialog_set_response_enabled (ADW_ALERT_DIALOG (dialog),
+                                         ND_PIN_RESPONSE_PAIR, FALSE);
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), ND_PIN_RESPONSE_PAIR);
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), ND_PIN_RESPONSE_CANCEL);
+
+  data = g_new0 (NdPinDialogData, 1);
+  data->callback = callback;
+  data->user_data = user_data;
+  data->user_data_destroy = user_data_destroy;
+  /* The dialog sank the floating ref in set_extra_child() above. */
+  data->pin_entry = g_object_ref (pin_entry);
+  g_object_set_data_full (G_OBJECT (dialog), ND_PIN_DIALOG_DATA_KEY,
+                          data, nd_pin_dialog_data_free);
+
+  g_signal_connect (dialog, "response", G_CALLBACK (nd_pin_dialog_response_cb), NULL);
+  g_signal_connect_object (pin_entry, "completed",
+                           G_CALLBACK (nd_pin_dialog_completed_cb), dialog, 0);
+  g_signal_connect_object (pin_entry, "changed",
+                           G_CALLBACK (nd_pin_dialog_changed_cb), dialog, 0);
+
+  adw_dialog_set_focus (dialog, pin_entry);
+  adw_dialog_present (dialog, parent);
+  /* Authoritative: the dialog focuses its default response on present. */
+  nd_pin_entry_focus_first (ND_PIN_ENTRY (pin_entry));
+
+  return dialog;
+}

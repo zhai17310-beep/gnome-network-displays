@@ -126,6 +126,10 @@ struct _NdWindow
   /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
   GPtrArray *offline_rows;
 
+  /* Sink (borrowed) → its open pairing-code dialog (held): dedup, and closing
+   * the prompt when the stream ends. */
+  GHashTable *pin_prompts;
+
   /* Currently streaming entry (if any) */
   NdSinkEntry *streaming_entry;
 
@@ -710,50 +714,89 @@ nd_window_show_stream_error (NdWindow *self, NdSink *sink)
 /* ------------------------------------------------------------
  * AirPlay protocol on-screen PIN prompt
  * ------------------------------------------------------------ */
-static void
-ap_pin_response_cb (AdwAlertDialog *dialog, const char *response, gpointer user_data)
+/* What an open pairing-code dialog is prompting for. The sink is held: the
+ * dialog only releases this at finalize, which may be after the sink would
+ * otherwise have gone. The window is a weak reference: the dialog lives inside
+ * it, so holding it would keep both alive forever. */
+typedef struct
 {
-  NdApSink *sink = user_data;
+  GWeakRef  window;
+  NdApSink *sink;
+} NdWindowPinRequest;
 
-  if (g_strcmp0 (response, "pair") == 0)
-    {
-      GtkEditable *entry = g_object_get_data (G_OBJECT (dialog), "pin-entry");
-      const char *pin = entry ? gtk_editable_get_text (entry) : NULL;
+static void
+nd_window_pin_request_free (gpointer user_data)
+{
+  NdWindowPinRequest *request = user_data;
 
-      if (pin && *pin)
-        nd_ap_sink_provide_pin (sink, pin);
-    }
-
-  g_object_unref (sink);
+  g_weak_ref_clear (&request->window);
+  g_clear_object (&request->sink);
+  g_free (request);
 }
 
+/* The shared pairing-code dialog answers here exactly once: @pin is the
+ * four-digit code the user confirmed, or NULL if the prompt was cancelled,
+ * dismissed or torn down. */
+static void
+ap_pin_provided_cb (const gchar *pin, gpointer user_data)
+{
+  NdWindowPinRequest *request = user_data;
+
+  g_autoptr(NdWindow) window = g_weak_ref_get (&request->window);
+
+  if (pin != NULL)
+    nd_ap_sink_provide_pin (request->sink, pin);
+
+  /* Prompt closed: a later ::pin-required for this sink (a wrong code, say)
+   * opens a new one. */
+  if (window && window->pin_prompts)
+    g_hash_table_remove (window->pin_prompts, request->sink);
+}
+
+/* The stream on @sink ended: a code typed into its prompt would reach no one. */
+static void
+nd_window_close_pin_prompt (NdWindow *self, NdSink *sink)
+{
+  AdwDialog *dialog = NULL;
+
+  if (!self->pin_prompts ||
+      !g_hash_table_steal_extended (self->pin_prompts, sink, NULL, (gpointer *) &dialog))
+    return;
+
+  adw_dialog_force_close (dialog);
+  g_object_unref (dialog);
+}
+
+/* An AirPlay protocol receiver showing a code on-screen asks for the PIN mid-pairing.
+ * Deduplicated per sink: a repeated ::pin-required (a retried pairing, say)
+ * must not stack a second dialog on the first. */
 static void
 on_ap_pin_required (NdApSink *sink, NdWindow *self)
 {
+  g_autofree gchar *display_name = NULL;
+  NdWindowPinRequest *request;
   AdwDialog *dialog;
-  GtkWidget *entry;
 
-  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"),
-                                 _("Enter the code shown on the display to pair with it."));
-  entry = gtk_entry_new ();
-  gtk_entry_set_input_purpose (GTK_ENTRY (entry), GTK_INPUT_PURPOSE_DIGITS);
-  gtk_entry_set_max_length (GTK_ENTRY (entry), 16);
-  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), entry);
+  if (self->pin_prompts && g_hash_table_contains (self->pin_prompts, sink))
+    {
+      g_debug ("NdWindow: A pairing code is already being asked for this sink");
+      return;
+    }
 
-  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (dialog),
-                                  "cancel", _("Cancel"),
-                                  "pair", _("Pair"),
-                                  NULL);
-  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (dialog), "pair",
-                                            ADW_RESPONSE_SUGGESTED);
-  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "pair");
-  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "cancel");
+  g_object_get (sink, "display-name", &display_name, NULL);
 
-  g_object_set_data (G_OBJECT (dialog), "pin-entry", entry);
-  g_signal_connect (dialog, "response", G_CALLBACK (ap_pin_response_cb),
-                    g_object_ref (sink));
+  request = g_new0 (NdWindowPinRequest, 1);
+  g_weak_ref_init (&request->window, self);
+  request->sink = g_object_ref (sink);
 
-  adw_dialog_present (dialog, GTK_WIDGET (self));
+  dialog = nd_pin_dialog_present (GTK_WIDGET (self), display_name,
+                                  ap_pin_provided_cb,
+                                  request, nd_window_pin_request_free);
+
+  /* The key is borrowed; the request above holds the sink for as long as the
+   * prompt (and hence the table entry) lives. */
+  if (dialog && self->pin_prompts)
+    g_hash_table_insert (self->pin_prompts, sink, g_object_ref (dialog));
 }
 
 static void
@@ -842,6 +885,7 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
       g_signal_handlers_disconnect_by_func (entry->stream_sink, sink_create_audio_source_cb, self);
       g_signal_handlers_disconnect_by_func (entry->stream_sink, on_ap_pin_required, self);
 
+      nd_window_close_pin_prompt (self, entry->stream_sink);
       g_clear_object (&entry->stream_sink);
       self->streaming_entry = NULL;
 
@@ -2248,6 +2292,9 @@ gnome_nd_window_finalize (GObject *obj)
 
   g_clear_pointer (&self->sink_entries, g_hash_table_unref);
   g_clear_pointer (&self->offline_rows, g_ptr_array_unref);
+  /* Drops the dialogs; they close with the window, and their requests find
+   * the window gone. */
+  g_clear_pointer (&self->pin_prompts, g_hash_table_unref);
   if (self->virtual_srcfilter)
     {
       g_object_remove_weak_pointer (G_OBJECT (self->virtual_srcfilter),
@@ -2460,6 +2507,10 @@ gnome_nd_window_init (NdWindow *self)
   /* Remembered per-display settings (resolution, preferred protocol, WoL). */
   self->display_store = nd_display_store_new ();
   self->offline_rows = g_ptr_array_new ();
+
+  /* One open pairing-code dialog per sink. */
+  self->pin_prompts = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                             NULL, g_object_unref);
 
   /* Persisted protocol toggles (same config.ini the daemon uses). The
    * preferences dialog rows are built from these on first presentation. */
