@@ -68,6 +68,16 @@ gboolean cc_mirror_factory_set_resolution (CcMirrorFactory *self,
                                            guint            height,
                                            gdouble          framerate);
 
+/* The resolution/framerate/bitrate the OFFER must advertise so it matches what
+ * the pipeline will send (advertise-what-you-send). Read at OFFER-build time,
+ * before the ANSWER: yields the manual override if set, else the 1080p default.
+ * Any out pointer may be NULL. */
+void cc_mirror_factory_get_offer_envelope (CcMirrorFactory *self,
+                                           guint           *out_width,
+                                           guint           *out_height,
+                                           guint           *out_framerate,
+                                           gint            *out_max_bitrate);
+
 /* Stop streaming: the RTCP timer + feedback watch are removed first, then
  * pipelines -> GST_STATE_NULL (joins the streaming threads), then the UDP
  * socket is closed. Idempotent; also run on finalize. */

@@ -48,20 +48,23 @@ struct _ApSession
   ApPairIdentity     identity;
 
   /* NTP timing responder (the receiver clock-syncs against this). */
-  GSocket            *timing_sock;
-  GSource            *timing_source;
-  guint16             timing_port;
+  GSocket             *timing_sock;
+  GSource             *timing_source;
+  guint16              timing_port;
 
-  GSocketConnection  *event_conn;  /* event channel (idle, but must be opened) */
-  GCancellable       *event_cancellable; /* the event channel's connect */
-  GMainContext       *context; /* where its sources live, and where it is torn down */
-  guint               feedback_id; /* /feedback keepalive timeout */
+  GSocketConnection   *event_conn; /* event channel (idle, but must be opened) */
+  GCancellable        *event_cancellable; /* the event channel's connect */
+  GMainContext        *context; /* where its sources live, and where it is torn down */
+  guint                feedback_id; /* /feedback keepalive timeout */
+  guint                info_timeout_id; /* fallback: pair even if GET /info never replies */
 
-  ApSessionReadyFunc  ready_cb;
-  ApSessionErrorFunc  error_cb;
-  ApSessionPinFunc    pin_cb;
-  ApSessionPairedFunc paired_cb;
-  gpointer            user_data;
+  ApSessionReadyFunc   ready_cb;
+  ApSessionErrorFunc   error_cb;
+  ApSessionPinFunc     pin_cb;
+  ApSessionPairedFunc  paired_cb;
+  ApSessionDisplayFunc display_cb;
+  gpointer             display_ud;
+  gpointer             user_data;
 
   /* Video frames on their way from the encoder thread. */
   ApSessionKeyframeFunc keyframe_cb;
@@ -739,12 +742,14 @@ on_pair_done (gpointer u, gboolean ok, const guint8 *ss, gsize ssl, const gchar 
 }
 
 static void
-on_rtsp_connected (gpointer u)
+start_pairing (ApSession *self)
 {
-  ApSession *self = u;
-
-  if (self->stopping)
+  /* Guard: reached from both the GET /info reply and its fallback timeout;
+   * whichever runs first starts pairing, the other is a no-op. */
+  if (self->pairing != NULL)
     return;
+
+  g_clear_handle_id (&self->info_timeout_id, g_source_remove);
 
   self->pairing = ap_pairing_new (self->rtsp);
 
@@ -761,6 +766,109 @@ on_rtsp_connected (gpointer u)
   ap_pairing_start (self->pairing, on_pair_done, self);
   if (self->pin_cb)
     self->pin_cb (self->user_data);
+}
+
+/* GET /info reply: the receiver's display canvas, used only to pick the
+ * Automatic resolution. Best-effort — pairing proceeds on EVERY outcome (200,
+ * 404, empty, parse failure), so this cannot disturb the verified pairing
+ * sequence. It runs on the still-plaintext channel before any pair request, so
+ * it cannot touch the PIN/SRP context. */
+static gboolean
+on_info_timeout (gpointer u)
+{
+  ApSession *self = u;
+
+  self->info_timeout_id = 0;
+  g_debug ("ApSession: GET /info did not reply; pairing without a display size");
+  start_pairing (self);   /* no-op if a reply already started pairing */
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+on_info (gpointer u, int status, GHashTable *h, const guint8 *body, gsize len)
+{
+  ApSession *self = u;
+  plist_t d = NULL;
+
+  if (self->stopping)
+    return;
+
+  (void) h;
+
+  /* The fallback timeout already advanced to pairing: ignore a late reply
+   * rather than apply a resolution mid-flight. */
+  if (self->pairing != NULL)
+    return;
+
+  if (status == 200 && body && len && ap_plist_from_bin (&d, body, len) == 0 && d)
+    {
+      plist_t d0 = ap_plist_array_item (ap_plist_dict_item (d, "displays"), 0);
+
+      if (d0)
+        {
+          guint64 w = 0, hgt = 0;
+
+          /* Prefer actual pixels, fall back to logical points. The panel refresh
+           * rate is deliberately ignored (it is not a mirror-fps limit). */
+          ap_plist_dict_get_uint (d0, "widthPixels", &w);
+          ap_plist_dict_get_uint (d0, "heightPixels", &hgt);
+          if (!w || !hgt)
+            {
+              ap_plist_dict_get_uint (d0, "width", &w);
+              ap_plist_dict_get_uint (d0, "height", &hgt);
+            }
+          if (w && hgt && self->display_cb)
+            self->display_cb (self->display_ud, (guint) w, (guint) hgt, 0.0);
+        }
+
+      /* Surface the receiver's self-reported audio latencies. Observational for
+       * now: the realtime (type-96) entry's outputLatencyMicros is exactly the
+       * post-SYNC speaker-chain delay a negative GND_AP_AV_SKEW_MS would
+       * compensate, but whether receivers pre-compensate it themselves cannot be
+       * assumed — log it, calibrate against it, only then automate. */
+      {
+        plist_t lats = ap_plist_dict_item (d, "audioLatencies");
+        guint32 n = ap_plist_array_size (lats);
+
+        for (guint32 i = 0; i < n; i++)
+          {
+            plist_t e = ap_plist_array_item (lats, i);
+            guint64 type = 0, in_us = 0, out_us = 0;
+
+            ap_plist_dict_get_uint (e, "type", &type);
+            ap_plist_dict_get_uint (e, "inputLatencyMicros", &in_us);
+            ap_plist_dict_get_uint (e, "outputLatencyMicros", &out_us);
+            g_debug ("ApSession: receiver audioLatencies[%u]: type=%" G_GUINT64_FORMAT
+                     " inputLatency=%" G_GUINT64_FORMAT "us outputLatency=%" G_GUINT64_FORMAT "us",
+                     i, type, in_us, out_us);
+          }
+      }
+    }
+  if (d)
+    plist_free (d);
+
+  start_pairing (self);
+}
+
+static void
+on_rtsp_connected (gpointer u)
+{
+  ApSession *self = u;
+  GHashTable *h;
+
+  if (self->stopping)
+    return;
+
+  h = ua_headers ();
+
+  /* Ask the receiver for its display size first (plaintext, before pairing);
+   * on_info then starts pairing regardless of the result. A receiver that never
+   * replies must not stall pairing, so a fallback timer starts it anyway. */
+  ap_rtsp_client_request (self->rtsp, "GET", "/info", h, NULL, NULL, 0, on_info, self);
+  g_hash_table_unref (h);
+
+  self->info_timeout_id = g_timeout_add_seconds (3, on_info_timeout, self);
 }
 
 static void
@@ -823,6 +931,15 @@ ap_session_set_keyframe_cb (ApSession            *self,
 
   self->keyframe_cb = cb;
   self->keyframe_ud = user_data;
+}
+
+void
+ap_session_set_display_cb (ApSession           *self,
+                           ApSessionDisplayFunc display,
+                           gpointer             user_data)
+{
+  self->display_cb = display;
+  self->display_ud = user_data;
 }
 
 void
@@ -946,12 +1063,14 @@ ap_session_free (ApSession *self)
   self->pin_cb = NULL;
   self->paired_cb = NULL;
   self->keyframe_cb = NULL;
+  self->display_cb = NULL;
 
   if (self->feedback_id)
     {
       g_source_remove (self->feedback_id);
       self->feedback_id = 0;
     }
+  g_clear_handle_id (&self->info_timeout_id, g_source_remove);
   if (self->timing_source)
     {
       g_source_destroy (self->timing_source);

@@ -23,6 +23,49 @@
  * (advertise-what-you-send) change. */
 #define CC_WEBRTC_VIDEO_MAX_BITRATE 8000000
 
+/* The OFFER's per-stream targetDelay (ms). In practice mirroring receivers (receiver
+ * as measured) render VIDEO as fast as they can regardless, and schedule only
+ * AUDIO at the target — so this effectively sets how far audio trails the
+ * picture: too high and audio lags, too low and the jitter buffer underruns.
+ * openscreen's default is 400 ms; 300 matches the measured receiver video pipeline
+ * (audio led at 250, lagged at 400). GND_CC_TARGET_DELAY_MS (100-1000)
+ * overrides for receivers with a different video latency. */
+#define CC_WEBRTC_TARGET_DELAY_MS_DEFAULT 300
+
+static gint
+cc_webrtc_target_delay_ms (void)
+{
+  static gsize once = 0;
+  static gint cached = CC_WEBRTC_TARGET_DELAY_MS_DEFAULT;
+
+  if (g_once_init_enter (&once))
+    {
+      const gchar *env = g_getenv ("GND_CC_TARGET_DELAY_MS");
+
+      if (env && *env)
+        {
+          gchar *end = NULL;
+          gint64 v = g_ascii_strtoll (env, &end, 10);
+
+          if (end != env && v >= 100 && v <= 1000)
+            cached = (gint) v;
+          else
+            g_warning ("CcWebrtc: ignoring GND_CC_TARGET_DELAY_MS='%s' (want 100-1000 ms)", env);
+        }
+
+      g_debug ("CcWebrtc: targetDelay %d ms", cached);
+      g_once_init_leave (&once, 1);
+    }
+
+  return cached;
+}
+
+gboolean
+cc_webrtc_offer_is_single_mode (guint width, guint height, guint framerate)
+{
+  return width > 1920 || height > 1080 || framerate > 30;
+}
+
 CcMirroringPref
 cc_mirroring_preference (void)
 {
@@ -171,24 +214,48 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
 
   if (s->is_video)
     {
-      /* ownership of the array (and the nodes in it) transfers to the builder.
-       * Advertise what we actually send (the 1080p default). Advertising a
-       * larger envelope than we send (e.g. 4K) makes the receiver drop the
-       * session, so a manual >1080p override must widen this AND raise the send
-       * together (a later advertise-what-you-send change). */
+      /* Advertise exactly what we send. Advertising a larger envelope than we
+       * send (e.g. 4K while sending 1080p) makes the receiver drop the session,
+       * so the send side (cc_mirror_factory send_resolution) is computed from
+       * the same values fed in here. The default — Automatic and every
+       * <=1080p@30 mode — is the proven 1080p + 720p-fallback envelope; a manual
+       * override above it advertises that single mode, framerate and bitrate so
+       * the receiver cannot pick a fallback we are not sending.
+       *
+       * ownership of the array (and the nodes in it) transfers to the builder. */
+      gboolean widen = cc_webrtc_offer_is_single_mode (s->adv_width, s->adv_height,
+                                                       s->adv_framerate);
       GArray *resolutions = g_array_new (FALSE, FALSE, sizeof (JsonNode *));
-      const struct { gint w, h;
-      } modes[] = {
-        { 1920, 1080 }, { 1280, 720 },
-      };
+      g_autofree gchar *max_frame_rate = NULL;
+      gint max_bit_rate;
 
-      for (gsize i = 0; i < G_N_ELEMENTS (modes); i++)
+      if (widen)
         {
           JsonNode *r = cc_json_helper_build_node (
-            "width", CC_JSON_TYPE_INT, modes[i].w,
-            "height", CC_JSON_TYPE_INT, modes[i].h,
+            "width", CC_JSON_TYPE_INT, (gint) s->adv_width,
+            "height", CC_JSON_TYPE_INT, (gint) s->adv_height,
             NULL);
           g_array_append_val (resolutions, r);
+          max_frame_rate = g_strdup_printf ("%u/1", s->adv_framerate);
+          max_bit_rate = s->adv_max_bitrate;
+        }
+      else
+        {
+          const struct { gint w, h;
+          } modes[] = {
+            { 1920, 1080 }, { 1280, 720 },
+          };
+
+          for (gsize i = 0; i < G_N_ELEMENTS (modes); i++)
+            {
+              JsonNode *r = cc_json_helper_build_node (
+                "width", CC_JSON_TYPE_INT, modes[i].w,
+                "height", CC_JSON_TYPE_INT, modes[i].h,
+                NULL);
+              g_array_append_val (resolutions, r);
+            }
+          max_frame_rate = g_strdup ("30/1");
+          max_bit_rate = CC_WEBRTC_VIDEO_MAX_BITRATE;
         }
 
       /* the resolution nodes are consumed (transfer full) by the builder.
@@ -202,10 +269,10 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
         "rtpProfile", CC_JSON_TYPE_STRING, "cast",
         "rtpPayloadType", CC_JSON_TYPE_INT, s->rtp_payload_type,
         "ssrc", CC_JSON_TYPE_INT, (gint) s->ssrc,
-        "maxFrameRate", CC_JSON_TYPE_STRING, "30/1",
+        "maxFrameRate", CC_JSON_TYPE_STRING, max_frame_rate,
         "timeBase", CC_JSON_TYPE_STRING, time_base,
-        "maxBitRate", CC_JSON_TYPE_INT, CC_WEBRTC_VIDEO_MAX_BITRATE,
-        "targetDelay", CC_JSON_TYPE_INT, 400,
+        "maxBitRate", CC_JSON_TYPE_INT, max_bit_rate,
+        "targetDelay", CC_JSON_TYPE_INT, cc_webrtc_target_delay_ms (),
         "receiverRtcpEventLog", CC_JSON_TYPE_BOOLEAN, FALSE,
         "aesKey", CC_JSON_TYPE_STRING, aes_key,
         "aesIvMask", CC_JSON_TYPE_STRING, aes_iv,
@@ -223,7 +290,7 @@ cc_webrtc_build_stream_node (const CcWebrtcStream *s)
     "bitRate", CC_JSON_TYPE_INT, 124000,
     "timeBase", CC_JSON_TYPE_STRING, time_base,
     "channels", CC_JSON_TYPE_INT, 2,
-    "targetDelay", CC_JSON_TYPE_INT, 400,
+    "targetDelay", CC_JSON_TYPE_INT, cc_webrtc_target_delay_ms (),
     "receiverRtcpEventLog", CC_JSON_TYPE_BOOLEAN, FALSE,
     "aesKey", CC_JSON_TYPE_STRING, aes_key,
     "aesIvMask", CC_JSON_TYPE_STRING, aes_iv,

@@ -44,6 +44,15 @@ typedef struct
   guint32 receiver_ssrc;
   guint8  aes_key[16];
   guint8  aes_iv_mask[16];
+  /* Video only: the resolution/framerate/bitrate the OFFER advertises, matching
+   * what the mirror factory will actually send (advertise-what-you-send). All
+   * zero — the default for Automatic and any <=1080p@30 mode — advertises the
+   * proven 1080p + 720p-fallback envelope; a manual override above it advertises
+   * exactly that one mode instead. */
+  guint adv_width;
+  guint adv_height;
+  guint adv_framerate;
+  gint  adv_max_bitrate;
 } CcWebrtcStream;
 
 /* Parsed ANSWER. On result:"ok", @ok is TRUE and udp_port/send_indexes/ssrcs
@@ -100,6 +109,12 @@ gboolean cc_webrtc_stream_init_random (CcWebrtcStream *stream,
  * H.264-first (preferred) then VP8; @h264_video may be NULL to offer VP8 only
  * (no local H.264 encoder). The receiver picks one video codec and reports the
  * accepted index in the ANSWER. Caller frees. */
+/* TRUE when the OFFER for a send of @width x @height at @framerate advertises
+ * that single mode rather than the 1080p + 720p envelope. */
+gboolean cc_webrtc_offer_is_single_mode (guint width,
+                                         guint height,
+                                         guint framerate);
+
 gchar *cc_webrtc_build_offer (const CcWebrtcStream *h264_video,
                               const CcWebrtcStream *vp8_video,
                               const CcWebrtcStream *audio,

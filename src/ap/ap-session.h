@@ -45,6 +45,13 @@ typedef void (*ApSessionPinFunc)    (gpointer user_data);
 /* A full pair-setup completed: persist @identity for future code-free reconnects. */
 typedef void (*ApSessionPairedFunc) (gpointer              user_data,
                                      const ApPairIdentity *identity);
+/* The receiver's display canvas from GET /info (best-effort; @fps is 0 — the
+ * panel refresh rate is not a mirror-fps cap). Used to pick the Automatic
+ * resolution; never fires when /info is unavailable. */
+typedef void (*ApSessionDisplayFunc) (gpointer user_data,
+                                      guint    width,
+                                      guint    height,
+                                      gdouble  fps);
 
 ApSession *ap_session_new (const gchar *host,
                            guint16      port);
@@ -70,6 +77,13 @@ typedef void (*ApSessionKeyframeFunc) (gpointer user_data);
 void ap_session_set_keyframe_cb (ApSession            *self,
                                  ApSessionKeyframeFunc cb,
                                  gpointer              user_data);
+
+/* Optional: notified with the receiver's display size once GET /info replies,
+ * before pairing. Set separately from set_callbacks so existing callers are
+ * unaffected. */
+void ap_session_set_display_cb (ApSession           *self,
+                                ApSessionDisplayFunc display,
+                                gpointer             user_data);
 
 /* Output resolution written into the mirror stream's codec-data header. */
 void ap_session_set_resolution (ApSession *self,

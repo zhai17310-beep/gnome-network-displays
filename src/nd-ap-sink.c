@@ -19,6 +19,7 @@
 #include "nd-ap-sink.h"
 #include "nd-enum-types.h"
 #include "nd-uri-helpers.h"
+#include "nd-resolution.h"
 #include "ap/ap-session.h"
 #include "ap/ap-media-factory.h"
 
@@ -51,6 +52,11 @@ struct _NdApSink
   ApMediaFactory *factory;
   ApSession      *session;
   GMutex          session_lock; /* guards @session against the streaming threads */
+
+  /* The receiver's display, from GET /info (0 = not known) */
+  guint   display_width;
+  guint   display_height;
+  gdouble display_fps;
 
   /* Verify -> pair-setup fallback state. When a reconnect with a stored identity
    * is rejected (the receiver no longer holds our controller record), the stale
@@ -461,6 +467,28 @@ nd_ap_sink_sink_to_uri (NdSink *sink)
 * NdSink interface implementation
 ******************************************************************/
 
+/* Drive the encoder and the mirror header from the request and the receiver's
+ * display under the shared policy: a manual override wins, Automatic follows
+ * the receiver capped at 1080p. */
+static void
+apply_resolution (NdApSink *self)
+{
+  guint eff_w = 0, eff_h = 0;
+  gdouble eff_fps = 0.0;
+
+  nd_resolution_compute_effective (self->display_width, self->display_height, self->display_fps,
+                                   self->requested_width, self->requested_height,
+                                   self->requested_framerate,
+                                   &eff_w, &eff_h, &eff_fps);
+
+  g_debug ("NdApSink: effective resolution %ux%u@%.2f", eff_w, eff_h, eff_fps);
+
+  if (self->factory)
+    ap_media_factory_set_resolution (self->factory, eff_w, eff_h, eff_fps);
+  if (self->session)
+    ap_session_set_resolution (self->session, (guint16) eff_w, (guint16) eff_h);
+}
+
 static gboolean
 nd_ap_sink_set_resolution (NdSink *sink,
                            guint   width,
@@ -474,13 +502,25 @@ nd_ap_sink_set_resolution (NdSink *sink,
   self->requested_width = width;
   self->requested_height = height;
   self->requested_framerate = framerate;
-
-  if (self->factory)
-    ap_media_factory_set_resolution (self->factory, width, height, framerate);
-  if (self->session)
-    ap_session_set_resolution (self->session, (guint16) width, (guint16) height);
+  apply_resolution (self);
 
   return TRUE;
+}
+
+/* The session learned the receiver's display size from GET /info (before
+ * pairing). Only ever narrows Automatic below 1080p on a sub-1080p receiver; a
+ * >=1080p panel resolves to the same 1920x1080 as an unknown one. */
+static void
+ap_session_display_cb (gpointer user_data, guint width, guint height, gdouble fps)
+{
+  NdApSink *self = ND_AP_SINK (user_data);
+
+  g_debug ("NdApSink: receiver display %ux%u", width, height);
+
+  self->display_width = width;
+  self->display_height = height;
+  self->display_fps = fps;
+  apply_resolution (self);
 }
 
 /* The stored controller identity lets us reconnect to a known receiver without
@@ -902,9 +942,8 @@ ap_pairing_retry_cb (gpointer user_data)
                             session_ready_cb, session_error_cb,
                             session_pin_cb, session_paired_cb, self);
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
-  if (self->requested_width > 0 && self->requested_height > 0)
-    ap_session_set_resolution (self->session, (guint16) self->requested_width,
-                               (guint16) self->requested_height);
+  ap_session_set_display_cb (self->session, ap_session_display_cb, self);
+  apply_resolution (self);
 
   ap_session_start (self->session);
 
@@ -925,9 +964,11 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
   /* H.264 encode pipeline; its desktop source comes from the app via create-source. */
   self->factory = ap_media_factory_new ();
 
-  if (self->requested_width > 0 && self->requested_height > 0)
-    ap_media_factory_set_resolution (self->factory, self->requested_width,
-                                     self->requested_height, self->requested_framerate);
+  /* GET /info reports the display afresh. */
+  self->display_width = 0;
+  self->display_height = 0;
+  self->display_fps = 0.0;
+  apply_resolution (self);
 
   have_codecs = ap_media_factory_lookup_encoders (self->factory, &missing_video, &missing_audio);
 
@@ -965,9 +1006,8 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
                             session_ready_cb, session_error_cb,
                             session_pin_cb, session_paired_cb, self);
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
-  if (self->requested_width > 0 && self->requested_height > 0)
-    ap_session_set_resolution (self->session, (guint16) self->requested_width,
-                               (guint16) self->requested_height);
+  ap_session_set_display_cb (self->session, ap_session_display_cb, self);
+  apply_resolution (self);
 
   self->used_stored_identity = FALSE;
   self->state = ND_SINK_STATE_WAIT_SOCKET;

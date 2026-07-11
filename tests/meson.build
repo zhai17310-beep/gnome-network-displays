@@ -98,3 +98,11 @@ test_nd_display_store = executable(
   include_directories: include_directories('../src'),
 )
 test('nd-display-store', test_nd_display_store)
+
+test_nd_resolution = executable(
+  'test-nd-resolution',
+  'test-nd-resolution.c', '../src/nd-resolution.c',
+  dependencies: [glib_dep],
+  include_directories: include_directories('../src'),
+)
+test('nd-resolution', test_nd_resolution)

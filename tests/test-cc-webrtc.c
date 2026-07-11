@@ -344,11 +344,111 @@ test_stream_init_random (void)
   g_assert_cmpuint (audio.ssrc, <=, 50000);
 }
 
+/* A widened video stream must advertise EXACTLY one resolution (matching the
+ * send), the overridden framerate and the tiered bitrate — advertise-what-you-
+ * send. Reads the stream at @element and leaves the reader at the array level. */
+static void
+assert_widened_video_stream (JsonReader *reader, gint element,
+                             gint width, gint height,
+                             const gchar *max_frame_rate, gint max_bit_rate)
+{
+  g_assert_true (json_reader_read_element (reader, element));
+
+  g_assert_true (json_reader_read_member (reader, "type"));
+  g_assert_cmpstr (json_reader_get_string_value (reader), ==, "video_source");
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "maxFrameRate"));
+  g_assert_cmpstr (json_reader_get_string_value (reader), ==, max_frame_rate);
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "maxBitRate"));
+  g_assert_cmpint (json_reader_get_int_value (reader), ==, max_bit_rate);
+  json_reader_end_member (reader);
+
+  g_assert_true (json_reader_read_member (reader, "resolutions"));
+  g_assert_true (json_reader_is_array (reader));
+  g_assert_cmpint (json_reader_count_elements (reader), ==, 1);
+  g_assert_true (json_reader_read_element (reader, 0));
+  g_assert_true (json_reader_read_member (reader, "width"));
+  g_assert_cmpint (json_reader_get_int_value (reader), ==, width);
+  json_reader_end_member (reader);
+  g_assert_true (json_reader_read_member (reader, "height"));
+  g_assert_cmpint (json_reader_get_int_value (reader), ==, height);
+  json_reader_end_member (reader);
+  json_reader_end_element (reader);
+  json_reader_end_member (reader);   /* resolutions */
+
+  json_reader_end_element (reader);   /* stream */
+}
+
+/* A manual >1080p (or >30 fps) override must widen BOTH video nodes in lockstep:
+ * a single advertised resolution matching the send, the overridden framerate,
+ * and the 4K bitrate tier. The receiver may pick either codec, so both must
+ * carry the same envelope. */
+static void
+test_build_offer_widened (void)
+{
+  CcWebrtcStream h264 = { 0 };
+  CcWebrtcStream vp8 = { 0 };
+  CcWebrtcStream audio = { 0 };
+
+  h264.index = 0;
+  h264.is_video = TRUE;
+  h264.codec_name = "h264";
+  h264.rtp_payload_type = 101;
+  h264.rtp_timebase = 90000;
+  h264.ssrc = 70000;
+  h264.adv_width = 3840;
+  h264.adv_height = 2160;
+  h264.adv_framerate = 60;
+  h264.adv_max_bitrate = 20000000;
+
+  vp8.index = 1;
+  vp8.is_video = TRUE;
+  vp8.codec_name = "vp8";
+  vp8.rtp_payload_type = 100;
+  vp8.rtp_timebase = 90000;
+  vp8.ssrc = 60000;
+  vp8.adv_width = 3840;
+  vp8.adv_height = 2160;
+  vp8.adv_framerate = 60;
+  vp8.adv_max_bitrate = 20000000;
+
+  audio.index = 2;
+  audio.is_video = FALSE;
+  audio.codec_name = "opus";
+  audio.rtp_payload_type = 96;
+  audio.rtp_timebase = 48000;
+  audio.ssrc = 12345;
+
+  g_autofree gchar *json = cc_webrtc_build_offer (&h264, &vp8, &audio, 9);
+  g_assert_nonnull (json);
+
+  g_autoptr(JsonParser) parser = json_parser_new ();
+  g_assert_true (json_parser_load_from_data (parser, json, -1, NULL));
+
+  g_autoptr(JsonReader) reader = json_reader_new (json_parser_get_root (parser));
+
+  g_assert_true (json_reader_read_member (reader, "offer"));
+  g_assert_true (json_reader_read_member (reader, "supportedStreams"));
+  g_assert_true (json_reader_is_array (reader));
+  g_assert_cmpint (json_reader_count_elements (reader), ==, 3);
+
+  /* Both video streams (0 = h264, 1 = vp8) carry the identical 4K@60 envelope. */
+  assert_widened_video_stream (reader, 0, 3840, 2160, "60/1", 20000000);
+  assert_widened_video_stream (reader, 1, 3840, 2160, "60/1", 20000000);
+
+  json_reader_end_member (reader);   /* supportedStreams */
+  json_reader_end_member (reader);   /* offer */
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/cc/webrtc/build-offer", test_build_offer);
+  g_test_add_func ("/cc/webrtc/build-offer-widened", test_build_offer_widened);
   g_test_add_func ("/cc/webrtc/parse-answer-ok", test_parse_answer_ok);
   g_test_add_func ("/cc/webrtc/parse-answer-display", test_parse_answer_display);
   g_test_add_func ("/cc/webrtc/parse-answer-no-display", test_parse_answer_no_display);

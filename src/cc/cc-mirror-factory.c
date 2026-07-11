@@ -21,6 +21,7 @@
 #include "cc-cast-rtcp.h"
 #include "cc-cast-rtp.h"
 #include "cc-common.h"
+#include "cc-webrtc.h"
 #include "../nd-media-encoders.h"
 
 #include <gio/gio.h>
@@ -180,12 +181,30 @@ struct _CcMirrorFactory
    * the manual override from set_resolution (0 = automatic). Together they pick
    * the raw-video capsfilter's send resolution (default 1080p, clamped to the
    * display). See cc_mirror_factory_send_resolution. */
-  guint    display_width;
-  guint    display_height;
-  gdouble  display_framerate;
-  guint    requested_width;
-  guint    requested_height;
-  gdouble  requested_framerate;
+  guint   display_width;
+  guint   display_height;
+  gdouble display_framerate;
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_framerate;
+
+  /* The manual override snapshotted at OFFER-build time and used for this
+   * session's send, so a set_resolution change between the OFFER and the ANSWER
+   * cannot make the send diverge from what the OFFER advertised (which would
+   * drop the session). A later change applies on the next connect, matching the
+   * deferred-while-streaming rule. Set by cc_mirror_factory_get_offer_envelope,
+   * cleared by cc_mirror_factory_stop. */
+  gboolean session_frozen;
+  guint    frozen_req_width;
+  guint    frozen_req_height;
+  gdouble  frozen_req_framerate;
+
+  /* A single-mode OFFER pins the send to that mode: the receiver's display,
+   * learned only from the ANSWER, must not change it. */
+  gboolean frozen_single_mode;
+  guint    frozen_send_width;
+  guint    frozen_send_height;
+  gint     frozen_send_framerate;
 
   gboolean running;
 };
@@ -1238,8 +1257,8 @@ cc_mirror_make_element (const gchar *factory_name, const gchar *name)
  * default is 1080p clamped to the receiver's advertised display: a display >=
  * 1080 tall gets 1920x1080, a smaller one its own dimensions, and an ANSWER
  * without a display gets 1080p. The framerate is the requested one, else 30.
- * The result is always clamped to the OFFER's advertised envelope
- * (<= 1920x1080, <= 30 fps) so we never send what the receiver did not agree to. */
+ * Once a single-mode OFFER (above 1080p@30) went out, the send is pinned to
+ * that mode, so we never send what the receiver did not agree to. */
 static void
 cc_mirror_factory_send_resolution (CcMirrorFactory *self,
                                    guint           *out_width,
@@ -1247,11 +1266,24 @@ cc_mirror_factory_send_resolution (CcMirrorFactory *self,
                                    gint            *out_framerate)
 {
   guint width, height;
+  /* Use the manual override frozen at OFFER time for this session, so the send
+  * matches what the OFFER advertised even if set_resolution ran in between. */
+  guint req_width = self->session_frozen ? self->frozen_req_width : self->requested_width;
+  guint req_height = self->session_frozen ? self->frozen_req_height : self->requested_height;
+  gdouble req_framerate = self->session_frozen ? self->frozen_req_framerate : self->requested_framerate;
 
-  if (self->requested_width > 0 && self->requested_height > 0)
+  if (self->session_frozen && self->frozen_single_mode)
     {
-      width = self->requested_width;
-      height = self->requested_height;
+      *out_width = self->frozen_send_width;
+      *out_height = self->frozen_send_height;
+      *out_framerate = self->frozen_send_framerate;
+      return;
+    }
+
+  if (req_width > 0 && req_height > 0)
+    {
+      width = req_width;
+      height = req_height;
     }
   else if (self->display_width > 0 && self->display_height > 0)
     {
@@ -1272,16 +1304,15 @@ cc_mirror_factory_send_resolution (CcMirrorFactory *self,
       height = 1080;
     }
 
-  *out_framerate = self->requested_framerate > 0.0 ?
-                   (gint) (self->requested_framerate + 0.5) : 30;
+  *out_framerate = req_framerate > 0.0 ?
+                   (gint) (req_framerate + 0.5) : 30;
 
-  /* Clamp to the OFFER's advertised envelope (1080p/30). The OFFER must match
-   * what we send or the receiver drops the session, so a manual >1080p override
-   * needs the OFFER widened in lockstep (a later advertise-what-you-send
-   * change); until then, cap the send here. */
-  *out_width = MIN (width, 1920);
-  *out_height = MIN (height, 1080);
-  *out_framerate = MIN (*out_framerate, 30);
+  /* No clamp: the OFFER advertises exactly this (advertise-what-you-send, via
+   * cc_mirror_factory_get_offer_envelope), so a manual override streams at its
+   * real resolution and framerate. Automatic and the default already resolve to
+   * <=1080p at 30 fps, so only a manual override goes higher. */
+  *out_width = width;
+  *out_height = height;
 }
 
 /* Target bitrate scaled to the send resolution (the OFFER's maxBitRate is the
@@ -1296,6 +1327,52 @@ cc_mirror_video_bitrate_for (guint height)
   if (height >= 720)
     return 4000000;
   return 2500000;
+}
+
+/* The resolution, framerate and bitrate the OFFER must advertise so it matches
+ * what we will actually send (advertise-what-you-send). At OFFER-build time the
+ * ANSWER's display.dimensions is not yet known, so this yields the manual
+ * override when set, else the 1080p default; the send side (send_resolution)
+ * resolves to the same value once the display is known, and to the manual
+ * override identically. Any out pointer may be NULL. */
+void
+cc_mirror_factory_get_offer_envelope (CcMirrorFactory *self,
+                                      guint           *out_width,
+                                      guint           *out_height,
+                                      guint           *out_framerate,
+                                      gint            *out_max_bitrate)
+{
+  guint w = 0, h = 0;
+  gint fps = 0;
+
+  g_return_if_fail (CC_IS_MIRROR_FACTORY (self));
+
+  /* Snapshot the manual override now, at OFFER-build time, and pin the send to
+   * it for the rest of this session so the two cannot diverge. */
+  self->frozen_req_width = self->requested_width;
+  self->frozen_req_height = self->requested_height;
+  self->frozen_req_framerate = self->requested_framerate;
+  self->session_frozen = TRUE;
+  self->frozen_single_mode = FALSE;
+
+  cc_mirror_factory_send_resolution (self, &w, &h, &fps);
+
+  if (cc_webrtc_offer_is_single_mode (w, h, (guint) fps))
+    {
+      self->frozen_single_mode = TRUE;
+      self->frozen_send_width = w;
+      self->frozen_send_height = h;
+      self->frozen_send_framerate = fps;
+    }
+
+  if (out_width != NULL)
+    *out_width = w;
+  if (out_height != NULL)
+    *out_height = h;
+  if (out_framerate != NULL)
+    *out_framerate = (guint) fps;
+  if (out_max_bitrate != NULL)
+    *out_max_bitrate = cc_mirror_video_bitrate_for (h);
 }
 
 /* Build the H.264 encoder, hardware-first (vah264enc -> vaapih264enc ->
@@ -1395,6 +1472,9 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
   gboolean success = TRUE;
 
   cc_mirror_factory_send_resolution (self, &send_width, &send_height, &send_framerate);
+  g_message ("CcMirrorFactory: sending video %ux%u@%d (bitrate %d)",
+             send_width, send_height, send_framerate,
+             cc_mirror_video_bitrate_for (send_height));
   /* ~1 s GOP (as the CC media factory's H.264 path does); RTCP PLI forces extra
    * key frames on decode errors. */
   gop = send_framerate > 0 ? send_framerate : 30;
@@ -1934,6 +2014,11 @@ cc_mirror_factory_stop (CcMirrorFactory *self)
   g_return_if_fail (CC_IS_MIRROR_FACTORY (self));
 
   self->running = FALSE;
+
+  /* Drop the OFFER-time send snapshot: the next connect re-freezes from the
+   * then-current override (so a resolution change made now takes effect then). */
+  self->session_frozen = FALSE;
+  self->frozen_single_mode = FALSE;
 
   /* RTCP first: the Sender-Report timer and the feedback watch reference the
    * socket (and the PLI path pokes the video encoder), so they must be gone

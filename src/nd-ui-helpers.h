@@ -14,17 +14,38 @@ G_BEGIN_DECLS
  * client UIs, so the two frontends cannot drift apart.
  */
 
+/* Where a resolution choice sits in the per-display menu: the single
+ * "Automatic" entry, the short list of common resolutions, or the rest. */
+typedef enum {
+  ND_RESOLUTION_GROUP_AUTOMATIC,
+  ND_RESOLUTION_GROUP_COMMON,
+  ND_RESOLUTION_GROUP_MORE,
+} NdResolutionGroup;
+
 typedef struct
 {
-  guint       width;      /* 0 = automatic */
-  guint       height;
-  gdouble     frequency;
-  const char *label;
+  guint             width;      /* 0 = automatic */
+  guint             height;
+  gdouble           frequency;
+  const char       *label;
+  NdResolutionGroup group;
 } NdResolutionOption;
 
 const gchar * nd_pretty_state_name (NdSinkState state);
 const gchar * nd_pretty_protocol_name (NdSinkProtocol protocol);
 const NdResolutionOption * nd_resolution_options_get (gsize *n_options);
+
+/*
+ * Build the per-display resolution chooser menu model: an "Automatic" entry in
+ * its own section, a short section of common resolutions, and a "More
+ * Resolutions" submenu holding the rest. @uuid is the "win.set-resolution"
+ * action target key; the option matching @width/@height/@frequency
+ * (0/0/0 = automatic) is marked as selected. Transfer full.
+ */
+GMenu * nd_resolution_menu_new (const gchar *uuid,
+                                guint        width,
+                                guint        height,
+                                gdouble      frequency);
 
 /* Human-readable comma-separated list of the protocols a display is reachable by
  * (e.g. "Chromecast, AirPlay protocol"), or NULL when empty. Newly allocated. */

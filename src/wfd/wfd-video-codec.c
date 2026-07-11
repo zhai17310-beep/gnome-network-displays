@@ -191,7 +191,14 @@ sup_for_resolution (gint table, const WfdResolution *resolution)
       if (resolutions[i].interlaced != resolution->interlaced)
         continue;
 
-      return 1 << i;
+      /* Unsigned shift: `1 << i` would be undefined at bit 31 (signed overflow)
+       * and bit 32. Bit >= 32 is not representable in the 32-bit WFD support
+       * field at all (only the 33rd VESA entry, 2560x1600@60, is that high), so
+       * report "unsupported" and let the caller fall back rather than emit a
+       * garbage bit. */
+      if (i >= 32)
+        return 0;
+      return (guint32) 1U << i;
     }
 
   return 0;
@@ -484,6 +491,65 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
 }
 
 
+static gboolean
+in_any_table (const WfdResolution *resolution)
+{
+  return sup_for_resolution (RESOLUTION_TABLE_CEA, resolution) ||
+         sup_for_resolution (RESOLUTION_TABLE_VESA, resolution) ||
+         sup_for_resolution (RESOLUTION_TABLE_HH, resolution);
+}
+
+/**
+ * wfd_video_codec_snap_resolution:
+ * @resolution: (inout): the resolution to make representable
+ *
+ * Snap @resolution to a mode the WFD tables can actually express, keeping the
+ * SIZE wherever possible. The frame rate is chosen independently of the size, so
+ * the pair need not be a table mode (1440p at 40 Hz, say) — rather than abandon
+ * the size the user asked for, use the progressive rate the tables list for it
+ * that is nearest to the one asked for (the lower one on a tie).
+ *
+ * This must happen where the resolution is SELECTED, not where the descriptor is
+ * built: the encoder is configured from the selected resolution, so substituting
+ * a mode later would advertise one thing and send another.
+ *
+ * Returns: %FALSE when the size is no WFD mode at all (@resolution is untouched).
+ */
+gboolean
+wfd_video_codec_snap_resolution (WfdResolution *resolution)
+{
+  static const gint rates[] = { 24, 25, 30, 50, 60 };
+  WfdResolution candidate;
+  gint best_rate = 0;
+
+  if (!resolution)
+    return FALSE;
+
+  if (in_any_table (resolution))
+    return TRUE;
+
+  candidate = *resolution;
+  candidate.interlaced = FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS (rates); i++)
+    {
+      candidate.refresh_rate = rates[i];
+      if (in_any_table (&candidate) &&
+          (best_rate == 0 ||
+           ABS (rates[i] - resolution->refresh_rate) < ABS (best_rate - resolution->refresh_rate)))
+        best_rate = rates[i];
+    }
+  if (best_rate == 0)
+    return FALSE;
+
+  g_debug ("WfdVideoCodec: %dx%d@%d%s is no WFD mode; using %dx%d@%d instead.",
+           resolution->width, resolution->height, resolution->refresh_rate,
+           resolution->interlaced ? "i" : "p",
+           resolution->width, resolution->height, best_rate);
+  resolution->refresh_rate = best_rate;
+  resolution->interlaced = FALSE;
+  return TRUE;
+}
+
 /**
  * wfd_video_codec_get_descriptor_for_resolution:
  * @self: a #WfdVideoCodec
@@ -497,14 +563,45 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
 gchar *
 wfd_video_codec_get_descriptor_for_resolution (WfdVideoCodec *self, const WfdResolution *resolution)
 {
-  guint16 cae_sup, vesa_sup, hh_sup;
+  guint32 cae_sup, vesa_sup, hh_sup;
   guint32 slice_enc_params;
   guint8 frame_rate_ctrl_sup;
 
-  /* Need to find the resolution in one of the tables. */
+  /* Need to find the resolution in one of the tables. The support bitmaps are
+   * 32-bit on the wire (%08X): 4K CEA modes sit at bit 17+ and 1440p at VESA
+   * bit 30, so a narrower type would truncate them to zero and emit an empty
+   * (and thus rejected) descriptor. */
   cae_sup = sup_for_resolution (RESOLUTION_TABLE_CEA, resolution);
   hh_sup = sup_for_resolution (RESOLUTION_TABLE_HH, resolution);
   vesa_sup = sup_for_resolution (RESOLUTION_TABLE_VESA, resolution);
+
+  if (cae_sup == 0 && vesa_sup == 0 && hh_sup == 0)
+    {
+      /* A safety net only: the resolution is snapped to a table mode when it is
+       * SELECTED (wfd_video_codec_snap_resolution), so reaching here means the
+       * size itself is no WFD mode. Keep the size at a listed rate if it has
+       * one, else fall back to 1080p30 — anything beats an all-zero descriptor,
+       * which the sink rejects and which kills the session. */
+      WfdResolution snapped = *resolution;
+
+      if (!wfd_video_codec_snap_resolution (&snapped))
+        {
+          g_warning ("WfdVideoCodec: %dx%d@%d matches no CEA/VESA/HH mode; "
+                     "falling back to 1080p30.",
+                     resolution->width, resolution->height, resolution->refresh_rate);
+          snapped = (WfdResolution){ 1920, 1080, 30, FALSE };
+        }
+      else
+        {
+          g_warning ("WfdVideoCodec: %dx%d@%d matches no CEA/VESA/HH mode; "
+                     "advertising it at %d Hz.",
+                     resolution->width, resolution->height, resolution->refresh_rate,
+                     snapped.refresh_rate);
+        }
+      cae_sup = sup_for_resolution (RESOLUTION_TABLE_CEA, &snapped);
+      vesa_sup = sup_for_resolution (RESOLUTION_TABLE_VESA, &snapped);
+      hh_sup = sup_for_resolution (RESOLUTION_TABLE_HH, &snapped);
+    }
 
   /* Set dynamic frame rate flag? */
   frame_rate_ctrl_sup = self->frame_skipping_allowed & 0x01;

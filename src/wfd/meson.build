@@ -39,3 +39,12 @@ qos_segment_test = executable(
   build_by_default: false,
 )
 test('wfd-qos-segment', qos_segment_test)
+
+video_codec_test = executable(
+  'test-wfd-video-codec',
+  '../../tests/test-wfd-video-codec.c',
+  dependencies: wfd_server_deps,
+  link_with: wfd_server,
+  build_by_default: false,
+)
+test('wfd-video-codec', video_codec_test)

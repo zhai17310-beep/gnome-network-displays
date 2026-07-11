@@ -1197,31 +1197,8 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
   if (!uuid)
     return;
 
-  gsize n_options = 0;
-  const NdResolutionOption *resolution_options = nd_resolution_options_get (&n_options);
-
-  GMenu *res_menu = g_menu_new ();
-  for (gsize i = 0; i < n_options; i++)
-    {
-      gboolean is_selected = (entry->width == resolution_options[i].width &&
-                              entry->height == resolution_options[i].height &&
-                              (int) entry->frequency == (int) resolution_options[i].frequency);
-
-      g_autofree gchar *label = NULL;
-      if (is_selected)
-        label = g_strdup_printf ("%s ✓", resolution_options[i].label);
-      else
-        label = g_strdup (resolution_options[i].label);
-
-      GVariant *target = g_variant_new ("(suud)",
-                                        uuid,
-                                        resolution_options[i].width,
-                                        resolution_options[i].height,
-                                        resolution_options[i].frequency);
-      g_autoptr(GMenuItem) item = g_menu_item_new (label, NULL);
-      g_menu_item_set_action_and_target_value (item, "win.set-resolution", target);
-      g_menu_append_item (res_menu, item);
-    }
+  GMenu *res_menu = nd_resolution_menu_new (uuid, entry->width, entry->height,
+                                            entry->frequency);
   gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
   g_object_unref (res_menu);
 
@@ -1310,28 +1287,9 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
       gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), show);
     }
 
-  /* Make popover scrollable */
-  GtkPopover *popover = gtk_menu_button_get_popover (entry->resolution_button);
-  if (popover)
-    {
-      GtkWidget *child = gtk_popover_get_child (popover);
-      if (child && !GTK_IS_SCROLLED_WINDOW (child))
-        {
-          g_object_ref (child);
-          gtk_popover_set_child (popover, NULL);
-
-          GtkWidget *scrolled = gtk_scrolled_window_new ();
-          gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scrolled),
-                                          GTK_POLICY_NEVER,
-                                          GTK_POLICY_AUTOMATIC);
-          gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scrolled), 400);
-          gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scrolled), TRUE);
-          gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scrolled), child);
-          g_object_unref (child);
-
-          gtk_popover_set_child (popover, scrolled);
-        }
-    }
+  /* The resolution popover no longer needs a hand-rolled scroll wrapper: the
+   * top level is short and GtkPopoverMenu scrolls its long "More Resolutions"
+   * submenu in its own internal scrolled window. */
 }
 
 /* ------------------------------------------------------------

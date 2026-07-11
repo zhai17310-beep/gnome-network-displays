@@ -10,6 +10,7 @@ gnome_nd_common_sources = [
   'nd-provider.c',
   'nd-provider-deferred-removal.c',
   'nd-media-encoders.c',
+  'nd-resolution.c',
   'nd-ui-helpers.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
@@ -224,7 +225,7 @@ test('client-event', client_event_test)
 
 mice_client_event_test = executable('test-mice-client-event',
   '../tests/test-mice-client-event.c', 'nd-sink.c', 'nd-client-event.c',
-  'nd-media-encoders.c',
+  'nd-media-encoders.c', 'nd-resolution.c',
   enum_sources,
   include_directories: include_directories('.'),
   dependencies: gnome_nd_common_deps,
@@ -235,7 +236,7 @@ test('mice-client-event', mice_client_event_test)
 
 p2p_client_event_test = executable('test-p2p-client-event',
   '../tests/test-p2p-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-firewalld.c',
-  'nd-media-encoders.c',
+  'nd-media-encoders.c', 'nd-resolution.c',
   enum_sources,
   include_directories: include_directories('.'),
   dependencies: gnome_nd_common_deps,

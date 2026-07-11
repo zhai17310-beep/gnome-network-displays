@@ -45,6 +45,13 @@ WfdVideoCodec     *wfd_video_codec_copy (WfdVideoCodec *self);
 WfdVideoCodec     *wfd_video_codec_ref (WfdVideoCodec *self);
 void               wfd_video_codec_unref (WfdVideoCodec *self);
 
+/* Snap @resolution to a mode the WFD tables can express, keeping the size and
+ * using its listed progressive rate nearest the requested one when that rate
+ * is not one for that size. FALSE when the size is no WFD mode at all. Call this where the resolution is
+ * SELECTED — the encoder follows the selection, so a later substitution would
+ * advertise a different mode than it sends. */
+gboolean           wfd_video_codec_snap_resolution (WfdResolution *resolution);
+
 WfdVideoCodec     *wfd_video_codec_new_from_desc (gint         native,
                                                   const gchar *descr);
 

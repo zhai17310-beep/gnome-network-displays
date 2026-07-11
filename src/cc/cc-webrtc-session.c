@@ -175,6 +175,32 @@ cc_webrtc_send_offer (CcCtrl *ctrl, const gchar *transport_id)
       return FALSE;
     }
 
+  /* Advertise exactly what the mirror factory will send (advertise-what-you-send):
+   * the manual override if set, else the 1080p default. Both video streams share
+   * the envelope — the receiver may pick either codec. Zero (no factory yet)
+   * leaves the default envelope in cc_webrtc_build_stream_node. */
+  {
+    guint aw = 0, ah = 0, afps = 0;
+    gint abr = 0;
+
+    if (ctrl->mirror_factory != NULL)
+      cc_mirror_factory_get_offer_envelope (ctrl->mirror_factory, &aw, &ah, &afps, &abr);
+
+    webrtc->vp8_video.adv_width = aw;
+    webrtc->vp8_video.adv_height = ah;
+    webrtc->vp8_video.adv_framerate = afps;
+    webrtc->vp8_video.adv_max_bitrate = abr;
+
+    webrtc->h264_video.adv_width = aw;
+    webrtc->h264_video.adv_height = ah;
+    webrtc->h264_video.adv_framerate = afps;
+    webrtc->h264_video.adv_max_bitrate = abr;
+
+    g_debug ("CcWebrtc: OFFER video envelope %ux%u@%u %d bps (%s)",
+             aw, ah, afps, abr,
+             (aw > 1920 || ah > 1080 || afps > 30) ? "widened" : "default");
+  }
+
   seq = ++webrtc->seq_num_counter;
   webrtc->pending_seq_num = seq;
 

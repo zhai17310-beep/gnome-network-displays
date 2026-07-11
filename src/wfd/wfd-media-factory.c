@@ -579,7 +579,17 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_debug ("WfdMediaFactory: Using MS-WFDPE max bitrate: %u kbit/s", bitrate_kbit);
     }
   else
-    bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
+    {
+      guint fallback_cap_kbit = 512 * 8;
+
+      /* Above 1080p (1440p/4K) a Full-HD-sized cap starves the picture; give
+       * the higher modes proportionally more headroom. Still bounded by the
+       * codec's level-derived maximum above. */
+      if (resolution->width > 1920 || resolution->height > 1080)
+        fallback_cap_kbit = 30 * 1000;
+
+      bitrate_kbit = MIN (bitrate_kbit, fallback_cap_kbit);
+    }
 
   if (resolution->interlaced)
     g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");

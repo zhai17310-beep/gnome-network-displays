@@ -136,15 +136,14 @@ put_header (ApMirrorTransport *self, guint8 hdr[128], guint32 payload_size, guin
       hdr[6] = 0x16;
       hdr[7] = 0x01;
       /* Real iPhone layout (from a pcap): [16,20]/[40,44]/[56,60] = content
-       * width/height, but [48,52] = the (x,y) PLACEMENT OFFSET that centers the
-       * content in the 1920x1080 mirror canvas (iPhone sends 711,0 for its
-       * 498x1080 portrait content = (1920-498)/2). Writing w/h here places the
-       * video off-canvas -> black. Center our content instead. */
-      float ox = (1920.0f - w) / 2.0f, oy = (1080.0f - h) / 2.0f;
-      if (ox < 0.0f)
-        ox = 0.0f;
-      if (oy < 0.0f)
-        oy = 0.0f;
+       * width/height, and [48,52] = the (x,y) PLACEMENT OFFSET of the content
+       * within the mirror canvas. An iPhone centers portrait content in its
+       * landscape screen (711,0 for 498x1080 content in a 1920x1080 canvas).
+       * GND streams the whole desktop full-frame, so the content fills its own
+       * canvas and the offset is the origin at every resolution — 720p, 1080p
+       * or 4K. (The former 1920x1080-based centering gave 0,0 at 1080p and 4K
+       * but misplaced sub-1080p content.) */
+      float ox = 0.0f, oy = 0.0f;
       put_f32le (hdr + 16, w);
       put_f32le (hdr + 20, h);
       put_f32le (hdr + 40, w);

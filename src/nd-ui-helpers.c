@@ -99,78 +99,87 @@ nd_pretty_state_name (NdSinkState state)
 }
 
 /* All WFD CEA, VESA and HH modes; width 0 means "let the sink decide".
- * Interlaced modes are left out: the menu action carries only (width,
- * height, frequency), so each would select and mark its progressive twin.
- */
+ *
+ * The single automatic entry and a short list of the most common resolutions
+ * (with friendly labels) lead; the remaining CEA/VESA/HH modes (technical
+ * labels) follow in the ND_RESOLUTION_GROUP_MORE tail. nd_resolution_menu_new()
+ * lays these three groups out as a section, a section and a submenu. The four
+ * 60 Hz progressive modes promoted into the common list are deliberately absent
+ * from the tail so they are not offered twice. Interlaced variants that share a
+ * progressive twin are likewise omitted: the win.set-resolution target carries
+ * only (width, height, frequency), so an "(i)" entry resolves to the same action
+ * and would double-mark the current selection. */
 static const NdResolutionOption resolution_options[] = {
-  {    0,    0,  0.0, N_("Auto") },
-  { 3840, 2160, 60.0, "3840 × 2160 @ 60Hz" },
-  { 3840, 2160, 50.0, "3840 × 2160 @ 50Hz" },
-  { 3840, 2160, 30.0, "3840 × 2160 @ 30Hz" },
-  { 3840, 2160, 25.0, "3840 × 2160 @ 25Hz" },
-  { 3840, 2160, 24.0, "3840 × 2160 @ 24Hz" },
-  { 4096, 2160, 60.0, "4096 × 2160 @ 60Hz" },
-  { 4096, 2160, 50.0, "4096 × 2160 @ 50Hz" },
-  { 4096, 2160, 30.0, "4096 × 2160 @ 30Hz" },
-  { 4096, 2160, 25.0, "4096 × 2160 @ 25Hz" },
-  { 4096, 2160, 24.0, "4096 × 2160 @ 24Hz" },
-  { 1920, 1080, 60.0, "1920 × 1080 @ 60Hz" },
-  { 1920, 1080, 50.0, "1920 × 1080 @ 50Hz" },
-  { 1920, 1080, 30.0, "1920 × 1080 @ 30Hz" },
-  { 1920, 1080, 25.0, "1920 × 1080 @ 25Hz" },
-  { 1920, 1080, 24.0, "1920 × 1080 @ 24Hz" },
-  { 1280,  720, 60.0, "1280 × 720 @ 60Hz" },
-  { 1280,  720, 50.0, "1280 × 720 @ 50Hz" },
-  { 1280,  720, 30.0, "1280 × 720 @ 30Hz" },
-  { 1280,  720, 25.0, "1280 × 720 @ 25Hz" },
-  { 1280,  720, 24.0, "1280 × 720 @ 24Hz" },
-  {  720,  576, 50.0, "720 × 576 @ 50Hz" },
-  {  720,  480, 60.0, "720 × 480 @ 60Hz" },
-  {  640,  480, 60.0, "640 × 480 @ 60Hz" },
-  { 2560, 1600, 60.0, "2560 × 1600 @ 60Hz" },
-  { 2560, 1600, 30.0, "2560 × 1600 @ 30Hz" },
-  { 2560, 1440, 60.0, "2560 × 1440 @ 60Hz" },
-  { 2560, 1440, 30.0, "2560 × 1440 @ 30Hz" },
-  { 1920, 1200, 30.0, "1920 × 1200 @ 30Hz" },
-  { 1680, 1050, 60.0, "1680 × 1050 @ 60Hz" },
-  { 1680, 1050, 30.0, "1680 × 1050 @ 30Hz" },
-  { 1680, 1024, 30.0, "1680 × 1024 @ 30Hz" },
-  { 1600, 1200, 60.0, "1600 × 1200 @ 60Hz" },
-  { 1600, 1200, 30.0, "1600 × 1200 @ 30Hz" },
-  { 1600,  900, 60.0, "1600 × 900 @ 60Hz" },
-  { 1600,  900, 30.0, "1600 × 900 @ 30Hz" },
-  { 1440,  900, 60.0, "1440 × 900 @ 60Hz" },
-  { 1440,  900, 30.0, "1440 × 900 @ 30Hz" },
-  { 1400, 1050, 60.0, "1400 × 1050 @ 60Hz" },
-  { 1400, 1050, 30.0, "1400 × 1050 @ 30Hz" },
-  { 1366,  768, 60.0, "1366 × 768 @ 60Hz" },
-  { 1366,  768, 30.0, "1366 × 768 @ 30Hz" },
-  { 1360,  768, 60.0, "1360 × 768 @ 60Hz" },
-  { 1360,  768, 30.0, "1360 × 768 @ 30Hz" },
-  { 1280, 1024, 60.0, "1280 × 1024 @ 60Hz" },
-  { 1280, 1024, 30.0, "1280 × 1024 @ 30Hz" },
-  { 1280,  800, 60.0, "1280 × 800 @ 60Hz" },
-  { 1280,  800, 30.0, "1280 × 800 @ 30Hz" },
-  { 1280,  768, 60.0, "1280 × 768 @ 60Hz" },
-  { 1280,  768, 30.0, "1280 × 768 @ 30Hz" },
-  { 1152,  864, 60.0, "1152 × 864 @ 60Hz" },
-  { 1152,  864, 30.0, "1152 × 864 @ 30Hz" },
-  { 1024,  768, 60.0, "1024 × 768 @ 60Hz" },
-  { 1024,  768, 30.0, "1024 × 768 @ 30Hz" },
-  {  800,  600, 60.0, "800 × 600 @ 60Hz" },
-  {  800,  600, 30.0, "800 × 600 @ 30Hz" },
-  {  960,  540, 60.0, "960 × 540 @ 60Hz" },
-  {  960,  540, 30.0, "960 × 540 @ 30Hz" },
-  {  864,  480, 60.0, "864 × 480 @ 60Hz" },
-  {  864,  480, 30.0, "864 × 480 @ 30Hz" },
-  {  854,  480, 60.0, "854 × 480 @ 60Hz" },
-  {  854,  480, 30.0, "854 × 480 @ 30Hz" },
-  {  848,  480, 60.0, "848 × 480 @ 60Hz" },
-  {  848,  480, 30.0, "848 × 480 @ 30Hz" },
-  {  800,  480, 60.0, "800 × 480 @ 60Hz" },
-  {  800,  480, 30.0, "800 × 480 @ 30Hz" },
-  {  640,  360, 60.0, "640 × 360 @ 60Hz" },
-  {  640,  360, 30.0, "640 × 360 @ 30Hz" },
+  {    0,    0,  0.0, N_("Automatic"),  ND_RESOLUTION_GROUP_AUTOMATIC },
+
+  { 3840, 2160, 60.0, N_("2160p (4K)"), ND_RESOLUTION_GROUP_COMMON },
+  { 2560, 1440, 60.0, N_("1440p"),      ND_RESOLUTION_GROUP_COMMON },
+  { 1920, 1080, 60.0, N_("1080p"),      ND_RESOLUTION_GROUP_COMMON },
+  { 1280,  720, 60.0, N_("720p"),       ND_RESOLUTION_GROUP_COMMON },
+
+  { 3840, 2160, 50.0, "3840 × 2160 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
+  { 3840, 2160, 30.0, "3840 × 2160 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 3840, 2160, 25.0, "3840 × 2160 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
+  { 3840, 2160, 24.0, "3840 × 2160 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 60.0, "4096 × 2160 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 50.0, "4096 × 2160 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 30.0, "4096 × 2160 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 25.0, "4096 × 2160 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 24.0, "4096 × 2160 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1080, 50.0, "1920 × 1080 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1080, 30.0, "1920 × 1080 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1080, 25.0, "1920 × 1080 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1080, 24.0, "1920 × 1080 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  720, 50.0, "1280 × 720 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  720, 30.0, "1280 × 720 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  720, 25.0, "1280 × 720 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  720, 24.0, "1280 × 720 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
+  {  720,  576, 50.0, "720 × 576 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
+  {  720,  480, 60.0, "720 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  640,  480, 60.0, "640 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 2560, 1600, 60.0, "2560 × 1600 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 2560, 1600, 30.0, "2560 × 1600 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 2560, 1440, 30.0, "2560 × 1440 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1200, 30.0, "1920 × 1200 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1680, 1050, 60.0, "1680 × 1050 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1680, 1050, 30.0, "1680 × 1050 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1680, 1024, 30.0, "1680 × 1024 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1600, 1200, 60.0, "1600 × 1200 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1600, 1200, 30.0, "1600 × 1200 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1600,  900, 60.0, "1600 × 900 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1600,  900, 30.0, "1600 × 900 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1440,  900, 60.0, "1440 × 900 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1440,  900, 30.0, "1440 × 900 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1400, 1050, 60.0, "1400 × 1050 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1400, 1050, 30.0, "1400 × 1050 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1366,  768, 60.0, "1366 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1366,  768, 30.0, "1366 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1360,  768, 60.0, "1360 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1360,  768, 30.0, "1360 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280, 1024, 60.0, "1280 × 1024 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280, 1024, 30.0, "1280 × 1024 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  800, 60.0, "1280 × 800 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  800, 30.0, "1280 × 800 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  768, 60.0, "1280 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  768, 30.0, "1280 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1152,  864, 60.0, "1152 × 864 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1152,  864, 30.0, "1152 × 864 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1024,  768, 60.0, "1024 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  { 1024,  768, 30.0, "1024 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  800,  600, 60.0, "800 × 600 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  800,  600, 30.0, "800 × 600 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  960,  540, 60.0, "960 × 540 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  960,  540, 30.0, "960 × 540 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  864,  480, 60.0, "864 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  864,  480, 30.0, "864 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  854,  480, 60.0, "854 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  854,  480, 30.0, "854 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  848,  480, 60.0, "848 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  848,  480, 30.0, "848 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  800,  480, 60.0, "800 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  800,  480, 30.0, "800 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  {  640,  360, 60.0, "640 × 360 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
+  {  640,  360, 30.0, "640 × 360 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
 };
 
 const NdResolutionOption *
@@ -178,6 +187,91 @@ nd_resolution_options_get (gsize *n_options)
 {
   *n_options = G_N_ELEMENTS (resolution_options);
   return resolution_options;
+}
+
+/* Build one resolution item, marking it with a trailing check when it is the
+ * current selection. The label is translated here: the friendly common and
+ * automatic entries are marked with N_() in the table above, while the
+ * technical mode labels pass through gettext() unchanged. */
+static GMenuItem *
+nd_resolution_item_new (const NdResolutionOption *opt,
+                        const gchar              *uuid,
+                        gboolean                  selected)
+{
+  const gchar *base = _(opt->label);
+  g_autofree gchar *label = selected ? g_strdup_printf ("%s ✓", base) :
+                            g_strdup (base);
+  GMenuItem *item = g_menu_item_new (label, NULL);
+
+  g_menu_item_set_action_and_target_value (item, "win.set-resolution",
+                                           g_variant_new ("(suud)", uuid,
+                                                          opt->width,
+                                                          opt->height,
+                                                          opt->frequency));
+  return item;
+}
+
+GMenu *
+nd_resolution_menu_new (const gchar *uuid,
+                        guint        width,
+                        guint        height,
+                        gdouble      frequency)
+{
+  g_autoptr(GMenu) menu = g_menu_new ();
+  g_autoptr(GMenu) common = g_menu_new ();
+  g_autoptr(GMenu) more = g_menu_new ();
+  g_autoptr(GMenuItem) automatic = NULL;
+  gboolean more_selected = FALSE;
+  g_autofree gchar *more_label = NULL;
+  gsize n_options = 0;
+  const NdResolutionOption *options = nd_resolution_options_get (&n_options);
+
+  for (gsize i = 0; i < n_options; i++)
+    {
+      const NdResolutionOption *opt = &options[i];
+      gboolean selected = (width == opt->width &&
+                           height == opt->height &&
+                           (int) frequency == (int) opt->frequency);
+      g_autoptr(GMenuItem) item = nd_resolution_item_new (opt, uuid, selected);
+
+      switch (opt->group)
+        {
+        case ND_RESOLUTION_GROUP_AUTOMATIC:
+          g_set_object (&automatic, item);
+          break;
+
+        case ND_RESOLUTION_GROUP_COMMON:
+          g_menu_append_item (common, item);
+          break;
+
+        case ND_RESOLUTION_GROUP_MORE:
+        default:
+          g_menu_append_item (more, item);
+          more_selected |= selected;
+          break;
+        }
+    }
+
+  /* The "Automatic" entry in its own leading section. */
+  if (automatic != NULL)
+    {
+      g_autoptr(GMenu) automatic_section = g_menu_new ();
+
+      g_menu_append_item (automatic_section, automatic);
+      g_menu_append_section (menu, NULL, G_MENU_MODEL (automatic_section));
+    }
+
+  /* The common resolutions, flat, in their own section. */
+  g_menu_append_section (menu, NULL, G_MENU_MODEL (common));
+
+  /* Everything else behind a submenu; when the current selection lives there,
+   * mark the submenu itself so the choice stays visible from the top level.
+   * (GtkPopoverMenu scrolls tall submenus in its own scrolled window.) */
+  more_label = more_selected ? g_strdup_printf ("%s ✓", _("More Resolutions")) :
+               g_strdup (_("More Resolutions"));
+  g_menu_append_submenu (menu, more_label, G_MENU_MODEL (more));
+
+  return g_steal_pointer (&menu);
 }
 
 /* ------------------------------------------------------------
