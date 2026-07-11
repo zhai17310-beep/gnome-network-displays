@@ -2297,10 +2297,13 @@ gnome_nd_window_dispose (GObject *obj)
 
   g_clear_object (&self->preferences_dialog);
 
-#ifdef HAVE_AVAHI
-  if (self->avahi_client)
-    g_object_run_dispose (G_OBJECT (self->avahi_client));
-#endif
+  /* Do NOT g_object_run_dispose() the shared Avahi client here. dispose() runs
+   * before finalize(), and forcing it would free the underlying AvahiClient
+   * (and its DBus connection) while the providers' service browsers still
+   * reference it — finalize() then frees those browsers and avahi_service_
+   * browser_free() dereferences the dangling client (crash on window close).
+   * finalize() already tears down in the right order: the providers (and their
+   * browsers) first, then the client last. */
 
   G_OBJECT_CLASS (gnome_nd_window_parent_class)->dispose (obj);
 }

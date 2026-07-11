@@ -167,11 +167,11 @@ nd_daemon_finalize (GObject *obj)
 static void
 nd_daemon_dispose (GObject *obj)
 {
-  NdDaemon *self = ND_DAEMON (obj);
-
-  if (self->avahi_client)
-    g_object_run_dispose (G_OBJECT (self->avahi_client));
-
+  /* Do NOT g_object_run_dispose() the shared Avahi client here: dispose() runs
+   * before finalize(), and forcing it frees the underlying AvahiClient while the
+   * providers' service browsers still reference it, crashing when finalize()
+   * later frees those browsers. finalize() tears down in the right order (the
+   * providers first, the client last). */
   G_OBJECT_CLASS (nd_daemon_parent_class)->dispose (obj);
 }
 #endif
