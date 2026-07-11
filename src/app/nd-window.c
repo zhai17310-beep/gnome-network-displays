@@ -121,7 +121,6 @@ struct _NdWindow
   /* Persistent per-display settings (resolution, preferred protocol, WoL MAC) */
   NdDisplayStore *display_store;
   NdConfig       *config;   /* persisted protocol toggles (shared with the daemon) */
-  GstElement     *virtual_srcfilter;   /* borrowed (weak): the virtual-monitor caps filter */
 
   /* Rows shown for saved-but-offline displays (borrowed; owned by the group) */
   GPtrArray *offline_rows;
@@ -557,15 +556,6 @@ sink_create_source_cb (NdWindow *self, NdSink *sink)
       gst_bin_add (bin, filter);
       g_object_set (filter, "caps", caps, NULL);
       g_clear_pointer (&caps, gst_caps_unref);
-
-      /* Keep a weak handle so a live resolution change can renegotiate the
-       * virtual monitor. The weak pointer auto-clears when the source bin (and
-       * thus this filter) is torn down at stream stop. */
-      if (self->virtual_srcfilter)
-        g_object_remove_weak_pointer (G_OBJECT (self->virtual_srcfilter),
-                                      (gpointer *) &self->virtual_srcfilter);
-      self->virtual_srcfilter = filter;
-      g_object_add_weak_pointer (G_OBJECT (filter), (gpointer *) &self->virtual_srcfilter);
 
       gst_element_link_many (src, filter, dst, NULL);
     }
@@ -1099,30 +1089,14 @@ on_resolution_action_activated (GSimpleAction *action,
       nd_display_store_save_resolution (self->display_store, key, width, height, frequency);
   }
 
-  /* If the display is streaming, apply the change live where the sink supports
-   * it, and tell the user it may only take full effect on the next connection. */
+  /* Resolution changes are not applied to a live stream: renegotiating the
+   * capture source (and the encoder) mid-session freezes protocols whose
+   * resolution is fixed at connect time (Cast Streaming negotiates it in the
+   * OFFER/ANSWER). The choice is stored above and takes effect on the next
+   * connection; tell the user so. */
   if (entry->stream_sink)
-    {
-      nd_sink_set_resolution (entry->stream_sink, width, height, frequency);
-
-      /* For a virtual monitor, also renegotiate the capture source so the portal
-       * produces the new size natively rather than the sink re-scaling it. */
-      if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL &&
-          self->virtual_srcfilter && width > 0 && height > 0)
-        {
-          gint fps = frequency > 0.0 ? (gint) (frequency + 0.5) : 30;
-          g_autoptr(GstCaps) vcaps =
-            gst_caps_new_simple ("video/x-raw",
-                                 "max-framerate", GST_TYPE_FRACTION, fps, 1,
-                                 "width", G_TYPE_INT, (gint) width,
-                                 "height", G_TYPE_INT, (gint) height,
-                                 NULL);
-          g_object_set (self->virtual_srcfilter, "caps", vcaps, NULL);
-        }
-
-      nd_window_show_toast (self,
-                            g_strdup (_("Resolution updated; it may take full effect after reconnecting")));
-    }
+    nd_window_show_toast (self,
+                          g_strdup (_("Resolution will apply the next time you connect")));
 
   update_resolution_menu (self, entry);
 }
@@ -2295,12 +2269,6 @@ gnome_nd_window_finalize (GObject *obj)
   /* Drops the dialogs; they close with the window, and their requests find
    * the window gone. */
   g_clear_pointer (&self->pin_prompts, g_hash_table_unref);
-  if (self->virtual_srcfilter)
-    {
-      g_object_remove_weak_pointer (G_OBJECT (self->virtual_srcfilter),
-                                    (gpointer *) &self->virtual_srcfilter);
-      self->virtual_srcfilter = NULL;
-    }
 
   g_clear_object (&self->display_store);
   g_clear_object (&self->config);

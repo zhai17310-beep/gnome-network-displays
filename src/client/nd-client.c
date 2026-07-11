@@ -495,72 +495,6 @@ on_stop_button_clicked (GtkButton *button, gpointer user_data)
 static void update_resolution_menu (NdClient       *self,
                                     NdDisplayEntry *entry);
 
-/* Context for SetStreamResolution async callback */
-typedef struct
-{
-  NdClient *client;
-  gchar    *entry_uuid;
-} SetResolutionContext;
-
-static void
-set_resolution_context_free (gpointer data)
-{
-  SetResolutionContext *ctx = data;
-
-  if (ctx)
-    {
-      g_free (ctx->entry_uuid);
-      g_free (ctx);
-    }
-}
-
-static void
-on_set_resolution_finished (GObject      *source_object,
-                            GAsyncResult *res,
-                            gpointer      user_data)
-{
-  SetResolutionContext *ctx = user_data;
-
-  g_autoptr(GError) error = NULL;
-  gboolean success = FALSE;
-
-  if (!nd_dbus_manager_call_set_stream_resolution_finish (ND_DBUS_MANAGER (source_object),
-                                                          &success,
-                                                          res,
-                                                          &error))
-    {
-      g_warning ("NdClient: SetStreamResolution call failed: %s", error->message);
-      set_resolution_context_free (ctx);
-      return;
-    }
-
-  if (success)
-    g_debug ("NdClient: SetStreamResolution succeeded");
-  else
-    {
-      g_debug ("NdClient: SetStreamResolution returned FALSE - sink refused, resetting to Auto");
-
-      /* Reset the entry's resolution to Auto */
-      if (ctx && ctx->client && ctx->entry_uuid)
-        {
-          NdDisplayEntry *entry = g_hash_table_lookup (ctx->client->displays, ctx->entry_uuid);
-          if (entry)
-            {
-              entry->width = 0;
-              entry->height = 0;
-              entry->frequency = 0.0;
-
-              /* Update the menu to show Auto as selected */
-              update_resolution_menu (ctx->client, entry);
-
-              g_debug ("NdClient: Reset resolution for %s to Auto", ctx->entry_uuid);
-            }
-        }
-    }
-
-  set_resolution_context_free (ctx);
-}
-
 static void
 on_resolution_action_activated (GSimpleAction *action,
                                 GVariant      *parameter,
@@ -603,29 +537,13 @@ on_resolution_action_activated (GSimpleAction *action,
   /* Update the menu to show the new checkmark */
   update_resolution_menu (self, entry);
 
-  /* If currently streaming, also apply via D-Bus */
+  /* Resolution changes are not applied to a live stream: renegotiating
+   * mid-session freezes protocols whose resolution is fixed at connect time
+   * (Cast Streaming negotiates it in the OFFER/ANSWER). The choice is stored
+   * above and takes effect on the next connection. */
   if (entry->stream_unit_name && *entry->stream_unit_name)
-    {
-      g_debug ("NdClient: SetStreamResolution %s → %ux%u@%.0f",
-               entry->stream_unit_name, width, height, frequency);
-
-      /* Create context for callback to reset on failure */
-      SetResolutionContext *ctx = g_new0 (SetResolutionContext, 1);
-      ctx->client = self;
-      ctx->entry_uuid = g_strdup (entry_uuid);
-
-      nd_dbus_manager_call_set_stream_resolution (self->manager,
-                                                  entry->stream_unit_name,
-                                                  width,
-                                                  height,
-                                                  frequency,
-                                                  self->cancellable,
-                                                  on_set_resolution_finished,
-                                                  ctx);
-
-      nd_client_show_toast (self,
-                            g_strdup (_("Resolution updated; it may take full effect after reconnecting")));
-    }
+    nd_client_show_toast (self,
+                          g_strdup (_("Resolution will apply the next time you connect")));
 }
 
 /* ------------------------------------------------------------
