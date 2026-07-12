@@ -114,6 +114,71 @@ test_list_and_remove (Fixture *f, gconstpointer unused)
   g_object_unref (store);
 }
 
+/* The pure corroboration used to decide whether a live device is the same
+ * display as a saved entry. Only STABLE tokens count; IPs are ignored. */
+static void
+test_identity_corroborate (void)
+{
+  const gchar * const ap[]    = { "pkAAAA", "192.168.2.61", NULL };  /* AirPlay protocol pk + IP */
+  const gchar * const ap_ip2[] = { "pkAAAA", "192.168.2.99", NULL };  /* same pk, new IP */
+  const gchar * const other[] = { "pkBBBB", "192.168.2.61", NULL };  /* other device, same IP */
+  const gchar * const cc_ip[] = { "192.168.2.61", NULL };            /* Chromecast: IP only */
+  const gchar * const mac_u[] = { "AA:BB:CC:DD:EE:FF", NULL };
+  const gchar * const mac_l[] = { "aa:bb:cc:dd:ee:ff", NULL };
+  const gchar * const cast_id[] = { "0123456789abcdef0123456789abcdef", NULL };
+  const gchar * const cast_id2[] = { "fedcba9876543210fedcba9876543210", NULL };
+
+  /* Legacy entry (no stored identity) always corroborates -> inherit as before. */
+  g_assert_true (nd_display_store_identity_corroborate (NULL, 0, ap, 2));
+
+  /* Same stable token, different IP -> the same display. */
+  g_assert_true (nd_display_store_identity_corroborate (ap, 2, ap_ip2, 2));
+
+  /* Different stable token, SAME IP -> a different device (IP is ignored). */
+  g_assert_false (nd_display_store_identity_corroborate (ap, 2, other, 2));
+
+  /* Live device advertises no stable token (Chromecast IP-only) -> cannot
+   * disprove identity, so trust. */
+  g_assert_true (nd_display_store_identity_corroborate (ap, 2, cc_ip, 1));
+
+  /* Stored entry has no stable token -> trust. */
+  g_assert_true (nd_display_store_identity_corroborate (cc_ip, 1, other, 2));
+
+  /* Stable-token compare is case-insensitive (MAC casing varies). */
+  g_assert_true (nd_display_store_identity_corroborate (mac_u, 1, mac_l, 1));
+
+  /* Saved over Cast (its id), seen now over Wi-Fi Direct (its MAC): different
+   * kinds of token cannot disprove each other -> trust. */
+  g_assert_true (nd_display_store_identity_corroborate (cast_id, 1, mac_u, 1));
+
+  /* Two Cast ids that differ -> a different device. */
+  g_assert_false (nd_display_store_identity_corroborate (cast_id, 1, cast_id2, 1));
+}
+
+/* save_identity keeps only stable tokens, and merges (never replaces) so a
+ * transient discovery drop cannot erase a remembered identity. */
+static void
+test_save_identity (Fixture *f, gconstpointer unused)
+{
+  NdDisplayStore *store = nd_display_store_new ();
+  NdDisplaySettings got = { 0, };
+  const gchar * const m1[] = { "pkAAAA", "192.168.2.61", NULL };  /* stable + IP */
+  const gchar * const m2[] = { "AA:BB:CC:DD:EE:FF", NULL };       /* a second stable token */
+
+  nd_display_store_save_identity (store, "TV", m1, 2);
+  nd_display_store_save_identity (store, "TV", m2, 1);   /* union with the first */
+  g_object_unref (store);
+
+  store = nd_display_store_new ();
+  g_assert_true (nd_display_store_load (store, "TV", &got));
+  g_assert_cmpuint (got.n_identity, ==, 2);
+  g_assert_true (g_strv_contains ((const gchar * const *) got.identity, "pkAAAA"));
+  g_assert_true (g_strv_contains ((const gchar * const *) got.identity, "AA:BB:CC:DD:EE:FF"));
+  g_assert_false (g_strv_contains ((const gchar * const *) got.identity, "192.168.2.61"));
+  nd_display_settings_clear (&got);
+  g_object_unref (store);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -133,5 +198,8 @@ main (int argc, char **argv)
               fixture_set_up, test_partial_updates, fixture_tear_down);
   g_test_add ("/nd/display-store/list-and-remove", Fixture, NULL,
               fixture_set_up, test_list_and_remove, fixture_tear_down);
+  g_test_add ("/nd/display-store/save-identity", Fixture, NULL,
+              fixture_set_up, test_save_identity, fixture_tear_down);
+  g_test_add_func ("/nd/display-store/identity-corroborate", test_identity_corroborate);
   return g_test_run ();
 }

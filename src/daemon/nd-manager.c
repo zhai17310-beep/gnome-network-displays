@@ -901,6 +901,24 @@ nd_manager_update_displays_property (NdManager *manager)
               g_variant_builder_add (&dict_builder, "{sv}", "ip", g_variant_new_string (ip));
           }
 
+          /* The display's identity tokens (its "matches"), so the client can
+           * tell it apart from a different device that reused its name or IP. */
+          {
+            g_autoptr(GPtrArray) matches = NULL;
+
+            g_object_get (sink, "matches", &matches, NULL);
+            if (matches && matches->len)
+              {
+                GVariantBuilder mb;
+
+                g_variant_builder_init (&mb, G_VARIANT_TYPE ("as"));
+                for (guint k = 0; k < matches->len; k++)
+                  g_variant_builder_add (&mb, "s", (const gchar *) g_ptr_array_index (matches, k));
+                g_variant_builder_add (&dict_builder, "{sv}", "identity",
+                                       g_variant_builder_end (&mb));
+              }
+          }
+
           /* Whether the stream is holding for an on-screen pairing code, so a
            * client that connected after the one-shot PinRequired can re-prompt. */
           if (current && g_object_class_find_property (G_OBJECT_GET_CLASS (current), "awaiting-pin"))

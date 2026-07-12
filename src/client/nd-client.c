@@ -44,6 +44,11 @@ typedef struct
   /* Last-seen IP address, used to learn the MAC for Wake-on-LAN (may be NULL) */
   char *ip;
 
+  /* Stable identity tokens (the sink's "matches"), used to tell this display
+   * apart from a different device reusing its name/IP before inheriting saved
+   * settings. NULL when the daemon published none. */
+  GStrv identity;
+
   /* Diagnostics exported by the daemon (may be NULL) */
   char *missing_video_codecs;
   char *missing_audio_codecs;
@@ -63,6 +68,7 @@ display_info_free (gpointer data)
   g_clear_pointer (&s->protocols_available, g_array_unref);
   g_clear_pointer (&s->protocols_unproven, g_array_unref);
   g_free (s->ip);
+  g_clear_pointer (&s->identity, g_strfreev);
   g_free (s->missing_video_codecs);
   g_free (s->missing_audio_codecs);
   g_free (s->missing_muxer_codecs);
@@ -894,6 +900,20 @@ apply_saved_settings (NdClient *self, NdDisplayEntry *entry)
   if (!nd_display_store_load (self->display_store, entry->info->display_name, &s))
     return;
 
+  /* Do not inherit (or force-inject) another device's saved data if it merely
+   * reused this display's name or IP. */
+  if (!nd_display_store_identity_corroborate (
+        (const gchar * const *) s.identity, s.n_identity,
+        (const gchar * const *) entry->info->identity,
+        entry->info->identity ? g_strv_length (entry->info->identity) : 0))
+    {
+      nd_client_show_toast (self,
+                            g_strdup_printf (_("Saved settings for “%s” may be from a different device; ignoring them"),
+                                             entry->info->display_name));
+      nd_display_settings_clear (&s);
+      return;
+    }
+
   entry->width = s.width;
   entry->height = s.height;
   entry->frequency = s.framerate;
@@ -1212,6 +1232,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_auto(GStrv) missing_video = NULL;
       g_auto(GStrv) missing_audio = NULL;
       g_auto(GStrv) missing_muxer = NULL;
+      g_auto(GStrv) identity = NULL;
       const gchar *missing_firewall_zone = NULL;
 
       /* Only present when the display is reachable by more than one protocol
@@ -1237,6 +1258,7 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
       g_variant_lookup (display_dict, "protocols-unproven", "ai", &unproven_iter);
       g_variant_lookup (display_dict, "preferred-protocol", "i", &preferred_protocol);
       g_variant_lookup (display_dict, "ip", "&s", &ip);
+      g_variant_lookup (display_dict, "identity", "^as", &identity);
 
       if (!uuid || !*uuid)
         {
@@ -1370,41 +1392,62 @@ update_displays_from_variant (NdClient *self, GVariant *displays_variant)
                                               entry->info->display_name, p);
           }
 
-      /* Persist the display's protocol abilities (its meta-sink's protocol set),
-       * so a remembered display keeps its full capability set while offline.
-       * Recording is additive-only: merge the stored list with the currently
-       * available set — a stored ability is never removed automatically, so a
-       * protocols-available list shrunk by transient mDNS failures (or by an
-       * injected-but-unproven protocol) cannot erase a remembered ability.
-       * Only write when the union actually changed, to avoid churning the
-       * file. */
+      /* Remember the identity tokens the daemon published for this display. */
+      g_clear_pointer (&entry->info->identity, g_strfreev);
+      if (identity && identity[0])
+        entry->info->identity = g_strdupv (identity);
+
+      /* Persist the display's protocol abilities (its meta-sink's protocol set)
+      * and its identity, so a remembered display keeps its full capability set
+      * while offline. Recording is additive-only: merge the stored list with
+      * the currently available set — a stored ability is never removed
+      * automatically, so a protocols-available list shrunk by transient mDNS
+      * failures (or by an injected-but-unproven protocol) cannot erase a
+      * remembered ability. Only write when the union actually changed, to avoid
+      * churning the file. Skip entirely when the saved entry provably belongs to
+      * a different device reusing this name/IP, so its data is not polluted. */
       if (entry->info->display_name && *entry->info->display_name)
         {
           NdDisplaySettings s = { 0, };
           g_autoptr(GArray) merged = g_array_new (FALSE, FALSE, sizeof (gint));
-          gboolean changed;
+          gboolean loaded, corroborated, changed = FALSE;
 
-          if (nd_display_store_load (self->display_store, entry->info->display_name, &s))
-            for (gsize i = 0; i < s.n_protocols; i++)
-              g_array_append_val (merged, s.protocols[i]);
+          loaded = nd_display_store_load (self->display_store, entry->info->display_name, &s);
+          corroborated = !loaded ||
+                         nd_display_store_identity_corroborate (
+            (const gchar * const *) s.identity, s.n_identity,
+            (const gchar * const *) entry->info->identity,
+            entry->info->identity ? g_strv_length (entry->info->identity) : 0);
 
-          for (guint i = 0; entry->info->protocols_available &&
-               i < entry->info->protocols_available->len; i++)
+          if (corroborated)
             {
-              gint p = g_array_index (entry->info->protocols_available, gint, i);
+              if (loaded)
+                for (gsize i = 0; i < s.n_protocols; i++)
+                  g_array_append_val (merged, s.protocols[i]);
 
-              if (!protocols_array_contains (merged, p))
-                g_array_append_val (merged, p);
+              for (guint i = 0; entry->info->protocols_available &&
+                   i < entry->info->protocols_available->len; i++)
+                {
+                  gint p = g_array_index (entry->info->protocols_available, gint, i);
+
+                  if (!protocols_array_contains (merged, p))
+                    g_array_append_val (merged, p);
+                }
+
+              changed = merged->len > 0 &&
+                        !nd_protocol_lists_equal (s.protocols, s.n_protocols,
+                                                  (const gint *) merged->data, merged->len);
+              if (changed)
+                nd_display_store_save_protocols (self->display_store,
+                                                 entry->info->display_name,
+                                                 (const gint *) merged->data, merged->len);
+              if (entry->info->identity && entry->info->identity[0])
+                nd_display_store_save_identity (self->display_store,
+                                                entry->info->display_name,
+                                                (const gchar * const *) entry->info->identity,
+                                                g_strv_length (entry->info->identity));
             }
-
-          changed = merged->len > 0 &&
-                    !nd_protocol_lists_equal (s.protocols, s.n_protocols,
-                                              (const gint *) merged->data, merged->len);
           nd_display_settings_clear (&s);
-          if (changed)
-            nd_display_store_save_protocols (self->display_store,
-                                             entry->info->display_name,
-                                             (const gint *) merged->data, merged->len);
         }
 
       /* Surface a generic streaming failure via a toast. Missing-codec and

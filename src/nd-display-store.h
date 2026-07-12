@@ -36,6 +36,8 @@ typedef struct
   gchar  *name;                 /* human-readable display name, or NULL */
   gint   *protocols;            /* NdSinkProtocol values this display is reachable by, or NULL */
   gsize   n_protocols;          /* length of @protocols */
+  gchar **identity;             /* stable identity tokens (AirPlay protocol pk, WFD MAC, CC id), or NULL */
+  gsize   n_identity;           /* length of @identity */
 } NdDisplaySettings;
 
 void nd_display_settings_clear (NdDisplaySettings *settings);
@@ -69,6 +71,24 @@ void nd_display_store_save_protocols (NdDisplayStore *self,
                                       const gchar    *key,
                                       const gint     *protocols,
                                       gsize           n_protocols);
+/* Record the display's stable identity tokens (from a sink's "matches"; the
+ * unstable IP tokens are filtered out). Merged with any already stored — a
+ * transient discovery drop must not erase a remembered identity. */
+void nd_display_store_save_identity (NdDisplayStore      *self,
+                                     const gchar         *key,
+                                     const gchar * const *matches,
+                                     gsize                n_matches);
+
+/* Whether a live device (its raw sink "matches") is the same display as a saved
+ * entry (its stored @identity). Compares only STABLE tokens — a different device
+ * reusing an old IP shares the IP, so IPs are ignored. Returns TRUE (trust, and
+ * inherit as before) unless BOTH sides carry stable tokens and none match; only
+ * then is it provably a different device. A saved entry with no stored identity
+ * (legacy) always corroborates, so upgrades never lose settings. Pure. */
+gboolean nd_display_store_identity_corroborate (const gchar * const *stored,
+                                                gsize                n_stored,
+                                                const gchar * const *live,
+                                                gsize                n_live);
 /* Record that the display is currently reachable at @ip (and resolve+store its
  * MAC from the system neighbour table, for later Wake-on-LAN). */
 void nd_display_store_note_online (NdDisplayStore *self,

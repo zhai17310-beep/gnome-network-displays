@@ -29,6 +29,8 @@ nd_display_settings_clear (NdDisplaySettings *settings)
   g_clear_pointer (&settings->name, g_free);
   g_clear_pointer (&settings->protocols, g_free);
   settings->n_protocols = 0;
+  g_clear_pointer (&settings->identity, g_strfreev);
+  settings->n_identity = 0;
 }
 
 /* ---- identity helpers ---------------------------------------------------- */
@@ -406,6 +408,8 @@ nd_display_store_load (NdDisplayStore *self, const gchar *key, NdDisplaySettings
   out->name = group_display_name (self, rk);
   out->protocols = g_key_file_get_integer_list (self->keyfile, rk, "protocols",
                                                 &out->n_protocols, NULL);
+  out->identity = g_key_file_get_string_list (self->keyfile, rk, "identity",
+                                              &out->n_identity, NULL);
   return TRUE;
 }
 
@@ -435,6 +439,10 @@ nd_display_store_save (NdDisplayStore *self, const gchar *key, const NdDisplaySe
   if (settings->protocols && settings->n_protocols)
     g_key_file_set_integer_list (self->keyfile, rk, "protocols",
                                  settings->protocols, settings->n_protocols);
+  if (settings->identity && settings->n_identity)
+    g_key_file_set_string_list (self->keyfile, rk, "identity",
+                                (const gchar * const *) settings->identity,
+                                settings->n_identity);
 
   nd_display_store_flush (self);
 }
@@ -487,6 +495,115 @@ nd_display_store_save_protocols (NdDisplayStore *self, const gchar *key,
   else
     g_key_file_remove_key (self->keyfile, rk, "protocols", NULL);
   nd_display_store_flush (self);
+}
+
+void
+nd_display_store_save_identity (NdDisplayStore *self, const gchar *key,
+                                const gchar * const *matches, gsize n_matches)
+{
+  g_autofree gchar *rk = NULL;
+
+  g_auto(GStrv) existing = NULL;
+  g_autoptr(GPtrArray) merged = NULL;
+  gboolean added = FALSE;
+
+  g_return_if_fail (ND_IS_DISPLAY_STORE (self));
+  g_return_if_fail (key);
+
+  if (!matches || !n_matches)
+    return;   /* never erase: a transient discovery drop must not lose identity */
+
+  rk = resolve_key (self, key, NULL);
+
+  /* Merge the new stable tokens with any already stored (union), so identity
+   * only ever grows. The IP tokens are dropped: they are not a stable identity. */
+  merged = g_ptr_array_new_with_free_func (g_free);
+  existing = g_key_file_get_string_list (self->keyfile, rk, "identity", NULL, NULL);
+  for (guint i = 0; existing && existing[i]; i++)
+    g_ptr_array_add (merged, g_strdup (existing[i]));
+
+  for (gsize i = 0; i < n_matches; i++)
+    {
+      gboolean dup = FALSE;
+
+      if (!matches[i] || !*matches[i] || g_hostname_is_ip_address (matches[i]))
+        continue;
+      for (guint k = 0; k < merged->len; k++)
+        if (g_strcmp0 (matches[i], g_ptr_array_index (merged, k)) == 0)
+          {
+            dup = TRUE;
+            break;
+          }
+      if (!dup)
+        {
+          g_ptr_array_add (merged, g_strdup (matches[i]));
+          added = TRUE;
+        }
+    }
+
+  /* Nothing stable to store (e.g. a Chromecast with no id), or nothing new —
+   * do not rewrite the file on every discovery update. */
+  if (!added || merged->len == 0)
+    return;
+
+  g_key_file_set_string_list (self->keyfile, rk, "identity",
+                              (const gchar * const *) merged->pdata, merged->len);
+  nd_display_store_flush (self);
+}
+
+/* Identity tokens come in kinds that cannot coincide across protocols (a P2P
+ * MAC, a Cast id, an AirPlay protocol key), so two tokens of different kinds
+ * prove nothing either way. Bare hex is told apart by length. */
+static guint
+identity_token_kind (const gchar *token)
+{
+  gsize len = strlen (token);
+  gsize i;
+
+  if (len == 17)
+    {
+      gboolean mac = TRUE;
+
+      for (i = 0; i < len && mac; i++)
+        mac = (i % 3 == 2) ? (token[i] == ':' || token[i] == '-') : g_ascii_isxdigit (token[i]);
+      if (mac)
+        return 1;
+    }
+
+  for (i = 0; i < len && g_ascii_isxdigit (token[i]); i++)
+    ;
+  if (i == len)
+    return 100 + len;
+
+  return 2;
+}
+
+gboolean
+nd_display_store_identity_corroborate (const gchar * const *stored, gsize n_stored,
+                                       const gchar * const *live, gsize n_live)
+{
+  gboolean common_kind = FALSE;
+
+  for (gsize i = 0; i < n_stored; i++)
+    {
+      if (!stored || !stored[i] || !*stored[i] || g_hostname_is_ip_address (stored[i]))
+        continue;
+      for (gsize j = 0; j < n_live; j++)
+        {
+          if (!live || !live[j] || !*live[j] || g_hostname_is_ip_address (live[j]))
+            continue;
+          if (g_ascii_strcasecmp (stored[i], live[j]) == 0)
+            return TRUE;   /* a shared stable token: the same physical display */
+          if (identity_token_kind (stored[i]) == identity_token_kind (live[j]))
+            common_kind = TRUE;
+        }
+    }
+
+  /* Provably a different device only when both sides carry a stable token of
+   * the same kind and none of them matches. Otherwise — a legacy entry with no
+   * stored identity, a live device with no stable token (e.g. Chromecast
+   * pre-id), or identity seen over different protocols — trust and inherit. */
+  return !common_kind;
 }
 
 void

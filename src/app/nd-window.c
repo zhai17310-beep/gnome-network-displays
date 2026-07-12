@@ -179,6 +179,8 @@ static void update_resolution_menu (NdWindow    *self,
 static gchar * sink_get_ip (NdSink *sink);
 static void save_sink_protocols (NdWindow *self,
                                  NdSink   *sink);
+static gboolean sink_corroborates_settings (NdSink                  *sink,
+                                            const NdDisplaySettings *s);
 static NdSink * meta_sink_find_child_by_protocol (NdMetaSink *meta_sink,
                                                   gint        protocol);
 static gboolean window_can_force_protocol (NdWindow *self,
@@ -898,7 +900,8 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
                                                  nd_pretty_protocol_name (failed_protocol)));
 
           g_object_get (entry->sink, "display-name", &key, NULL);
-          if (key && *key && nd_display_store_load (self->display_store, key, &s))
+          if (key && *key && nd_display_store_load (self->display_store, key, &s) &&
+              sink_corroborates_settings (entry->sink, &s))
             restored = s.preferred_protocol;
           nd_display_settings_clear (&s);
 
@@ -1575,6 +1578,46 @@ window_remove_manual_sink (NdWindow *self,
   return FALSE;
 }
 
+/* Whether the live @sink corroborates a saved entry's stored identity (@s). A
+ * FALSE result means the saved data provably belongs to a DIFFERENT device that
+ * is reusing this display's name or (recycled) IP, so its settings/abilities
+ * must not be inherited or force-injected. Legacy entries and devices without a
+ * stable token corroborate (behave as before). */
+static gboolean
+sink_corroborates_settings (NdSink *sink, const NdDisplaySettings *s)
+{
+  g_autoptr(GPtrArray) matches = NULL;
+
+  g_object_get (sink, "matches", &matches, NULL);
+  return nd_display_store_identity_corroborate (
+    (const gchar * const *) s->identity, s->n_identity,
+    matches ? (const gchar * const *) matches->pdata : NULL,
+    matches ? matches->len : 0);
+}
+
+/* Persist the display's stable identity tokens (its meta-sink "matches") so a
+ * later session can tell it apart from a different device reusing its name/IP.
+ * Additive and unrestricted (even single-protocol displays need a token). */
+static void
+save_sink_identity (NdWindow *self, NdSink *sink)
+{
+  g_autofree gchar *name = NULL;
+
+  g_autoptr(GPtrArray) matches = NULL;
+
+  if (!ND_IS_META_SINK (sink))
+    return;
+
+  g_object_get (sink, "display-name", &name, NULL);
+  if (!name || !*name)
+    return;
+
+  g_object_get (sink, "matches", &matches, NULL);
+  if (matches && matches->len)
+    nd_display_store_save_identity (self->display_store, name,
+                                    (const gchar * const *) matches->pdata, matches->len);
+}
+
 /* Inject manual sinks for the store-recorded protocol abilities that have no
  * discovered child yet (mDNS may fail while the display is clearly online).
  * Idempotent; these abilities were proven in a past session, so the injected
@@ -1601,6 +1644,13 @@ inject_saved_protocol_sinks (NdWindow *self, NdSink *sink)
 
   if (!nd_display_store_load (self->display_store, key, &settings))
     return;
+
+  /* Never force protocols from an entry that belongs to a different device. */
+  if (!sink_corroborates_settings (sink, &settings))
+    {
+      nd_display_settings_clear (&settings);
+      return;
+    }
 
   for (gsize i = 0; i < settings.n_protocols; i++)
     {
@@ -1693,8 +1743,17 @@ save_sink_protocols (NdWindow *self, NdSink *sink)
   /* Start from the stored abilities and add the newly proven protocols. */
   protos = g_array_new (FALSE, FALSE, sizeof (gint));
   if (nd_display_store_load (self->display_store, name, &s))
-    for (gsize i = 0; i < s.n_protocols; i++)
-      g_array_append_val (protos, s.protocols[i]);
+    {
+      /* Do not merge this device's abilities into an entry that provably
+       * belongs to a different device reusing the name/IP. */
+      if (!sink_corroborates_settings (sink, &s))
+        {
+          nd_display_settings_clear (&s);
+          return;
+        }
+      for (gsize i = 0; i < s.n_protocols; i++)
+        g_array_append_val (protos, s.protocols[i]);
+    }
 
   for (guint i = 0; i < children->len; i++)
     {
@@ -1752,6 +1811,8 @@ create_sink_entry (NdWindow *self, NdSink *sink)
     g_object_get (sink, "display-name", &key, NULL);
     if (key && *key)
       {
+        gboolean stale = FALSE;
+
         ip = sink_get_ip (sink);
         /* Record it reachable first, so load() can resolve this name to the
          * canonical (MAC-keyed) entry even if the settings were saved under a
@@ -1760,17 +1821,35 @@ create_sink_entry (NdWindow *self, NdSink *sink)
 
         if (nd_display_store_load (self->display_store, key, &settings))
           {
-            entry->width = settings.width;
-            entry->height = settings.height;
-            entry->frequency = settings.framerate;
-            if (settings.preferred_protocol >= 0 && ND_IS_META_SINK (sink))
-              nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink),
-                                                   settings.preferred_protocol);
+            /* Only inherit when the saved entry is this display, not a different
+             * device that reused its name or IP. */
+            if (sink_corroborates_settings (sink, &settings))
+              {
+                entry->width = settings.width;
+                entry->height = settings.height;
+                entry->frequency = settings.framerate;
+                if (settings.preferred_protocol >= 0 && ND_IS_META_SINK (sink))
+                  nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink),
+                                                       settings.preferred_protocol);
+              }
+            else
+              {
+                stale = TRUE;
+                nd_window_show_toast (self,
+                                      g_strdup_printf (_("Saved settings for “%s” may be from a different device; ignoring them"),
+                                                       key));
+              }
             nd_display_settings_clear (&settings);
           }
 
-        save_sink_protocols (self, sink);
-        schedule_inject_saved_protocol_sinks (self, sink);
+        /* A mismatched entry is another device's: do not record this display's
+         * abilities/identity into it, nor force its protocols onto this device. */
+        if (!stale)
+          {
+            save_sink_protocols (self, sink);
+            save_sink_identity (self, sink);
+            schedule_inject_saved_protocol_sinks (self, sink);
+          }
       }
   }
 

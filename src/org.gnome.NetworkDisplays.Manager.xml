@@ -57,6 +57,10 @@
                                     that have not carried a successful stream
                                     yet. Omitted when empty.
         * preferred-protocol  (i):  the pinned protocol, or -1 for automatic.
+        * identity           (as): stable identity tokens (the sink's match
+                                    strings), so a client can tell this display
+                                    from a different device that reused its name
+                                    or IP before inheriting saved settings.
 
         * stream-unit-name (s): The systemd unit name of the active stream.
                                 Only present for sinks that are currently streaming.

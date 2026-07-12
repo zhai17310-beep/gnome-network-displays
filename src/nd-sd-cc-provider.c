@@ -452,7 +452,8 @@ resolve_sink_cb (GObject      *source,
                          g_strdup (name_copy),
                          g_strdup (ip),
                          g_strdup (display_name ? display_name : name_copy),
-                         ifindex_copy);
+                         ifindex_copy,
+                         NULL);
 
   g_ptr_array_add (self->sinks, sink);
   g_signal_emit_by_name (self, "sink-added", sink);

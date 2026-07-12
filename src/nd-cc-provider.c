@@ -20,6 +20,8 @@
 #include <avahi-gobject/ga-service-browser.h>
 #include <avahi-gobject/ga-service-resolver.h>
 #include <avahi-common/address.h>
+#include <avahi-common/malloc.h>
+#include <avahi-common/strlst.h>
 #include "gnome-network-displays-config.h"
 #include "nd-cc-provider.h"
 #include "nd-sink.h"
@@ -227,6 +229,30 @@ supersede_manual_sink (NdCCProvider *provider, const gchar *ip)
     }
 }
 
+/* Value of TXT record @key, newly allocated, or NULL when the key is absent or
+ * carries no value. Note avahi_string_list_find() also matches a VALUELESS bare
+ * key ("id" rather than "id=<hex>"), whose buffer holds no value bytes — so
+ * skipping a fixed "key=" prefix would read past the allocation. get_pair() is
+ * the safe accessor and yields a NULL value for such a key. */
+static gchar *
+cc_txt_value (AvahiStringList *txt, const gchar *key)
+{
+  AvahiStringList *entry = avahi_string_list_find (txt, key);
+  gchar *k = NULL, *v = NULL, *out = NULL;
+
+  if (entry == NULL)
+    return NULL;
+  if (avahi_string_list_get_pair (entry, &k, &v, NULL) < 0)
+    return NULL;
+
+  if (v && *v)
+    out = g_strdup (v);
+
+  avahi_free (k);
+  avahi_free (v);
+  return out;
+}
+
 static void
 resolver_found_cb (GaServiceResolver  *resolver,
                    AvahiIfIndex        iface,
@@ -243,8 +269,12 @@ resolver_found_cb (GaServiceResolver  *resolver,
 {
   NdCCSink *sink = NULL;
   gchar ip[AVAHI_ADDRESS_STR_MAX];
-  AvahiStringList *cc_name, *cc_model;
-  gchar *display_name = NULL;
+
+  g_autofree gchar *cc_name = NULL;
+  g_autofree gchar *cc_model = NULL;
+  g_autofree gchar *cc_id = NULL;
+  g_autofree gchar *pretty_name = NULL;
+  const gchar *display_name = NULL;
   gint interface = iface;
 
   if (avahi_address_snprint (ip, sizeof (ip), addr) == NULL)
@@ -252,17 +282,20 @@ resolver_found_cb (GaServiceResolver  *resolver,
 
   g_debug ("NdCCProvider: Found entry \"%s\" at %s:%d (%s) on interface %i", name, hostname, port, ip, iface);
 
-  /* chromecast has pretty name and model in txt */
-  cc_name = avahi_string_list_find (txt, "fn");
-  cc_model = avahi_string_list_find (txt, "md");
-  if (cc_name && cc_model)
-    display_name = g_strdup_printf ("%s - %s", cc_name->text + 3, cc_model->text + 3);
-  else if (cc_name)
-    display_name = g_strdup_printf ("%s", cc_name->text + 3);
-  else
-    display_name = name;
+  /* chromecast has pretty name and model in txt; "id" is its stable device UUID,
+   * so a different Chromecast reusing this IP later is not mistaken for this one. */
+  cc_name = cc_txt_value (txt, "fn");
+  cc_model = cc_txt_value (txt, "md");
+  cc_id = cc_txt_value (txt, "id");
 
-  sink = nd_cc_sink_new (provider->signalling_client, name, ip, display_name, interface);
+  if (cc_name && cc_model)
+    pretty_name = g_strdup_printf ("%s - %s", cc_name, cc_model);
+  else if (cc_name)
+    pretty_name = g_strdup (cc_name);
+  display_name = pretty_name ? pretty_name : name;
+
+  sink = nd_cc_sink_new (provider->signalling_client, name, ip,
+                         (gchar *) display_name, interface, cc_id);
 
   /* Real discovery supersedes a forced manual placeholder for the same IP. */
   supersede_manual_sink (provider, ip);
@@ -608,7 +641,7 @@ nd_cc_provider_add_manual_sink (NdCCProvider *provider,
         }
     }
 
-  sink = nd_cc_sink_new (provider->signalling_client, (gchar *) name, (gchar *) ip, (gchar *) name, 0);
+  sink = nd_cc_sink_new (provider->signalling_client, (gchar *) name, (gchar *) ip, (gchar *) name, 0, NULL);
   g_object_set_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY, GINT_TO_POINTER (1));
   g_object_set_data (G_OBJECT (sink), ND_SINK_UNPROVEN_KEY, GINT_TO_POINTER (1));
 

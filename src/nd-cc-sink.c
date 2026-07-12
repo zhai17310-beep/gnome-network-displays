@@ -45,6 +45,7 @@ struct _NdCCSink
   gchar         *ip;
   gchar         *name;
   gchar         *display_name;
+  gchar         *device_id;   /* Chromecast mDNS TXT 'id' — a stable identity, or NULL */
   gint           interface;
 
   GSocketClient *client;
@@ -143,6 +144,10 @@ nd_cc_sink_get_property (GObject    * object,
         g_autoptr(GPtrArray) res = NULL;
         res = g_ptr_array_new_with_free_func (g_free);
 
+        /* Stable device id first (so a recycled IP does not masquerade as the
+         * same Chromecast); the IP follows for cross-protocol de-duplication. */
+        if (self->device_id)
+          g_ptr_array_add (res, g_strdup (self->device_id));
         if (self->ip)
           {
             g_debug ("NdCCSink: Adding IP %s to match list", self->ip);
@@ -244,6 +249,7 @@ nd_cc_sink_finalize (GObject *object)
   g_clear_pointer (&self->ip, g_free);
   g_clear_pointer (&self->name, g_free);
   g_clear_pointer (&self->display_name, g_free);
+  g_clear_pointer (&self->device_id, g_free);
 
   g_clear_object (&self->client);
 
@@ -750,15 +756,19 @@ nd_cc_sink_new (GSocketClient *client,
                 gchar         *name,
                 gchar         *ip,
                 gchar         *display_name,
-                gint           interface)
+                gint           interface,
+                const gchar   *device_id)
 {
-  return g_object_new (ND_TYPE_CC_SINK,
-                       "client", client,
-                       "name", name,
-                       "ip", ip,
-                       "display-name", display_name,
-                       "interface", interface,
-                       NULL);
+  NdCCSink *sink = g_object_new (ND_TYPE_CC_SINK,
+                                 "client", client,
+                                 "name", name,
+                                 "ip", ip,
+                                 "display-name", display_name,
+                                 "interface", interface,
+                                 NULL);
+
+  sink->device_id = (device_id && *device_id) ? g_strdup (device_id) : NULL;
+  return sink;
 }
 
 /**
@@ -815,5 +825,5 @@ nd_cc_sink_from_uri (gchar *uri)
       return NULL;
     }
 
-  return nd_cc_sink_new (client, name, ip, NULL, 0);
+  return nd_cc_sink_new (client, name, ip, NULL, 0, NULL);
 }

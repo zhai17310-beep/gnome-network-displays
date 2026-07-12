@@ -31,7 +31,8 @@ NdCCSink * nd_cc_sink_new (GSocketClient * client,
                            gchar         * name,
                            gchar         * ip,
                            gchar         * display_name,
-                           gint            interface);
+                           gint            interface,
+                           const gchar   * device_id);
 
 NdCCSink * nd_cc_sink_from_uri (gchar *uri);
 
