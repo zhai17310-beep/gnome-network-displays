@@ -1,5 +1,5 @@
 project('gnome-network-displays', 'c',
-  version: '0.99.0',
+  version: '1.0.0-alpha.1',
   meson_version: '>= 0.59.0',
 )
 

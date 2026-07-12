@@ -1,3 +1,19 @@
+GNOME Network Displays 1.0.0-alpha.1
+====================================
+* ap: Add AirPlay protocol screen mirroring, with desktop audio, to AirPlay 2 receivers. Pairs with HomeKit pair-setup (SRP-6a, using the code the receiver shows in an on-screen PIN dialog) and reconnects without a code by pair-verify (Ed25519/X25519), with the pairing identity kept in the keyring (or a private file without one); crypto on nettle/GMP. Mirrors an H.264 video stream (ChaCha20-Poly1305 DataStream cipher) alongside a parallel type-96 realtime audio stream.
+* cc: Add low-latency Chromecast "Cast Streaming" screen mirroring, used automatically when the receiver and the local encoders support it (GND_CC_MIRRORING forces it on or off): OFFER/ANSWER negotiation, encrypted Cast RTP with a frame packetizer and RTCP, and VP8/Opus or hardware-H.264 media, under an advertise-what-you-send resolution policy.
+* displays: Persist per-display settings (resolution, frame rate, preferred protocol) across runs — opt-in per display, and keyed by a stable cross-protocol identity so a device that reused another's name or IP address cannot inherit its saved settings.
+* displays: Wake a saved display with a Wake-on-LAN magic packet, and list saved displays at startup even while they are offline.
+* displays: Rework streaming-protocol selection: a single per-display protocol override, a global drag-to-reorder priority order shared by every display, forcing a protocol a display has not announced, and a merged enable-and-priority list in the Preferences of both the app and the client. The live sink is pinned so a stream is never re-selected onto another protocol mid-session.
+* resolution: Split Resolution and Frame rate into independent per-display settings, backed by a shared effective-resolution policy — Automatic caps at 1080p, while a manual override (including 4K) wins uncapped and is snapped to a representable WFD/Cast/AirPlay mode.
+* stream: Add `org.gnome.NetworkDisplays.Stream` D-Bus API including a `SetResolution` method.
+* daemon: Add `org.gnome.NetworkDisplays.StreamManager` D-Bus API
+* daemon: Extend `org.gnome.NetworkDisplays.Manager` D-Bus API
+* client: Add a fully-featured client app for the `org.gnome.NetworkDisplays.Manager` D-Bus API
+* extension: Add the `network-displays@gnome.org` GNOME Shell extension for adding a Screencast quick settings toggle menu; lightweight client for the `org.gnome.NetworkDisplays.Manager` D-Bus API.
+* app: Complete rewrite of the legacy all-in-one app UI. Adds protocol enablement and resolution settings for feature parity with daemon/client deployments.
+* Remove support for X11
+
 GNOME Network Displays 0.99.0
 =============================
 * wfd: Fix keep-alive and RTCP port handling for Roku/Hisense sinks (@christophermarek)
