@@ -136,6 +136,27 @@ compare_resolutions (gconstpointer a, gconstpointer b)
   return a_weight - b_weight;
 }
 
+/* The best progressive mode the sink lists, up to 1080p, or NULL if it lists
+ * none. */
+static WfdResolution *
+best_listed_resolution (WfdVideoCodec *codec)
+{
+  g_autoptr(GList) resolutions = wfd_video_codec_get_resolutions (codec);
+  WfdResolution *best = NULL;
+
+  for (GList *l = resolutions; l; l = l->next)
+    {
+      WfdResolution *resolution = l->data;
+
+      if (resolution->interlaced || resolution->width * resolution->height > 1920 * 1080)
+        continue;
+      if (!best || compare_resolutions (resolution, best) > 0)
+        best = resolution;
+    }
+
+  return best;
+}
+
 void
 wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags profile)
 {
@@ -169,61 +190,105 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
     }
 
   WfdResolution *resolution = NULL;
+  WfdResolution *native = codec->native;
+  WfdResolution progressive;
 
-  /* A requested resolution (from the daemon or the UI) wins over the
-   * sink's native mode */
-  if (self->requested_width > 0 && self->requested_height > 0 &&
+  /* The native field is an index into the CEA table, and index 0 is 640x480p60,
+   * the one mode every sink must support. Sinks that leave the field at 0 (Roku
+   * TVs do) but list larger modes would get a small, inset picture, so use the
+   * best progressive mode they list instead. */
+  if (native && native->width == 640 && native->height == 480)
+    {
+      WfdResolution *best = best_listed_resolution (codec);
+
+      if (best)
+        {
+          g_debug ("WfdClient: Native mode is 640x480, using the best listed mode %dx%d %d%s instead.",
+                   best->width, best->height, best->refresh_rate, best->interlaced ? "i" : "p");
+          native = best;
+        }
+    }
+
+  /* Frames are encoded progressive: an interlaced native mode (its rate is the
+   * field rate) stands for the same size at its frame rate. */
+  if (native && native->interlaced)
+    {
+      progressive = *native;
+      progressive.refresh_rate = native->refresh_rate / 2;
+      progressive.interlaced = FALSE;
+      if (wfd_video_codec_snap_resolution (&progressive))
+        native = &progressive;
+    }
+
+  /* A requested size and/or frame rate (from the daemon or the UI) overrides the
+   * sink's native mode. Size and frame rate are chosen independently, so either
+   * axis may be left unset (0): the shared policy fills an unset axis from the
+   * sink's native mode — size capped at 1080p, frame rate at the native rate or
+   * 30 — while a set size wins uncapped. */
+  if (self->requested_width > 0 || self->requested_height > 0 ||
       self->requested_refresh_rate > 0.0)
     {
-      g_debug ("WfdClient: Using requested resolution: %ux%u@%.0f",
+      guint eff_w = 0, eff_h = 0;
+      gdouble eff_fps = 0.0;
+      guint nat_w = native ? (guint) native->width : 0;
+      guint nat_h = native ? (guint) native->height : 0;
+      gdouble nat_fps = native ? (gdouble) native->refresh_rate : 0.0;
+
+      nd_resolution_compute_effective (nat_w, nat_h, nat_fps,
+                                       self->requested_width, self->requested_height,
+                                       self->requested_refresh_rate,
+                                       &eff_w, &eff_h, &eff_fps);
+
+      g_debug ("WfdClient: requested %ux%u@%.0f -> effective %ux%u@%.0f",
                self->requested_width, self->requested_height,
-               self->requested_refresh_rate);
+               self->requested_refresh_rate, eff_w, eff_h, eff_fps);
+
       resolution = wfd_resolution_new ();
-      resolution->width = self->requested_width;
-      resolution->height = self->requested_height;
-      resolution->refresh_rate = (guint) self->requested_refresh_rate;
+      resolution->width = eff_w;
+      resolution->height = eff_h;
+      resolution->refresh_rate = (guint) (eff_fps + 0.5);
       resolution->interlaced = FALSE;
 
-      /* The requested (size, rate) pair need not be a WFD table mode. Snap it
+      /* The effective (size, rate) pair need not be a WFD table mode. Snap it
        * now — the encoder is configured from this very value, so a substitution
        * made later (when the descriptor is built) would advertise one mode and
        * send another. */
       if (!wfd_video_codec_snap_resolution (resolution))
         {
           g_warning ("WfdClient: %ux%u is no WFD mode; falling back to 1080p30.",
-                     self->requested_width, self->requested_height);
+                     eff_w, eff_h);
           resolution->width = 1920;
           resolution->height = 1080;
           resolution->refresh_rate = 30;
           resolution->interlaced = FALSE;
         }
     }
-  else if (codec->native)
+  else if (native)
     {
       guint eff_w = 0, eff_h = 0;
       gdouble eff_fps = 0.0;
 
       /* Automatic: the shared policy caps the sink's native mode at 1080p. */
-      nd_resolution_compute_effective (codec->native->width, codec->native->height,
-                                       codec->native->refresh_rate,
+      nd_resolution_compute_effective (native->width, native->height,
+                                       native->refresh_rate,
                                        0, 0, 0.0,
                                        &eff_w, &eff_h, &eff_fps);
 
-      if (eff_w == (guint) codec->native->width &&
-          eff_h == (guint) codec->native->height)
+      if (eff_w == (guint) native->width &&
+          eff_h == (guint) native->height)
         {
-          /* At or below 1080p: keep the native mode verbatim (its refresh and
-           * interlacing included), so a sub-1080p sink is never upscaled and the
-           * working 1080p path is unchanged. */
+          /* At or below 1080p: keep the native mode verbatim (its refresh
+           * included), so a sub-1080p sink is never upscaled and the working
+           * 1080p path is unchanged. */
           g_debug ("WfdClient: Using native resolution.");
-          resolution = wfd_resolution_copy (codec->native);
+          resolution = wfd_resolution_copy (native);
         }
       else
         {
           /* Above 1080p (e.g. a 4K sink): cap to Full HD — a legal CEA mode — at
            * the native refresh rather than driving native 4K by default. */
           g_debug ("WfdClient: native %dx%d exceeds 1080p, capping to Full HD.",
-                   codec->native->width, codec->native->height);
+                   native->width, native->height);
           resolution = wfd_resolution_new ();
           resolution->width = eff_w;
           resolution->height = eff_h;

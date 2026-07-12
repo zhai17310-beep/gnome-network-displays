@@ -98,4 +98,30 @@ void nd_config_set_cc_enabled (NdConfig *config,
 void nd_config_set_ap_enabled (NdConfig *config,
                                gboolean  enabled);
 
+/**
+ * nd_config_get_protocol_order:
+ * @config: An NdConfig instance
+ * @n_order: (out): number of entries returned
+ *
+ * The global protocol priority order, most preferred first (NdSinkProtocol
+ * values). An empty result (n_order == 0) means "use the built-in priority".
+ *
+ * Returns: (array length=n_order) (transfer none): borrowed, valid until the
+ * next nd_config_set_protocol_order().
+ */
+const gint *nd_config_get_protocol_order (NdConfig *config,
+                                          gsize    *n_order);
+
+/**
+ * nd_config_set_protocol_order:
+ * @config: An NdConfig instance
+ * @order: (array length=n_order): the order, most preferred first
+ * @n_order: number of entries (0 clears the override, back to built-in)
+ *
+ * Sets the global protocol priority order and saves to user config.
+ */
+void nd_config_set_protocol_order (NdConfig   *config,
+                                   const gint *order,
+                                   gsize       n_order);
+
 G_END_DECLS

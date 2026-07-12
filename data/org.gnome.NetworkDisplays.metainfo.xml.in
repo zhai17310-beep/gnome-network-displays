@@ -17,13 +17,14 @@
 	<launchable type="desktop-id">org.gnome.NetworkDisplays.desktop</launchable>
 	<screenshots>
 		<screenshot type="default">
+			<caption>Displays found on the local network</caption>
 			<image>https://gitlab.gnome.org/GNOME/gnome-network-displays/-/raw/master/data/appdata/gnome-network-displays.png</image>
 		</screenshot>
 	</screenshots>
 	<description>
 		<p>
 		GNOME Network Displays allows you to cast your desktop to a remote display.
-		Supports the Miracast and Chromecast protocols.
+		Supports the Miracast, Chromecast and AirPlay protocols.
 		</p>
 	</description>
 	<update_contact>bberg@gnome.org</update_contact>

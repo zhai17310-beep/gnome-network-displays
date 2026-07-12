@@ -381,6 +381,11 @@ handle_set_stream_resolution_cb (NdDBusManager         *manager_proxy,
   return TRUE;
 }
 
+#ifdef HAVE_AVAHI
+static void nd_manager_drop_forced_sinks (NdManager  *manager,
+                                          NdMetaSink *meta_sink);
+#endif
+
 /* Pin (or clear) the preferred protocol for a display reachable by several. */
 static gboolean
 handle_set_display_protocol_cb (NdDBusManager         *manager_proxy,
@@ -395,6 +400,12 @@ handle_set_display_protocol_cb (NdDBusManager         *manager_proxy,
   if (sink && ND_IS_META_SINK (sink))
     {
       nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink), protocol);
+#ifdef HAVE_AVAHI
+      /* Automatic (-1) is a full unforce: also drop any protocol that was only
+       * present because it had been forced, so it stops being offered. */
+      if (protocol < 0)
+        nd_manager_drop_forced_sinks (manager, ND_META_SINK (sink));
+#endif
       /* preferred-protocol changed even if the selected sink did not. */
       nd_manager_resync_displays (manager);
       g_debug ("NdManager: SetDisplayProtocol %s -> %d", sink_uuid, protocol);
@@ -519,6 +530,40 @@ nd_manager_remove_manual_sink (NdManager *manager,
   return FALSE;
 }
 
+/* Drop every forced (manual, unproven) sink of @meta_sink — the "Automatic"
+ * unforce. A proven manual sink (its UNPROVEN flag already cleared) is a real
+ * ability now and is kept. Iterates a snapshot copy, since removal mutates the
+ * meta sink's own list. */
+static void
+nd_manager_drop_forced_sinks (NdManager *manager, NdMetaSink *meta_sink)
+{
+  g_autoptr(GPtrArray) children = NULL;
+  g_autoptr(GPtrArray) forced = NULL;
+
+  /* The "sinks" getter hands back a ref to the meta sink's LIVE array, and
+   * removing mutates it — so snapshot the forced children (holding a ref on
+   * each) before removing, or the shift-down would skip a sibling. */
+  g_object_get (meta_sink, "sinks", &children, NULL);
+  forced = g_ptr_array_new_with_free_func (g_object_unref);
+  for (guint i = 0; children != NULL && i < children->len; i++)
+    {
+      NdSink *child = g_ptr_array_index (children, i);
+
+      if (g_object_get_data (G_OBJECT (child), ND_SINK_MANUAL_KEY) &&
+          g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY))
+        g_ptr_array_add (forced, g_object_ref (child));
+    }
+
+  for (guint i = 0; i < forced->len; i++)
+    {
+      NdSink *child = g_ptr_array_index (forced, i);
+      NdSinkProtocol proto = ND_SINK_PROTOCOL_META;
+
+      g_object_get (child, "protocol", &proto, NULL);
+      nd_manager_remove_manual_sink (manager, (gint) proto, child);
+    }
+}
+
 /* TRUE when @protocol's toggle is on: a disabled protocol must not accept
  * forced sinks (the provider weak refs outlive the disable, which only stops
  * browsing and detaches the provider from the meta provider). */
@@ -542,6 +587,24 @@ nd_manager_protocol_enabled (NdManager *manager, gint protocol)
 }
 #endif
 
+#ifdef HAVE_AVAHI
+/* A manual sink for @protocol at @sink's known address; NULL if there is none
+ * or the protocol is turned off. */
+static NdSink *
+nd_manager_inject_protocol (NdManager *manager, NdSink *sink, gint protocol)
+{
+  g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
+
+  g_object_get (sink, "display-name", &name, NULL);
+  ip = nd_manager_sink_get_ip (sink);
+
+  if (!name || !*name || !ip || !nd_manager_protocol_enabled (manager, protocol))
+    return NULL;
+  return nd_manager_add_manual_sink (manager, protocol, name, ip);
+}
+#endif
+
 /* Inject a manual, unproven sink so a client can stream to a display over a
  * protocol mDNS discovery has not (yet) confirmed. The protocol is published
  * in protocols-unproven until a stream over it reaches STREAMING. */
@@ -559,15 +622,7 @@ handle_force_display_protocol_cb (NdDBusManager         *manager_proxy,
   if (sink && ND_IS_META_SINK (sink))
     {
 #ifdef HAVE_AVAHI
-      g_autofree gchar *name = NULL;
-      g_autofree gchar *ip = NULL;
-
-      g_object_get (sink, "display-name", &name, NULL);
-      ip = nd_manager_sink_get_ip (sink);
-
-      if (name && *name && ip &&
-          nd_manager_protocol_enabled (manager, protocol) &&
-          nd_manager_add_manual_sink (manager, protocol, name, ip))
+      if (nd_manager_inject_protocol (manager, sink, protocol))
         {
           nd_meta_sink_set_preferred_protocol (ND_META_SINK (sink), protocol);
           nd_manager_resync_displays (manager);
@@ -584,6 +639,38 @@ handle_force_display_protocol_cb (NdDBusManager         *manager_proxy,
                sink_uuid ? sink_uuid : "(null)");
 
   nd_dbus_manager_complete_force_display_protocol (manager_proxy, invocation, success);
+  return TRUE;
+}
+
+/* Re-add a protocol the client remembers as proven for this display: a manual
+ * sink that is not marked unproven, with the preference left alone. */
+static gboolean
+handle_restore_display_protocol_cb (NdDBusManager         *manager_proxy,
+                                    GDBusMethodInvocation *invocation,
+                                    const gchar           *sink_uuid,
+                                    gint                   protocol,
+                                    gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+  NdSink *sink = nd_manager_find_sink_by_uuid (manager, sink_uuid);
+  gboolean success = FALSE;
+
+  if (sink && ND_IS_META_SINK (sink))
+    {
+#ifdef HAVE_AVAHI
+      NdSink *added = nd_manager_inject_protocol (manager, sink, protocol);
+
+      if (added)
+        {
+          g_object_set_data (G_OBJECT (added), ND_SINK_UNPROVEN_KEY, NULL);
+          nd_manager_resync_displays (manager);
+          g_debug ("NdManager: RestoreDisplayProtocol %s -> %d", sink_uuid, protocol);
+          success = TRUE;
+        }
+#endif
+    }
+
+  nd_dbus_manager_complete_restore_display_protocol (manager_proxy, invocation, success);
   return TRUE;
 }
 
@@ -632,7 +719,6 @@ handle_provide_pin_cb (NdDBusManager         *manager_proxy,
  * into a display's meta-sink), so connect the pairing-prompt relay here rather
  * than on the meta provider — which delivers merged live sinks as a
  * sink-added(NULL) that never reaches find_live_sink(). */
-static void nd_manager_resync_displays (NdManager *manager);
 
 /* Re-publish the Displays table when a live sink's awaiting-pin flips, so the
  * per-display awaiting-pin field appears (prompt raised) and clears (paired)
@@ -857,28 +943,52 @@ nd_manager_update_displays_property (NdManager *manager)
 
               g_variant_builder_init (&pb, G_VARIANT_TYPE ("ai"));
               g_variant_builder_init (&ub, G_VARIANT_TYPE ("ai"));
-              for (guint k = 0; k < child_sinks->len; k++)
-                {
-                  NdSink *child = g_ptr_array_index (child_sinks, k);
-                  NdSinkProtocol p = 0;
 
-                  /* The live sink mirrors the streamed child's protocol; listing
-                   * it would duplicate the entry (and leak a forced-but-unproven
-                   * protocol into the available list mid-connect). */
-                  if (ND_IS_LIVE_SINK (child))
-                    continue;
+              /* One entry per PROTOCOL, not per child sink. The same display seen
+               * on two local interfaces yields two children with the same
+               * protocol, which would otherwise be published (and then listed,
+               * and recorded as an ability) twice over. */
+              {
+                g_autoptr(GArray) seen_avail = g_array_new (FALSE, FALSE, sizeof (gint));
+                g_autoptr(GArray) seen_unproven = g_array_new (FALSE, FALSE, sizeof (gint));
 
-                  g_object_get (child, "protocol", &p, NULL);
-                  /* Forced-but-unproven sinks are published separately so
-                   * clients do not record them as abilities. */
-                  if (g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY))
-                    {
-                      g_variant_builder_add (&ub, "i", (gint) p);
-                      n_unproven++;
-                    }
-                  else
-                    g_variant_builder_add (&pb, "i", (gint) p);
-                }
+                for (guint k = 0; k < child_sinks->len; k++)
+                  {
+                    NdSink *child = g_ptr_array_index (child_sinks, k);
+                    NdSinkProtocol p = 0;
+                    GArray *seen;
+                    gboolean known = FALSE;
+                    gint pi;
+
+                    /* The live sink mirrors the streamed child's protocol; listing
+                     * it would duplicate the entry (and leak a forced-but-unproven
+                     * protocol into the available list mid-connect). */
+                    if (ND_IS_LIVE_SINK (child))
+                      continue;
+
+                    g_object_get (child, "protocol", &p, NULL);
+                    pi = (gint) p;
+
+                    /* Forced-but-unproven sinks are published separately so
+                     * clients do not record them as abilities. */
+                    seen = g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY) ?
+                           seen_unproven : seen_avail;
+
+                    for (guint m = 0; m < seen->len && !known; m++)
+                      known = (g_array_index (seen, gint, m) == pi);
+                    if (known)
+                      continue;
+                    g_array_append_val (seen, pi);
+
+                    if (seen == seen_unproven)
+                      {
+                        g_variant_builder_add (&ub, "i", pi);
+                        n_unproven++;
+                      }
+                    else
+                      g_variant_builder_add (&pb, "i", pi);
+                  }
+              }
               g_variant_builder_add (&dict_builder, "{sv}", "protocols-available",
                                      g_variant_builder_end (&pb));
               if (n_unproven > 0)
@@ -1081,6 +1191,17 @@ sink_added_cb (NdProvider *provider,
     {
       g_warning ("NdManager: sink-added called with invalid sink type");
       return;
+    }
+
+  /* Rank a newly grouped display by the global protocol order, so the client's
+   * displays honour the same order the app writes to the shared config. A
+   * per-display override (set via SetDisplayProtocol) still wins over it. */
+  if (ND_IS_META_SINK (sink) && manager->config != NULL)
+    {
+      gsize n = 0;
+      const gint *order = nd_config_get_protocol_order (manager->config, &n);
+
+      nd_meta_sink_set_protocol_order (ND_META_SINK (sink), order, n);
     }
 
   /* Connect to sink state changes to update displays when streaming starts/stops */
@@ -1419,6 +1540,38 @@ nd_manager_set_avahi_provider_enabled (NdManager                 *manager,
 }
 #endif
 
+/* Re-rank every display's meta sink by the global order. */
+static void
+nd_manager_apply_protocol_order_all (NdManager  *manager,
+                                     const gint *order,
+                                     gsize       n_order)
+{
+  g_autoptr(GList) sinks = nd_provider_get_sinks (manager->provider);
+
+  for (GList *l = sinks; l != NULL; l = l->next)
+    if (ND_IS_META_SINK (l->data))
+      nd_meta_sink_set_protocol_order (ND_META_SINK (l->data), order, n_order);
+}
+
+/* A client set the global protocol order: persist it and re-rank every display. */
+static void
+on_protocol_order_changed (NdDBusManager *proxy,
+                           GParamSpec    *pspec,
+                           NdManager     *manager)
+{
+  g_autoptr(GVariant) v = nd_dbus_manager_dup_protocol_order (proxy);
+  gsize n = 0;
+  const gint *order = v != NULL ?
+                      g_variant_get_fixed_array (v, &n, sizeof (gint)) : NULL;
+
+  if (manager->config)
+    nd_config_set_protocol_order (manager->config, order, n);
+
+  nd_manager_apply_protocol_order_all (manager, order, n);
+
+  g_debug ("NdManager: ProtocolOrder changed (%" G_GSIZE_FORMAT " entries)", n);
+}
+
 static void
 on_cc_enabled_changed (NdDBusManager *proxy,
                        GParamSpec    *pspec,
@@ -1671,6 +1824,11 @@ on_bus_acquired (GDBusConnection *connection,
                     manager);
 
   g_signal_connect (manager_proxy,
+                    "handle-restore-display-protocol",
+                    G_CALLBACK (handle_restore_display_protocol_cb),
+                    manager);
+
+  g_signal_connect (manager_proxy,
                     "handle-provide-pin",
                     G_CALLBACK (handle_provide_pin_cb),
                     manager);
@@ -1685,8 +1843,24 @@ on_bus_acquired (GDBusConnection *connection,
   nd_dbus_manager_set_wfd_mice_enabled (manager_proxy, manager->wfd_mice_enabled);
   nd_dbus_manager_set_wfd_p2p_enabled (manager_proxy, manager->wfd_p2p_enabled);
 
+  /* Publish the global protocol order from config, so clients open on it. */
+  {
+    gsize n = 0;
+    const gint *order = manager->config ?
+                        nd_config_get_protocol_order (manager->config, &n) : NULL;
+
+    nd_dbus_manager_set_protocol_order (
+      manager_proxy,
+      g_variant_new_fixed_array (G_VARIANT_TYPE_INT32, order, n, sizeof (gint)));
+  }
+
   /* Set initial HasProviders state */
   nd_manager_update_has_providers (manager);
+
+  g_signal_connect (manager_proxy,
+                    "notify::protocol-order",
+                    G_CALLBACK (on_protocol_order_changed),
+                    manager);
 
   g_signal_connect (manager_proxy,
                     "notify::cc-enabled",

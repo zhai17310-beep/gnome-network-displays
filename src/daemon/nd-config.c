@@ -6,6 +6,8 @@
 #include "gnome-network-displays-config.h"
 #include "nd-config.h"
 
+#include <string.h>
+
 #define CONFIG_GROUP "Protocols"
 #define CONFIG_FILENAME "config.ini"
 #define CONFIG_DIR "gnome-network-displays"
@@ -18,6 +20,9 @@ struct _NdConfig
   gboolean wfd_mice_enabled;
   gboolean cc_enabled;
   gboolean ap_enabled;
+
+  gint    *protocol_order;    /* NdSinkProtocol, most preferred first; NULL = built-in */
+  gsize    n_protocol_order;
 };
 
 G_DEFINE_TYPE (NdConfig, nd_config, G_TYPE_OBJECT)
@@ -78,6 +83,22 @@ nd_config_load_from_file (NdConfig    *self,
       g_debug ("NdConfig:   ApEnabled = %s", value ? "true" : "false");
     }
   g_clear_error (&error);
+
+  /* ProtocolOrder: an integer list of NdSinkProtocol values, most preferred
+   * first. Absent (or empty) leaves the built-in priority in effect. */
+  {
+    gsize n = 0;
+    g_autofree gint *order = g_key_file_get_integer_list (keyfile, CONFIG_GROUP,
+                                                          "ProtocolOrder", &n, &error);
+    if (error == NULL)
+      {
+        g_clear_pointer (&self->protocol_order, g_free);
+        self->protocol_order = g_steal_pointer (&order);
+        self->n_protocol_order = n;
+        g_debug ("NdConfig:   ProtocolOrder = %" G_GSIZE_FORMAT " entries", n);
+      }
+    g_clear_error (&error);
+  }
 }
 
 static void
@@ -130,11 +151,22 @@ nd_config_constructed (GObject *object)
 }
 
 static void
+nd_config_finalize (GObject *object)
+{
+  NdConfig *self = ND_CONFIG (object);
+
+  g_clear_pointer (&self->protocol_order, g_free);
+
+  G_OBJECT_CLASS (nd_config_parent_class)->finalize (object);
+}
+
+static void
 nd_config_class_init (NdConfigClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->constructed = nd_config_constructed;
+  object_class->finalize = nd_config_finalize;
 }
 
 NdConfig *
@@ -206,6 +238,14 @@ nd_config_save_to_user_file (NdConfig *self)
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "WfdMiceEnabled", self->wfd_mice_enabled);
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "CcEnabled", self->cc_enabled);
   g_key_file_set_boolean (keyfile, CONFIG_GROUP, "ApEnabled", self->ap_enabled);
+
+  /* An empty order means "built-in": remove the key rather than write an empty
+   * list, so a reset config is indistinguishable from a fresh one. */
+  if (self->n_protocol_order > 0)
+    g_key_file_set_integer_list (keyfile, CONFIG_GROUP, "ProtocolOrder",
+                                 self->protocol_order, self->n_protocol_order);
+  else
+    g_key_file_remove_key (keyfile, CONFIG_GROUP, "ProtocolOrder", NULL);
 
   g_debug ("NdConfig: Saving values - WfdP2p=%s, WfdMice=%s, Cc=%s, Ap=%s",
            self->wfd_p2p_enabled ? "true" : "false",
@@ -288,5 +328,52 @@ nd_config_set_ap_enabled (NdConfig *config,
            config->ap_enabled ? "true" : "false");
 
   config->ap_enabled = enabled;
+  nd_config_save_to_user_file (config);
+}
+
+const gint *
+nd_config_get_protocol_order (NdConfig *config,
+                              gsize    *n_order)
+{
+  g_return_val_if_fail (ND_IS_CONFIG (config), NULL);
+
+  if (n_order != NULL)
+    *n_order = config->n_protocol_order;
+
+  return config->protocol_order;
+}
+
+static gboolean
+protocol_order_equal (const gint *a, gsize na, const gint *b, gsize nb)
+{
+  if (na != nb)
+    return FALSE;
+
+  return na == 0 || memcmp (a, b, na * sizeof (gint)) == 0;
+}
+
+void
+nd_config_set_protocol_order (NdConfig   *config,
+                              const gint *order,
+                              gsize       n_order)
+{
+  g_return_if_fail (ND_IS_CONFIG (config));
+  g_return_if_fail (n_order == 0 || order != NULL);
+
+  if (protocol_order_equal (config->protocol_order, config->n_protocol_order,
+                            order, n_order))
+    return;
+
+  g_debug ("NdConfig: Setting ProtocolOrder = %" G_GSIZE_FORMAT " entries", n_order);
+
+  g_clear_pointer (&config->protocol_order, g_free);
+  config->n_protocol_order = 0;
+
+  if (n_order > 0)
+    {
+      config->protocol_order = g_memdup2 (order, n_order * sizeof (gint));
+      config->n_protocol_order = n_order;
+    }
+
   nd_config_save_to_user_file (config);
 }

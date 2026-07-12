@@ -25,18 +25,18 @@
           </object>
         </child>
         <property name="content">
-          <object class="AdwViewStack" id="main_stack">
+          <object class="GtkStack" id="main_stack">
 
 
             <!-- No network adapter found -->
             <child>
-              <object class="AdwViewStackPage">
+              <object class="GtkStackPage">
                 <property name="name">no-adapter</property>
                 <property name="child">
                   <object class="AdwStatusPage">
                     <property name="icon-name">network-wireless-no-route-symbolic</property>
                     <property name="title" translatable="yes">No Network Adapter Found</property>
-                    <property name="description" translatable="yes">Please enable a wireless or wired network adapter to discover displays.</property>
+                    <property name="description" translatable="yes">Enable a wireless or wired network adapter to discover displays</property>
                   </object>
                 </property>
               </object>
@@ -44,13 +44,24 @@
 
             <!-- No protocols enabled -->
             <child>
-              <object class="AdwViewStackPage">
+              <object class="GtkStackPage">
                 <property name="name">no-protocols</property>
                 <property name="child">
                   <object class="AdwStatusPage">
-                    <property name="icon-name">preferences-system-symbolic</property>
+                    <property name="icon-name">dialog-information-symbolic</property>
                     <property name="title" translatable="yes">No Protocols Enabled</property>
-                    <property name="description" translatable="yes">Open Preferences from the main menu and enable at least one discovery protocol.</property>
+                    <property name="description" translatable="yes">Enable at least one discovery protocol</property>
+                    <property name="child">
+                      <object class="GtkButton">
+                        <property name="label" translatable="yes">Open Preferences</property>
+                        <property name="action-name">win.preferences</property>
+                        <property name="halign">center</property>
+                        <style>
+                          <class name="suggested-action"/>
+                          <class name="pill"/>
+                        </style>
+                      </object>
+                    </property>
                   </object>
                 </property>
               </object>
@@ -58,7 +69,7 @@
 
             <!-- Main displays view -->
             <child>
-              <object class="AdwViewStackPage">
+              <object class="GtkStackPage">
                 <property name="name">displays</property>
                 <property name="child">
                   <object class="AdwPreferencesPage" id="preferences_page">
@@ -66,7 +77,11 @@
                       <object class="AdwPreferencesGroup" id="displays_group">
                         <property name="title" translatable="yes">Visible Displays</property>
                         <property name="header-suffix">
-                          <object class="AdwSpinner" id="find_spinner"/>
+                          <object class="AdwSpinner" id="find_spinner">
+                            <accessibility>
+                              <property name="label" translatable="yes">Searching for displays</property>
+                            </accessibility>
+                          </object>
                         </property>
                         <child>
                           <object class="AdwActionRow" id="placeholder_row">

@@ -43,4 +43,15 @@ void                  nd_meta_sink_set_preferred_protocol (NdMetaSink *meta_sink
                                                            gint        protocol);
 gint                  nd_meta_sink_get_preferred_protocol (NdMetaSink *meta_sink);
 
+/* Rank the protocols for THIS display, most preferred first — the per-display
+ * override of the built-in priority (which is a hardcoded constant per sink type
+ * and so cannot express a user's choice). Pass NULL/0 to fall back to it. A
+ * protocol the user ranked outranks every unranked one; the unranked keep their
+ * built-in order among themselves. */
+void                  nd_meta_sink_set_protocol_order (NdMetaSink *meta_sink,
+                                                       const gint *order,
+                                                       gsize       n_order);
+const gint          * nd_meta_sink_get_protocol_order (NdMetaSink *meta_sink,
+                                                       gsize      *n_order);
+
 G_END_DECLS

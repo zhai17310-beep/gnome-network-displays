@@ -18,10 +18,10 @@ nd_pretty_protocol_name (NdSinkProtocol protocol)
       return _("Dummy Chromecast (Internal)");
 
     case ND_SINK_PROTOCOL_WFD_P2P:
-      return _("Miracast (Wi‑Fi Direct)");
+      return _("Miracast (Direct)");
 
     case ND_SINK_PROTOCOL_WFD_MICE:
-      return _("Miracast (mDNS)");
+      return _("Miracast (Network)");
 
     case ND_SINK_PROTOCOL_CC:
       return _("Chromecast");
@@ -30,7 +30,7 @@ nd_pretty_protocol_name (NdSinkProtocol protocol)
       return _("AirPlay protocol");
 
     default:
-      return _("Unknown");
+      return C_("protocol", "Unknown");
     }
 }
 
@@ -90,96 +90,76 @@ nd_pretty_state_name (NdSinkState state)
     return _("Connecting…");
 
   if (state & ND_SINK_STATE_WAIT_P2P)
-    return _("Establishing P2P…");
+    return _("Connecting directly…");
 
   if (state & ND_SINK_STATE_ENSURE_FIREWALL)
     return _("Checking firewall…");
 
-  return _("Unknown");
+  return C_("state", "Unknown");
 }
 
-/* All WFD CEA, VESA and HH modes; width 0 means "let the sink decide".
+/* All distinct display SIZES the sink may be asked for; width 0 means "let the
+ * sink decide". Frame rate is a separate choice (see framerate_options), so a
+ * size appears exactly once no matter how many rates its WFD table entries list.
  *
- * The single automatic entry and a short list of the most common resolutions
- * (with friendly labels) lead; the remaining CEA/VESA/HH modes (technical
- * labels) follow in the ND_RESOLUTION_GROUP_MORE tail. nd_resolution_menu_new()
- * lays these three groups out as a section, a section and a submenu. The four
- * 60 Hz progressive modes promoted into the common list are deliberately absent
- * from the tail so they are not offered twice. Interlaced variants that share a
- * progressive twin are likewise omitted: the win.set-resolution target carries
- * only (width, height, frequency), so an "(i)" entry resolves to the same action
- * and would double-mark the current selection. */
+ * The single automatic entry and a short list of the most common sizes (with
+ * friendly labels) lead; the remaining sizes (technical "W × H" labels) follow
+ * in the ND_RESOLUTION_GROUP_MORE tail. nd_resolution_menu_new() lays these
+ * three groups out as a section, a section and a submenu. The frequency field is
+ * unused for sizes (kept 0), so the shared NdResolutionOption struct still fits. */
 static const NdResolutionOption resolution_options[] = {
-  {    0,    0,  0.0, N_("Automatic"),  ND_RESOLUTION_GROUP_AUTOMATIC },
+  {    0,    0, 0.0, N_("Automatic"),  ND_RESOLUTION_GROUP_AUTOMATIC },
 
-  { 3840, 2160, 60.0, N_("2160p (4K)"), ND_RESOLUTION_GROUP_COMMON },
-  { 2560, 1440, 60.0, N_("1440p"),      ND_RESOLUTION_GROUP_COMMON },
-  { 1920, 1080, 60.0, N_("1080p"),      ND_RESOLUTION_GROUP_COMMON },
-  { 1280,  720, 60.0, N_("720p"),       ND_RESOLUTION_GROUP_COMMON },
+  { 3840, 2160, 0.0, N_("2160p (4K)"), ND_RESOLUTION_GROUP_COMMON },
+  { 2560, 1440, 0.0, N_("1440p"),      ND_RESOLUTION_GROUP_COMMON },
+  { 1920, 1080, 0.0, N_("1080p"),      ND_RESOLUTION_GROUP_COMMON },
+  { 1280,  720, 0.0, N_("720p"),       ND_RESOLUTION_GROUP_COMMON },
 
-  { 3840, 2160, 50.0, "3840 × 2160 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
-  { 3840, 2160, 30.0, "3840 × 2160 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 3840, 2160, 25.0, "3840 × 2160 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
-  { 3840, 2160, 24.0, "3840 × 2160 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
-  { 4096, 2160, 60.0, "4096 × 2160 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 4096, 2160, 50.0, "4096 × 2160 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
-  { 4096, 2160, 30.0, "4096 × 2160 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 4096, 2160, 25.0, "4096 × 2160 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
-  { 4096, 2160, 24.0, "4096 × 2160 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1920, 1080, 50.0, "1920 × 1080 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1920, 1080, 30.0, "1920 × 1080 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1920, 1080, 25.0, "1920 × 1080 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1920, 1080, 24.0, "1920 × 1080 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  720, 50.0, "1280 × 720 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  720, 30.0, "1280 × 720 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  720, 25.0, "1280 × 720 @ 25Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  720, 24.0, "1280 × 720 @ 24Hz", ND_RESOLUTION_GROUP_MORE },
-  {  720,  576, 50.0, "720 × 576 @ 50Hz", ND_RESOLUTION_GROUP_MORE },
-  {  720,  480, 60.0, "720 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  640,  480, 60.0, "640 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 2560, 1600, 60.0, "2560 × 1600 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 2560, 1600, 30.0, "2560 × 1600 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 2560, 1440, 30.0, "2560 × 1440 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1920, 1200, 30.0, "1920 × 1200 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1680, 1050, 60.0, "1680 × 1050 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1680, 1050, 30.0, "1680 × 1050 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1680, 1024, 30.0, "1680 × 1024 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1600, 1200, 60.0, "1600 × 1200 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1600, 1200, 30.0, "1600 × 1200 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1600,  900, 60.0, "1600 × 900 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1600,  900, 30.0, "1600 × 900 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1440,  900, 60.0, "1440 × 900 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1440,  900, 30.0, "1440 × 900 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1400, 1050, 60.0, "1400 × 1050 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1400, 1050, 30.0, "1400 × 1050 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1366,  768, 60.0, "1366 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1366,  768, 30.0, "1366 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1360,  768, 60.0, "1360 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1360,  768, 30.0, "1360 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280, 1024, 60.0, "1280 × 1024 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280, 1024, 30.0, "1280 × 1024 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  800, 60.0, "1280 × 800 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  800, 30.0, "1280 × 800 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  768, 60.0, "1280 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1280,  768, 30.0, "1280 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1152,  864, 60.0, "1152 × 864 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1152,  864, 30.0, "1152 × 864 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1024,  768, 60.0, "1024 × 768 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  { 1024,  768, 30.0, "1024 × 768 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  800,  600, 60.0, "800 × 600 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  800,  600, 30.0, "800 × 600 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  960,  540, 60.0, "960 × 540 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  960,  540, 30.0, "960 × 540 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  864,  480, 60.0, "864 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  864,  480, 30.0, "864 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  854,  480, 60.0, "854 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  854,  480, 30.0, "854 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  848,  480, 60.0, "848 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  848,  480, 30.0, "848 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  800,  480, 60.0, "800 × 480 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  800,  480, 30.0, "800 × 480 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
-  {  640,  360, 60.0, "640 × 360 @ 60Hz", ND_RESOLUTION_GROUP_MORE },
-  {  640,  360, 30.0, "640 × 360 @ 30Hz", ND_RESOLUTION_GROUP_MORE },
+  { 4096, 2160, 0.0, "4096 × 2160", ND_RESOLUTION_GROUP_MORE },
+  { 2560, 1600, 0.0, "2560 × 1600", ND_RESOLUTION_GROUP_MORE },
+  { 1920, 1200, 0.0, "1920 × 1200", ND_RESOLUTION_GROUP_MORE },
+  { 1680, 1050, 0.0, "1680 × 1050", ND_RESOLUTION_GROUP_MORE },
+  { 1680, 1024, 0.0, "1680 × 1024", ND_RESOLUTION_GROUP_MORE },
+  { 1600, 1200, 0.0, "1600 × 1200", ND_RESOLUTION_GROUP_MORE },
+  { 1600,  900, 0.0, "1600 × 900",  ND_RESOLUTION_GROUP_MORE },
+  { 1440,  900, 0.0, "1440 × 900",  ND_RESOLUTION_GROUP_MORE },
+  { 1400, 1050, 0.0, "1400 × 1050", ND_RESOLUTION_GROUP_MORE },
+  { 1366,  768, 0.0, "1366 × 768",  ND_RESOLUTION_GROUP_MORE },
+  { 1360,  768, 0.0, "1360 × 768",  ND_RESOLUTION_GROUP_MORE },
+  { 1280, 1024, 0.0, "1280 × 1024", ND_RESOLUTION_GROUP_MORE },
+  { 1280,  800, 0.0, "1280 × 800",  ND_RESOLUTION_GROUP_MORE },
+  { 1280,  768, 0.0, "1280 × 768",  ND_RESOLUTION_GROUP_MORE },
+  { 1152,  864, 0.0, "1152 × 864",  ND_RESOLUTION_GROUP_MORE },
+  { 1024,  768, 0.0, "1024 × 768",  ND_RESOLUTION_GROUP_MORE },
+  {  960,  540, 0.0, "960 × 540",   ND_RESOLUTION_GROUP_MORE },
+  {  864,  480, 0.0, "864 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  854,  480, 0.0, "854 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  848,  480, 0.0, "848 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  800,  600, 0.0, "800 × 600",   ND_RESOLUTION_GROUP_MORE },
+  {  800,  480, 0.0, "800 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  720,  576, 0.0, "720 × 576",   ND_RESOLUTION_GROUP_MORE },
+  {  720,  480, 0.0, "720 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  640,  480, 0.0, "640 × 480",   ND_RESOLUTION_GROUP_MORE },
+  {  640,  360, 0.0, "640 × 360",   ND_RESOLUTION_GROUP_MORE },
+};
+
+/* The frame rates offered in their own menu. 0 = automatic: the receiver's own
+ * rate where it reports one (a Miracast sink's native mode), else 30 Hz. A rate
+ * is only a request: an unrepresentable (size, rate) pair is snapped to a legal
+ * WFD mode at selection time. */
+typedef struct
+{
+  gdouble     frequency;   /* 0 = automatic */
+  const char *label;
+} NdFramerateOption;
+
+static const NdFramerateOption framerate_options[] = {
+  {  0.0, N_("Automatic") },
+  { 24.0, N_("24 Hz") },
+  { 25.0, N_("25 Hz") },
+  { 30.0, N_("30 Hz") },
+  { 50.0, N_("50 Hz") },
+  { 60.0, N_("60 Hz") },
 };
 
 const NdResolutionOption *
@@ -189,10 +169,9 @@ nd_resolution_options_get (gsize *n_options)
   return resolution_options;
 }
 
-/* Build one resolution item, marking it with a trailing check when it is the
- * current selection. The label is translated here: the friendly common and
- * automatic entries are marked with N_() in the table above, while the
- * technical mode labels pass through gettext() unchanged. */
+/* Build one resolution (size) item, marking it with a trailing check when it is
+ * the current selection. Friendly common and automatic labels are marked with
+ * N_() in the table above; the technical "W × H" labels pass through unchanged. */
 static GMenuItem *
 nd_resolution_item_new (const NdResolutionOption *opt,
                         const gchar              *uuid,
@@ -204,18 +183,16 @@ nd_resolution_item_new (const NdResolutionOption *opt,
   GMenuItem *item = g_menu_item_new (label, NULL);
 
   g_menu_item_set_action_and_target_value (item, "win.set-resolution",
-                                           g_variant_new ("(suud)", uuid,
+                                           g_variant_new ("(suu)", uuid,
                                                           opt->width,
-                                                          opt->height,
-                                                          opt->frequency));
+                                                          opt->height));
   return item;
 }
 
 GMenu *
 nd_resolution_menu_new (const gchar *uuid,
                         guint        width,
-                        guint        height,
-                        gdouble      frequency)
+                        guint        height)
 {
   g_autoptr(GMenu) menu = g_menu_new ();
   g_autoptr(GMenu) common = g_menu_new ();
@@ -229,9 +206,7 @@ nd_resolution_menu_new (const gchar *uuid,
   for (gsize i = 0; i < n_options; i++)
     {
       const NdResolutionOption *opt = &options[i];
-      gboolean selected = (width == opt->width &&
-                           height == opt->height &&
-                           (int) frequency == (int) opt->frequency);
+      gboolean selected = (width == opt->width && height == opt->height);
       g_autoptr(GMenuItem) item = nd_resolution_item_new (opt, uuid, selected);
 
       switch (opt->group)
@@ -274,13 +249,338 @@ nd_resolution_menu_new (const gchar *uuid,
   return g_steal_pointer (&menu);
 }
 
+/* The frame-rate chooser: "Automatic" in its own leading section, then the
+ * explicit rates. The entry matching @frequency (0 = automatic) is checked.
+ * The "win.set-framerate" target is (uuid, frequency); the handler keeps the
+ * display's chosen size, so rate and size are set independently. Transfer full. */
+GMenu *
+nd_framerate_menu_new (const gchar *uuid,
+                       gdouble      frequency)
+{
+  g_autoptr(GMenu) menu = g_menu_new ();
+  g_autoptr(GMenu) automatic_section = g_menu_new ();
+  g_autoptr(GMenu) rates = g_menu_new ();
+
+  for (gsize i = 0; i < G_N_ELEMENTS (framerate_options); i++)
+    {
+      const NdFramerateOption *opt = &framerate_options[i];
+      gboolean selected = ((gint) frequency == (gint) opt->frequency);
+      const gchar *base = _(opt->label);
+      g_autofree gchar *label = selected ? g_strdup_printf ("%s ✓", base) :
+                                g_strdup (base);
+      g_autoptr(GMenuItem) item = g_menu_item_new (label, NULL);
+
+      g_menu_item_set_action_and_target_value (item, "win.set-framerate",
+                                               g_variant_new ("(sd)", uuid,
+                                                              opt->frequency));
+
+      if (opt->frequency == 0.0)
+        g_menu_append_item (automatic_section, item);
+      else
+        g_menu_append_item (rates, item);
+    }
+
+  g_menu_append_section (menu, NULL, G_MENU_MODEL (automatic_section));
+  g_menu_append_section (menu, NULL, G_MENU_MODEL (rates));
+
+  return g_steal_pointer (&menu);
+}
+
+/* The label for the currently selected size, to show on the settings row itself
+* (the same wording the menu uses). "Automatic" for 0×0; a plain "W × H" for a
+* size absent from the table (should not arise from the menu). Transfer full. */
+static gchar *
+nd_resolution_current_label (guint width, guint height)
+{
+  gsize n = 0;
+  const NdResolutionOption *opts = nd_resolution_options_get (&n);
+
+  for (gsize i = 0; i < n; i++)
+    if (opts[i].width == width && opts[i].height == height)
+      return g_strdup (_(opts[i].label));
+
+  if (width == 0 || height == 0)
+    return g_strdup (_("Automatic"));
+
+  return g_strdup_printf ("%u × %u", width, height);
+}
+
+/* The label for the currently selected frame rate, to show on the settings row.
+ * "Automatic" for 0; a plain "N Hz" for a rate absent from the table.
+ * Transfer full. */
+static gchar *
+nd_framerate_current_label (gdouble frequency)
+{
+  for (gsize i = 0; i < G_N_ELEMENTS (framerate_options); i++)
+    if ((gint) frequency == (gint) framerate_options[i].frequency)
+      return g_strdup (_(framerate_options[i].label));
+
+  if (frequency <= 0.0)
+    return g_strdup (_("Automatic"));
+
+  return g_strdup_printf ("%.0f Hz", frequency);
+}
+
 /* ------------------------------------------------------------
  * The shared per-display settings dialog
  * ------------------------------------------------------------ */
 
-#define ND_SETTINGS_RESOLUTION_BUTTON "nd-settings-resolution-button"
-#define ND_SETTINGS_PROTOCOL_BUTTON "nd-settings-protocol-button"
-#define ND_SETTINGS_PROTOCOL_ROW "nd-settings-protocol-row"
+/* The dialog's state, on the dialog. */
+#define ND_SETTINGS_DATA_KEY "nd-settings-data"
+
+typedef struct
+{
+  GtkMenuButton *resolution_button;         /* borrowed from the dialog */
+  GtkMenuButton *framerate_button;          /* borrowed from the dialog */
+  AdwComboRow   *protocol_row;              /* borrowed: the single override chooser */
+
+  GArray        *protocols;                 /* NdProtocolEntry offered; combo index i+1 -> [i] */
+  gchar         *signature;                 /* of the last-built protocol model, to skip no-op rebuilds */
+  gchar         *video_signature;           /* of the last-built resolution/frame-rate menus */
+  gboolean       updating;                  /* set while we set :selected, so the handler does
+                                               not treat our own change as the user's */
+  gboolean       in_override_cb;            /* set while dispatching a user override pick, so a
+                                               synchronous rebuild does not re-seed the combo
+                                               out from under the list-view still activating it */
+
+  NdProtocolOverrideFunc on_override;
+  gpointer               user_data;         /* borrowed: the caller outlives the dialog */
+} NdSettingsData;
+
+static void
+nd_settings_data_free (gpointer user_data)
+{
+  NdSettingsData *data = user_data;
+
+  g_clear_pointer (&data->protocols, g_array_unref);
+  g_clear_pointer (&data->signature, g_free);
+  g_clear_pointer (&data->video_signature, g_free);
+  g_free (data);
+}
+
+/* The status word shown under the chooser for the protocol at combo index
+ * @selected (0 = Automatic). Transfer none. */
+static const gchar *
+nd_settings_override_status (NdSettingsData *data, guint selected)
+{
+  const NdProtocolEntry *e;
+
+  if (selected == 0 || selected > data->protocols->len)
+    return _("Follows the global protocol order");
+
+  e = &g_array_index (data->protocols, NdProtocolEntry, selected - 1);
+
+  if (e->discovered && !e->unproven)
+    return _("Discovered");
+
+  /* Discovered-but-unproven, or a protocol being forced onto a known address. */
+  if (e->discovered || e->forcible)
+    return _("Selected — not yet confirmed");
+
+  /* Enabled and preferred, but not present (e.g. Miracast P2P not found yet):
+   * the pick is remembered and used once the display announces it. */
+  return _("Not detected");
+}
+
+/* The dropdown label for @e: the protocol name plus a marker of where it stands,
+ * so detected, forced and not-detected protocols are told apart at a glance.
+ * Transfer full. */
+static gchar *
+nd_settings_protocol_label (const NdProtocolEntry *e)
+{
+  const gchar *name = nd_pretty_protocol_name ((NdSinkProtocol) e->protocol);
+
+  /* A dash, not parentheses: a protocol name may itself be parenthesised
+   * ("Miracast (P2P)"), and a second bracket reads badly. */
+  if (e->discovered && !e->unproven)
+    return g_strdup_printf (_("%s — detected"), name);
+  if (e->discovered)                    /* forced, awaiting a successful stream */
+    return g_strdup_printf (_("%s — selected"), name);
+  if (e->forcible)                      /* not detected, but selecting forces it */
+    return g_strdup_printf (_("%s — try anyway"), name);
+  return g_strdup_printf (_("%s — not detected"), name);
+}
+
+/* The user picked an entry in the override chooser. Index 0 is Automatic
+ * (protocol -1); the rest map to the offered protocols. */
+static void
+nd_settings_override_selected_cb (AdwComboRow *row,
+                                  GParamSpec  *pspec,
+                                  gpointer     user_data)
+{
+  NdSettingsData *data = user_data;
+  guint selected;
+  gint protocol;
+
+  /* Our own set_selected(): not a user choice. */
+  if (data->updating)
+    return;
+
+  selected = adw_combo_row_get_selected (row);
+  if (selected == 0 || selected > data->protocols->len)
+    protocol = -1;
+  else
+    protocol = g_array_index (data->protocols, NdProtocolEntry, selected - 1).protocol;
+
+  adw_action_row_set_subtitle (ADW_ACTION_ROW (row),
+                               nd_settings_override_status (data, selected));
+
+  /* on_override applies the pick synchronously — in the client that activates a
+   * D-Bus action whose handler rebuilds this very dialog, re-entering
+   * nd_settings_apply(). Guard so that rebuild does not swap the combo's model
+   * while its GtkListView is still mid-activation (a use-after-free of the list
+   * item — the crash on selecting an override). */
+  if (data->on_override != NULL)
+    {
+      data->in_override_cb = TRUE;
+      data->on_override (protocol, data->user_data);
+      data->in_override_cb = FALSE;
+    }
+}
+
+/* The one place the dialog's changing parts are filled in: @force rebuilds even
+ * when nothing changed (that is how present() seeds it). */
+static void
+nd_settings_apply (NdSettingsData        *data,
+                   GtkWidget             *dialog,
+                   const gchar           *display_name,
+                   GMenuModel            *resolution_menu,
+                   GMenuModel            *framerate_menu,
+                   guint                  width,
+                   guint                  height,
+                   gdouble                frequency,
+                   const NdProtocolEntry *protocols,
+                   gsize                  n_protocols,
+                   gint                   current_override,
+                   gboolean               force)
+{
+  g_autoptr(GString) sig = NULL;
+  g_autoptr(GtkStringList) model = NULL;
+  g_autofree gchar *video_sig = NULL;
+  guint selected_index = 0;
+
+  /* Re-entered from the user's own override selection (see the guard in
+   * nd_settings_override_selected_cb): the combo already shows the pick, and
+   * re-seeding its model here would free the list item the combo is still
+   * activating. Skip; the daemon's echo of the applied protocol refreshes the
+   * labels on the next, non-re-entrant update. */
+  if (data->in_override_cb)
+    return;
+
+  /* A display can rename itself while the dialog is open. */
+  if (display_name != NULL && *display_name != '\0')
+    adw_dialog_set_title (ADW_DIALOG (dialog), display_name);
+
+  /* Show the current video picks on the rows themselves and in the menus, but
+  * only when they actually changed: replacing a menu model closes an open
+  * resolution or frame-rate popover, so an unrelated refresh (a protocol
+  * discovered, streaming state, discovery toggled) must not touch them. The
+  * two menus are built solely from the size and rate (and the fixed uuid). */
+  video_sig = g_strdup_printf ("%ux%u@%d", width, height, (gint) frequency);
+  if (force || data->video_signature == NULL ||
+      !g_str_equal (video_sig, data->video_signature))
+    {
+      g_clear_pointer (&data->video_signature, g_free);
+      data->video_signature = g_strdup (video_sig);
+
+      if (data->resolution_button != NULL)
+        {
+          g_autofree gchar *label = nd_resolution_current_label (width, height);
+          gtk_menu_button_set_menu_model (data->resolution_button, resolution_menu);
+          gtk_menu_button_set_label (data->resolution_button, label);
+        }
+
+      if (data->framerate_button != NULL)
+        {
+          g_autofree gchar *label = nd_framerate_current_label (frequency);
+          gtk_menu_button_set_menu_model (data->framerate_button, framerate_menu);
+          gtk_menu_button_set_label (data->framerate_button, label);
+        }
+    }
+
+  /* Skip a no-op rebuild so a periodic refresh does not close an open popover:
+   * the signature folds in the offered protocols, their status and the override. */
+  sig = g_string_new (NULL);
+  g_string_append_printf (sig, "o:%d", current_override);
+  for (gsize i = 0; i < n_protocols; i++)
+    g_string_append_printf (sig, "|%d:%d%d%d", protocols[i].protocol,
+                            protocols[i].discovered, protocols[i].unproven,
+                            protocols[i].forcible);
+
+  if (!force && data->signature != NULL && g_str_equal (sig->str, data->signature))
+    return;
+
+  g_clear_pointer (&data->signature, g_free);
+  data->signature = g_strdup (sig->str);
+
+  /* Remember the offered protocols (combo index i+1 -> protocols[i]). */
+  g_array_set_size (data->protocols, 0);
+  if (protocols != NULL && n_protocols > 0)
+    g_array_append_vals (data->protocols, protocols, n_protocols);
+
+  /* Automatic, then one entry per offered protocol, each tagged detected /
+   * forced / force / not-detected so the state is clear while browsing. */
+  model = gtk_string_list_new (NULL);
+  gtk_string_list_append (model, _("Automatic"));
+  for (gsize i = 0; i < n_protocols; i++)
+    {
+      g_autofree gchar *label = nd_settings_protocol_label (&protocols[i]);
+
+      gtk_string_list_append (model, label);
+
+      if (current_override == protocols[i].protocol)
+        selected_index = (guint) (i + 1);
+    }
+
+  /* An override the display no longer offers (e.g. it was forced, then went
+   * offline) would otherwise show as "Automatic" and could not be cleared from
+   * the dialog. List it too, so it reads as the active pick and choosing
+   * Automatic clears it. */
+  if (current_override >= 0 && selected_index == 0)
+    {
+      NdProtocolEntry extra = { current_override, FALSE, FALSE, FALSE };
+      g_autofree gchar *label = nd_settings_protocol_label (&extra);
+
+      g_array_append_val (data->protocols, extra);
+      gtk_string_list_append (model, label);
+      selected_index = data->protocols->len;   /* combo index = array length (1-based) */
+    }
+
+  data->updating = TRUE;
+  adw_combo_row_set_model (data->protocol_row, G_LIST_MODEL (model));
+  adw_combo_row_set_selected (data->protocol_row, selected_index);
+  data->updating = FALSE;
+
+  adw_action_row_set_subtitle (ADW_ACTION_ROW (data->protocol_row),
+                               nd_settings_override_status (data, selected_index));
+}
+
+/* The dropdown list items must not ellipsize, so the popover widens to show a
+ * full "Miracast (P2P) — not detected" instead of clipping it. (The collapsed
+ * row keeps AdwComboRow's default factory, which may ellipsize the one selected
+ * value if the dialog is narrow.) */
+static void
+nd_settings_combo_setup_cb (GtkSignalListItemFactory *factory,
+                            GtkListItem              *item,
+                            gpointer                  user_data)
+{
+  GtkWidget *label = gtk_label_new (NULL);
+
+  gtk_label_set_xalign (GTK_LABEL (label), 0.0);
+  gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_NONE);
+  gtk_list_item_set_child (item, label);
+}
+
+static void
+nd_settings_combo_bind_cb (GtkSignalListItemFactory *factory,
+                           GtkListItem              *item,
+                           gpointer                  user_data)
+{
+  GtkWidget *label = gtk_list_item_get_child (item);
+  GtkStringObject *obj = gtk_list_item_get_item (item);
+
+  gtk_label_set_label (GTK_LABEL (label), gtk_string_object_get_string (obj));
+}
 
 /* One row: a label and the menu button that opens @menu. */
 static AdwActionRow *
@@ -291,9 +591,13 @@ settings_row_new (const gchar *title, GtkMenuButton **out_button)
 
   adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), title);
   adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
+  adw_preferences_row_set_use_underline (ADW_PREFERENCES_ROW (row), TRUE);
 
+  /* The button carries the current value as its label; keep the dropdown arrow
+   * beside it so the row still reads as a chooser. */
   gtk_widget_add_css_class (GTK_WIDGET (button), "flat");
   gtk_widget_set_valign (GTK_WIDGET (button), GTK_ALIGN_CENTER);
+  gtk_menu_button_set_always_show_arrow (button, TRUE);
   adw_action_row_add_suffix (row, GTK_WIDGET (button));
   adw_action_row_set_activatable_widget (row, GTK_WIDGET (button));
 
@@ -302,79 +606,660 @@ settings_row_new (const gchar *title, GtkMenuButton **out_button)
 }
 
 void
-nd_display_settings_dialog_update (GtkWidget   *dialog,
-                                   const gchar *display_name,
-                                   GMenuModel  *resolution_menu,
-                                   GMenuModel  *protocol_menu)
+nd_display_settings_dialog_update (GtkWidget             *dialog,
+                                   const gchar           *display_name,
+                                   GMenuModel            *resolution_menu,
+                                   GMenuModel            *framerate_menu,
+                                   guint                  width,
+                                   guint                  height,
+                                   gdouble                frequency,
+                                   const NdProtocolEntry *protocols,
+                                   gsize                  n_protocols,
+                                   gint                   current_override)
 {
-  GtkMenuButton *resolution_button;
-  GtkMenuButton *protocol_button;
-  GtkWidget *protocol_row;
+  NdSettingsData *data;
 
   if (dialog == NULL)
     return;
 
-  /* A display can rename itself while the dialog is open. */
-  if (display_name && *display_name)
-    adw_alert_dialog_set_heading (ADW_ALERT_DIALOG (dialog), display_name);
+  data = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_DATA_KEY);
+  if (data == NULL)
+    return;
 
-  resolution_button = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_RESOLUTION_BUTTON);
-  protocol_button = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_BUTTON);
-  protocol_row = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_ROW);
-
-  if (resolution_button != NULL)
-    gtk_menu_button_set_menu_model (resolution_button, resolution_menu);
-
-  /* No protocol choice (a single-protocol display, or none forcible): hide the
-   * row rather than offer an empty menu. */
-  if (protocol_button != NULL)
-    gtk_menu_button_set_menu_model (protocol_button, protocol_menu);
-  if (protocol_row != NULL)
-    gtk_widget_set_visible (protocol_row, protocol_menu != NULL);
+  nd_settings_apply (data, dialog, display_name, resolution_menu, framerate_menu,
+                     width, height, frequency,
+                     protocols, n_protocols, current_override, FALSE);
 }
 
 GtkWidget *
-nd_display_settings_dialog_present (GtkWidget   *parent,
-                                    const gchar *display_name,
-                                    GMenuModel  *resolution_menu,
-                                    GMenuModel  *protocol_menu)
+nd_display_settings_dialog_present (GtkWidget             *parent,
+                                    const gchar           *display_name,
+                                    GMenuModel            *resolution_menu,
+                                    GMenuModel            *framerate_menu,
+                                    guint                  width,
+                                    guint                  height,
+                                    gdouble                frequency,
+                                    const NdProtocolEntry *protocols,
+                                    gsize                  n_protocols,
+                                    gint                   current_override,
+                                    NdProtocolOverrideFunc on_override,
+                                    gpointer               user_data)
 {
   AdwDialog *dialog;
-  AdwPreferencesGroup *group;
+  AdwPreferencesPage *page;
+  AdwPreferencesGroup *video_group;
+  AdwPreferencesGroup *protocol_group;
   AdwActionRow *resolution_row;
-  AdwActionRow *protocol_row;
+  AdwActionRow *framerate_row;
   GtkMenuButton *resolution_button = NULL;
-  GtkMenuButton *protocol_button = NULL;
+  GtkMenuButton *framerate_button = NULL;
+  AdwComboRow *protocol_row;
+  NdSettingsData *data;
 
   g_return_val_if_fail (GTK_IS_WIDGET (parent), NULL);
 
-  dialog = adw_alert_dialog_new ((display_name && *display_name) ?
-                                 display_name : _("Display Settings"),
-                                 NULL);
+  dialog = ADW_DIALOG (adw_preferences_dialog_new ());
+  adw_dialog_set_title (dialog, (display_name && *display_name) ?
+                        display_name : _("Display Settings"));
 
-  group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+  page = ADW_PREFERENCES_PAGE (adw_preferences_page_new ());
 
-  resolution_row = settings_row_new (_("Resolution"), &resolution_button);
-  adw_preferences_group_add (group, GTK_WIDGET (resolution_row));
+  /* Video: resolution and frame rate, chosen independently. */
+  video_group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+  adw_preferences_group_set_title (video_group, _("Video"));
+  adw_preferences_group_set_description (video_group,
+                                         _("Automatic follows what the display negotiates. "
+                                           "Changes apply the next time you connect"));
 
-  protocol_row = settings_row_new (_("Streaming Protocol"), &protocol_button);
-  adw_preferences_group_add (group, GTK_WIDGET (protocol_row));
+  resolution_row = settings_row_new (_("_Resolution"), &resolution_button);
+  adw_preferences_group_add (video_group, GTK_WIDGET (resolution_row));
 
-  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), GTK_WIDGET (group));
-  adw_alert_dialog_add_response (ADW_ALERT_DIALOG (dialog), "close", _("Close"));
-  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "close");
-  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "close");
+  framerate_row = settings_row_new (_("_Frame Rate"), &framerate_button);
+  adw_preferences_group_add (video_group, GTK_WIDGET (framerate_row));
 
-  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_RESOLUTION_BUTTON, resolution_button);
-  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_BUTTON, protocol_button);
-  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_ROW, protocol_row);
+  adw_preferences_page_add (page, video_group);
 
-  nd_display_settings_dialog_update (GTK_WIDGET (dialog), display_name,
-                                     resolution_menu, protocol_menu);
+  /* Streaming protocol: a single per-display override. Automatic follows the
+   * global protocol order set in Preferences; forcing a not-yet-detected
+   * protocol is folded into the same chooser. */
+  protocol_group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+  adw_preferences_group_set_title (protocol_group, _("Streaming Protocol"));
+  adw_preferences_group_set_description (protocol_group,
+                                         _("Automatic follows the global protocol order"));
+
+  protocol_row = ADW_COMBO_ROW (adw_combo_row_new ());
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (protocol_row), _("_Protocol"));
+  adw_preferences_row_set_use_underline (ADW_PREFERENCES_ROW (protocol_row), TRUE);
+  adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (protocol_row), FALSE);
+  {
+    GtkListItemFactory *factory = gtk_signal_list_item_factory_new ();
+
+    g_signal_connect (factory, "setup", G_CALLBACK (nd_settings_combo_setup_cb), NULL);
+    g_signal_connect (factory, "bind", G_CALLBACK (nd_settings_combo_bind_cb), NULL);
+    adw_combo_row_set_list_factory (protocol_row, factory);
+    g_object_unref (factory);
+  }
+  adw_preferences_group_add (protocol_group, GTK_WIDGET (protocol_row));
+  adw_preferences_page_add (page, protocol_group);
+
+  adw_preferences_dialog_add (ADW_PREFERENCES_DIALOG (dialog), page);
+
+  data = g_new0 (NdSettingsData, 1);
+  data->resolution_button = resolution_button;
+  data->framerate_button = framerate_button;
+  data->protocol_row = protocol_row;
+  data->protocols = g_array_new (FALSE, FALSE, sizeof (NdProtocolEntry));
+  data->on_override = on_override;
+  data->user_data = user_data;
+
+  g_signal_connect (protocol_row, "notify::selected",
+                    G_CALLBACK (nd_settings_override_selected_cb), data);
+
+  g_object_set_data_full (G_OBJECT (dialog), ND_SETTINGS_DATA_KEY,
+                          data, nd_settings_data_free);
+
+  nd_settings_apply (data, GTK_WIDGET (dialog), display_name, resolution_menu,
+                     framerate_menu, width, height, frequency,
+                     protocols, n_protocols, current_override, TRUE);
 
   adw_dialog_present (dialog, parent);
 
   return GTK_WIDGET (dialog);
+}
+/* ------------------------------------------------------------
+ * NdProtocolOrderEditor: the global drag-to-reorder priority list
+ * ------------------------------------------------------------ */
+
+/* The protocol a row stands for (a plain gint), and drag bookkeeping. */
+#define ND_ORDER_ROW_PROTOCOL_KEY "nd-order-row-protocol"
+#define ND_ORDER_ROW_SWITCH_KEY "nd-order-row-switch"
+#define ND_ORDER_HOTSPOT_X_KEY "nd-order-hotspot-x"
+#define ND_ORDER_HOTSPOT_Y_KEY "nd-order-hotspot-y"
+#define ND_ORDER_DATA_KEY "nd-order-data"
+
+#define ND_ORDER_CSS_DRAGGING "nd-dragging"
+#define ND_ORDER_CSS_DROP_ABOVE "nd-drop-above"
+#define ND_ORDER_CSS_DROP_BELOW "nd-drop-below"
+
+static const char order_css[] =
+  ".nd-order-row.nd-dragging { opacity: 0.5; }"
+  ".nd-order-row.nd-drop-above { box-shadow: inset 0 3px alpha(currentcolor, 0.7); }"
+  ".nd-order-row.nd-drop-below { box-shadow: inset 0 -3px alpha(currentcolor, 0.7); }";
+
+typedef struct
+{
+  GtkListBox *list;                  /* borrowed */
+  GtkWidget  *restore_row;           /* borrowed; NULL when already at default */
+  GArray     *order;                 /* gint, the current order (all protocols) */
+  GArray     *default_order;         /* gint, the built-in order */
+
+  gboolean    drag_active;
+  GtkWidget  *dragged_row;           /* strong ref held for the drag */
+  gboolean    updating;              /* set while we seed a switch, so it does
+                                        not treat our own change as the user's */
+
+  NdProtocolOrderFunc   on_changed;
+  NdProtocolEnabledFunc enabled_fn;  /* NULL = no enable switches */
+  NdProtocolToggledFunc on_toggled;  /* NULL = no enable switches */
+  gpointer              user_data;   /* borrowed */
+} NdOrderEditor;
+
+static void
+nd_order_editor_free (gpointer data)
+{
+  NdOrderEditor *ed = data;
+
+  g_clear_object (&ed->dragged_row);
+  g_clear_pointer (&ed->order, g_array_unref);
+  g_clear_pointer (&ed->default_order, g_array_unref);
+  g_free (ed);
+}
+
+static void
+nd_order_ensure_css (void)
+{
+  static gsize initialized = 0;
+  GdkDisplay *display = gdk_display_get_default ();
+
+  if (display == NULL)
+    return;
+
+  if (g_once_init_enter (&initialized))
+    {
+      g_autoptr(GtkCssProvider) provider = gtk_css_provider_new ();
+
+      gtk_css_provider_load_from_string (provider, order_css);
+      gtk_style_context_add_provider_for_display (display,
+                                                  GTK_STYLE_PROVIDER (provider),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+      g_once_init_leave (&initialized, 1);
+    }
+}
+
+static gboolean
+nd_order_is_default (NdOrderEditor *ed)
+{
+  return ed->order->len == ed->default_order->len &&
+         (ed->order->len == 0 ||
+          memcmp (ed->order->data, ed->default_order->data,
+                  ed->order->len * sizeof (gint)) == 0);
+}
+
+/* Read the rows into ed->order and hand it to the caller; keep the restore row's
+ * sensitivity in step. */
+static void
+nd_order_changed (NdOrderEditor *ed)
+{
+  g_array_set_size (ed->order, 0);
+
+  for (GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (ed->list));
+       child != NULL;
+       child = gtk_widget_get_next_sibling (child))
+    {
+      gpointer p = g_object_get_data (G_OBJECT (child), ND_ORDER_ROW_PROTOCOL_KEY);
+      gint protocol;
+
+      if (p == NULL)   /* the restore row */
+        continue;
+
+      protocol = GPOINTER_TO_INT (p);
+      g_array_append_val (ed->order, protocol);
+    }
+
+  if (ed->restore_row != NULL)
+    gtk_widget_set_sensitive (ed->restore_row, !nd_order_is_default (ed));
+
+  if (ed->on_changed != NULL)
+    ed->on_changed ((const gint *) ed->order->data, ed->order->len, ed->user_data);
+}
+
+static void
+nd_order_row_clear_highlight (GtkWidget *row)
+{
+  gtk_widget_remove_css_class (row, ND_ORDER_CSS_DROP_ABOVE);
+  gtk_widget_remove_css_class (row, ND_ORDER_CSS_DROP_BELOW);
+}
+
+static GdkContentProvider *
+nd_order_drag_prepare_cb (GtkDragSource *source, double x, double y, gpointer user_data)
+{
+  GtkWidget *row = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (source));
+
+  g_object_set_data (G_OBJECT (source), ND_ORDER_HOTSPOT_X_KEY, GINT_TO_POINTER ((gint) x));
+  g_object_set_data (G_OBJECT (source), ND_ORDER_HOTSPOT_Y_KEY, GINT_TO_POINTER ((gint) y));
+
+  return gdk_content_provider_new_typed (G_TYPE_POINTER, row);
+}
+
+static void
+nd_order_drag_begin_cb (GtkDragSource *source, GdkDrag *drag, gpointer user_data)
+{
+  NdOrderEditor *ed = user_data;
+  GtkWidget *row = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (source));
+
+  g_autoptr(GdkPaintable) paintable = gtk_widget_paintable_new (row);
+  gint x = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (source), ND_ORDER_HOTSPOT_X_KEY));
+  gint y = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (source), ND_ORDER_HOTSPOT_Y_KEY));
+
+  ed->drag_active = TRUE;
+  g_set_object (&ed->dragged_row, row);
+
+  gtk_drag_source_set_icon (source, paintable, x, y);
+  gtk_widget_add_css_class (row, ND_ORDER_CSS_DRAGGING);
+}
+
+static void
+nd_order_drag_finished (NdOrderEditor *ed, GtkWidget *row)
+{
+  gtk_widget_remove_css_class (row, ND_ORDER_CSS_DRAGGING);
+  ed->drag_active = FALSE;
+  g_clear_object (&ed->dragged_row);
+}
+
+static void
+nd_order_drag_end_cb (GtkDragSource *source, GdkDrag *drag, gboolean delete_data, gpointer user_data)
+{
+  nd_order_drag_finished (user_data, gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (source)));
+}
+
+static gboolean
+nd_order_drag_cancel_cb (GtkDragSource *source, GdkDrag *drag, GdkDragCancelReason reason, gpointer user_data)
+{
+  nd_order_drag_finished (user_data, gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (source)));
+  return FALSE;
+}
+
+static GdkDragAction
+nd_order_drop_motion_cb (GtkDropTarget *target, double x, double y, gpointer user_data)
+{
+  GtkWidget *row = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (target));
+  gboolean after = (y > gtk_widget_get_height (row) / 2.0);
+
+  gtk_widget_remove_css_class (row, after ? ND_ORDER_CSS_DROP_ABOVE : ND_ORDER_CSS_DROP_BELOW);
+  gtk_widget_add_css_class (row, after ? ND_ORDER_CSS_DROP_BELOW : ND_ORDER_CSS_DROP_ABOVE);
+  return GDK_ACTION_MOVE;
+}
+
+static void
+nd_order_drop_leave_cb (GtkDropTarget *target, gpointer user_data)
+{
+  nd_order_row_clear_highlight (gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (target)));
+}
+
+static gboolean
+nd_order_drop_cb (GtkDropTarget *target, const GValue *value, double x, double y, gpointer user_data)
+{
+  NdOrderEditor *ed = user_data;
+  GtkWidget *dest = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (target));
+  GtkWidget *source;
+  gint src_index, dest_index, new_index, n_rows;
+  gboolean after;
+
+  nd_order_row_clear_highlight (dest);
+
+  if (!G_VALUE_HOLDS_POINTER (value))
+    return FALSE;
+
+  source = g_value_get_pointer (value);
+
+  /* Trust only one of our own rows (another editor offers the same type). */
+  if (source == NULL ||
+      !GTK_IS_LIST_BOX_ROW (source) ||
+      gtk_widget_get_parent (source) != GTK_WIDGET (ed->list) ||
+      g_object_get_data (G_OBJECT (source), ND_ORDER_ROW_PROTOCOL_KEY) == NULL)
+    return FALSE;
+
+  if (source == dest)
+    return TRUE;
+
+  n_rows = (gint) ed->order->len;
+  src_index = gtk_list_box_row_get_index (GTK_LIST_BOX_ROW (source));
+  dest_index = gtk_list_box_row_get_index (GTK_LIST_BOX_ROW (dest));
+  after = (y > gtk_widget_get_height (dest) / 2.0);
+
+  new_index = dest_index;
+  if (dest_index > src_index)
+    new_index--;
+  if (after)
+    new_index++;
+  new_index = CLAMP (new_index, 0, n_rows - 1);
+
+  g_object_ref (source);
+  gtk_list_box_remove (ed->list, source);
+  gtk_list_box_insert (ed->list, source, new_index);
+  g_object_unref (source);
+
+  nd_order_changed (ed);
+  return TRUE;
+}
+
+static gboolean
+nd_order_row_key_pressed_cb (GtkEventControllerKey *controller, guint keyval,
+                             guint keycode, GdkModifierType state, gpointer user_data)
+{
+  NdOrderEditor *ed = user_data;
+  GtkWidget *row = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (controller));
+  gint index = gtk_list_box_row_get_index (GTK_LIST_BOX_ROW (row));
+  gint new_index;
+
+  if ((state & GDK_CONTROL_MASK) == 0)
+    return GDK_EVENT_PROPAGATE;
+
+  switch (keyval)
+    {
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+      new_index = index - 1;
+      break;
+
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+      new_index = index + 1;
+      break;
+
+    default:
+      return GDK_EVENT_PROPAGATE;
+    }
+
+  if (index < 0 || new_index < 0 || new_index >= (gint) ed->order->len)
+    return GDK_EVENT_STOP;
+
+  g_object_ref (row);
+  gtk_list_box_remove (ed->list, row);
+  gtk_list_box_insert (ed->list, row, new_index);
+  g_object_unref (row);
+
+  gtk_widget_grab_focus (row);
+  nd_order_changed (ed);
+  return GDK_EVENT_STOP;
+}
+
+/* Move the protocol rows to match @target (a gint array), front to back, and
+ * track it in ed->order. Does not notify the caller — for restore/reseed. */
+static void
+nd_order_lay_out (NdOrderEditor *ed, GArray *target)
+{
+  for (guint i = 0; i < target->len; i++)
+    {
+      gint protocol = g_array_index (target, gint, i);
+      GtkWidget *match = NULL;
+
+      for (GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (ed->list));
+           child != NULL && match == NULL;
+           child = gtk_widget_get_next_sibling (child))
+        {
+          gpointer p = g_object_get_data (G_OBJECT (child), ND_ORDER_ROW_PROTOCOL_KEY);
+
+          if (p != NULL && GPOINTER_TO_INT (p) == protocol)
+            match = child;
+        }
+
+      /* Leave a row that is already in place alone: re-seeding with the order
+       * the user just set must not take the keyboard focus off it. */
+      if (match == NULL || gtk_list_box_row_get_index (GTK_LIST_BOX_ROW (match)) == (gint) i)
+        continue;
+
+      g_object_ref (match);
+      gtk_list_box_remove (ed->list, match);
+      gtk_list_box_insert (ed->list, match, i);
+      g_object_unref (match);
+    }
+
+  /* Internal order tracks the rows again; not refilling would leave later
+   * drag/keyboard reorders reading a stale length. */
+  if (target != ed->order)
+    {
+      g_array_set_size (ed->order, 0);
+      g_array_append_vals (ed->order, target->data, target->len);
+    }
+
+  if (ed->restore_row != NULL)
+    gtk_widget_set_sensitive (ed->restore_row, !nd_order_is_default (ed));
+}
+
+static void
+nd_order_restore_cb (AdwButtonRow *row, gpointer user_data)
+{
+  NdOrderEditor *ed = user_data;
+
+  nd_order_lay_out (ed, ed->default_order);
+
+  /* Only the SIGNAL to the caller is empty — "drop the override, back to the
+   * built-in default". */
+  if (ed->on_changed != NULL)
+    ed->on_changed (NULL, 0, ed->user_data);
+}
+
+/* A protocol's enable switch was toggled by the user. */
+static void
+nd_order_switch_active_cb (GObject *sw, GParamSpec *pspec, gpointer user_data)
+{
+  NdOrderEditor *ed = user_data;
+  gint protocol = GPOINTER_TO_INT (g_object_get_data (sw, ND_ORDER_ROW_PROTOCOL_KEY));
+
+  /* Our own seeding via refresh_switches(): not a user choice. */
+  if (ed->updating)
+    return;
+
+  if (ed->on_toggled != NULL)
+    ed->on_toggled (protocol, gtk_switch_get_active (GTK_SWITCH (sw)), ed->user_data);
+}
+
+static GtkWidget *
+nd_order_row_new (NdOrderEditor *ed, gint protocol)
+{
+  GtkWidget *row = adw_action_row_new ();
+  GtkWidget *handle = gtk_image_new_from_icon_name ("list-drag-handle-symbolic");
+  GtkDragSource *source = gtk_drag_source_new ();
+  GtkDropTarget *dtarget = gtk_drop_target_new (G_TYPE_POINTER, GDK_ACTION_MOVE);
+  GtkEventController *keys = gtk_event_controller_key_new ();
+
+  g_object_set_data (G_OBJECT (row), ND_ORDER_ROW_PROTOCOL_KEY, GINT_TO_POINTER (protocol));
+  adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row),
+                                 nd_pretty_protocol_name ((NdSinkProtocol) protocol));
+  gtk_widget_add_css_class (row, "nd-order-row");
+  gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
+
+  gtk_widget_add_css_class (handle, "dim-label");
+  gtk_widget_set_valign (handle, GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (handle, _("Reorder"));
+  adw_action_row_add_prefix (ADW_ACTION_ROW (row), handle);
+
+  /* An enable switch, when the caller wired one: this row then does double duty
+   * as the protocol's on/off toggle and its priority handle. The initial state
+   * is set before connecting, so seeding it does not fire the toggle callback. */
+  if (ed->enabled_fn != NULL && ed->on_toggled != NULL)
+    {
+      GtkWidget *sw = gtk_switch_new ();
+
+      g_object_set_data (G_OBJECT (sw), ND_ORDER_ROW_PROTOCOL_KEY, GINT_TO_POINTER (protocol));
+      g_object_set_data (G_OBJECT (row), ND_ORDER_ROW_SWITCH_KEY, sw);
+      gtk_widget_set_valign (sw, GTK_ALIGN_CENTER);
+      gtk_switch_set_active (GTK_SWITCH (sw), ed->enabled_fn (protocol, ed->user_data));
+      gtk_widget_set_tooltip_text (sw, _("Discover Displays"));
+      g_signal_connect (sw, "notify::active", G_CALLBACK (nd_order_switch_active_cb), ed);
+      adw_action_row_add_suffix (ADW_ACTION_ROW (row), sw);
+    }
+
+  gtk_widget_set_focusable (row, TRUE);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (row),
+                                  GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                                  _("Press Ctrl+Up or Ctrl+Down to change this protocol’s priority"),
+                                  -1);
+
+  gtk_drag_source_set_actions (source, GDK_ACTION_MOVE);
+  g_signal_connect (source, "prepare", G_CALLBACK (nd_order_drag_prepare_cb), ed);
+  g_signal_connect (source, "drag-begin", G_CALLBACK (nd_order_drag_begin_cb), ed);
+  g_signal_connect (source, "drag-end", G_CALLBACK (nd_order_drag_end_cb), ed);
+  g_signal_connect (source, "drag-cancel", G_CALLBACK (nd_order_drag_cancel_cb), ed);
+  gtk_widget_add_controller (row, GTK_EVENT_CONTROLLER (source));
+
+  g_signal_connect (dtarget, "motion", G_CALLBACK (nd_order_drop_motion_cb), ed);
+  g_signal_connect (dtarget, "leave", G_CALLBACK (nd_order_drop_leave_cb), ed);
+  g_signal_connect (dtarget, "drop", G_CALLBACK (nd_order_drop_cb), ed);
+  gtk_widget_add_controller (row, GTK_EVENT_CONTROLLER (dtarget));
+
+  g_signal_connect (keys, "key-pressed", G_CALLBACK (nd_order_row_key_pressed_cb), ed);
+  gtk_widget_add_controller (row, keys);
+
+  return row;
+}
+
+/* @order laid over @protocols, most preferred first; the rest keep their order. */
+static void
+nd_order_fill (GArray *out, const gint *protocols, gsize n_protocols,
+               const gint *order, gsize n_order)
+{
+  g_autofree gboolean *taken = g_new0 (gboolean, n_protocols);
+
+  for (gsize i = 0; i < n_order; i++)
+    for (gsize j = 0; j < n_protocols; j++)
+      if (!taken[j] && protocols[j] == order[i])
+        {
+          gint v = protocols[j];
+          g_array_append_val (out, v);
+          taken[j] = TRUE;
+          break;
+        }
+
+  for (gsize j = 0; j < n_protocols; j++)
+    if (!taken[j])
+      {
+        gint v = protocols[j];
+        g_array_append_val (out, v);
+      }
+}
+
+GtkWidget *
+nd_protocol_order_editor_new (const gint           *protocols,
+                              gsize                 n_protocols,
+                              const gint           *order,
+                              gsize                 n_order,
+                              const gint           *default_order,
+                              gsize                 n_default_order,
+                              NdProtocolOrderFunc   on_changed,
+                              NdProtocolEnabledFunc enabled_fn,
+                              NdProtocolToggledFunc on_toggled,
+                              gpointer              user_data)
+{
+  NdOrderEditor *ed;
+  GtkWidget *list;
+
+  g_return_val_if_fail (protocols != NULL && n_protocols > 0, NULL);
+
+  nd_order_ensure_css ();
+
+  ed = g_new0 (NdOrderEditor, 1);
+  ed->order = g_array_new (FALSE, FALSE, sizeof (gint));
+  ed->default_order = g_array_new (FALSE, FALSE, sizeof (gint));
+  ed->on_changed = on_changed;
+  ed->enabled_fn = enabled_fn;
+  ed->on_toggled = on_toggled;
+  ed->user_data = user_data;
+
+  /* The built-in order, then the current order laid over the protocol set. */
+  nd_order_fill (ed->default_order, protocols, n_protocols, default_order, n_default_order);
+  nd_order_fill (ed->order, protocols, n_protocols, order, n_order);
+
+  list = gtk_list_box_new ();
+  gtk_list_box_set_selection_mode (GTK_LIST_BOX (list), GTK_SELECTION_NONE);
+  gtk_widget_add_css_class (list, "boxed-list");
+  ed->list = GTK_LIST_BOX (list);
+
+  for (guint i = 0; i < ed->order->len; i++)
+    gtk_list_box_append (ed->list,
+                         nd_order_row_new (ed, g_array_index (ed->order, gint, i)));
+
+  {
+    GtkWidget *restore = adw_button_row_new ();
+
+    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (restore), _("Restore Default Order"));
+    gtk_widget_set_tooltip_text (restore, _("Restore Default Order"));
+    g_signal_connect (restore, "activated", G_CALLBACK (nd_order_restore_cb), ed);
+    gtk_widget_set_sensitive (restore, !nd_order_is_default (ed));
+    gtk_list_box_append (ed->list, restore);
+    ed->restore_row = restore;
+  }
+
+  g_object_set_data_full (G_OBJECT (list), ND_ORDER_DATA_KEY, ed, nd_order_editor_free);
+
+  return list;
+}
+
+void
+nd_protocol_order_editor_refresh_switches (GtkWidget *editor)
+{
+  NdOrderEditor *ed;
+
+  if (editor == NULL)
+    return;
+
+  ed = g_object_get_data (G_OBJECT (editor), ND_ORDER_DATA_KEY);
+  if (ed == NULL || ed->enabled_fn == NULL)
+    return;
+
+  /* Re-seed each row's switch from the source of truth, without treating our own
+   * writes as user toggles. Used when that state is learned asynchronously (the
+   * client learns it from the daemon after the editor is built). */
+  ed->updating = TRUE;
+  for (GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (ed->list));
+       child != NULL;
+       child = gtk_widget_get_next_sibling (child))
+    {
+      GtkWidget *sw = g_object_get_data (G_OBJECT (child), ND_ORDER_ROW_SWITCH_KEY);
+      gpointer p = g_object_get_data (G_OBJECT (child), ND_ORDER_ROW_PROTOCOL_KEY);
+
+      if (sw != NULL && p != NULL)
+        gtk_switch_set_active (GTK_SWITCH (sw),
+                               ed->enabled_fn (GPOINTER_TO_INT (p), ed->user_data));
+    }
+  ed->updating = FALSE;
+}
+
+void
+nd_protocol_order_editor_set_order (GtkWidget  *editor,
+                                    const gint *order,
+                                    gsize       n_order)
+{
+  NdOrderEditor *ed;
+
+  g_autoptr(GArray) target = NULL;
+
+  if (editor == NULL)
+    return;
+
+  ed = g_object_get_data (G_OBJECT (editor), ND_ORDER_DATA_KEY);
+  if (ed == NULL)
+    return;
+
+  /* Lay @order over the protocol set already in the list (the rows never change,
+   * only their order), then move the rows to match. Programmatic — does not
+   * notify the caller, so re-seeding from the source of truth is not mistaken
+   * for a user edit. */
+  target = g_array_new (FALSE, FALSE, sizeof (gint));
+  nd_order_fill (target, (const gint *) ed->order->data, ed->order->len, order, n_order);
+  nd_order_lay_out (ed, target);
 }
 
 /* ------------------------------------------------------------
@@ -384,17 +1269,13 @@ nd_display_settings_dialog_present (GtkWidget   *parent,
 /* Slot index, stashed on both the GtkEntry and its GtkEditable delegate. */
 #define ND_PIN_SLOT_INDEX_KEY "nd-pin-slot-index"
 
-/* Only sizing and a dimmed placeholder: no colours, so both themes are fine. */
+/* Geometry only. The type comes from the "title-2" style class and the dimming
+ * from "dim-label", both of which follow the light, dark and high-contrast
+ * styles and the user's font size — a hardcoded size or weight would not. */
 static const char pin_entry_css[] =
   ".nd-pin-slot {"
-  "  font-size: 1.6em;"
-  "  font-weight: bold;"
   "  min-width: 1.1em;"
   "  padding: 6px 8px;"
-  "}"
-  ".nd-pin-dot {"
-  "  font-size: 1.6em;"
-  "  opacity: 0.4;"
   "}";
 
 struct _NdPinEntry
@@ -497,7 +1378,6 @@ nd_pin_entry_queue_completed (NdPinEntry *self)
 static void
 nd_pin_entry_refresh (NdPinEntry *self)
 {
-  gboolean was_complete = self->complete;
   gboolean complete = TRUE;
   gsize n = 0;
 
@@ -515,10 +1395,10 @@ nd_pin_entry_refresh (NdPinEntry *self)
 
   nd_pin_entry_update_dots (self);
 
+  /* Only ::changed here. Typing the fourth digit arms the Pair button; it does
+   * not pair, so a mistyped last digit can still be corrected. Confirming is
+   * always an explicit act — Enter, or the button. */
   g_signal_emit (self, signals[CHANGED], 0);
-
-  if (complete && !was_complete)
-    nd_pin_entry_queue_completed (self);
 }
 
 static void
@@ -717,6 +1597,10 @@ nd_pin_entry_class_init (NdPinEntryClass *klass)
 
   gtk_widget_class_set_layout_manager_type (widget_class, GTK_TYPE_BOX_LAYOUT);
 
+  /* The four slots are one control, not four loose entries: without a role and
+   * a name a screen reader announces an unlabelled container. */
+  gtk_widget_class_set_accessible_role (widget_class, GTK_ACCESSIBLE_ROLE_GROUP);
+
   signals[CHANGED] =
     g_signal_new ("changed",
                   ND_TYPE_PIN_ENTRY,
@@ -763,6 +1647,7 @@ nd_pin_entry_init (NdPinEntry *self)
       gtk_entry_set_input_hints (GTK_ENTRY (slot),
                                  GTK_INPUT_HINT_NO_EMOJI | GTK_INPUT_HINT_NO_SPELLCHECK);
       gtk_widget_add_css_class (slot, "nd-pin-slot");
+      gtk_widget_add_css_class (slot, "title-2");
       g_object_set_data (G_OBJECT (slot), ND_PIN_SLOT_INDEX_KEY, GUINT_TO_POINTER (i));
       /* One label per slot: a screen reader announcing "Pairing code digit"
        * four times over says nothing about where the focus is. */
@@ -791,9 +1676,13 @@ nd_pin_entry_init (NdPinEntry *self)
       gtk_widget_add_controller (slot, keys);
 
       dot = gtk_label_new ("○");
-      gtk_widget_add_css_class (dot, "nd-pin-dot");
+      gtk_widget_add_css_class (dot, "title-2");
+      gtk_widget_add_css_class (dot, "dim-label");
       gtk_widget_set_can_target (dot, FALSE);
       gtk_widget_set_can_focus (dot, FALSE);
+      /* Decoration: the slot behind it already carries the digit label. */
+      gtk_accessible_update_state (GTK_ACCESSIBLE (dot),
+                                   GTK_ACCESSIBLE_STATE_HIDDEN, TRUE, -1);
       gtk_widget_set_halign (dot, GTK_ALIGN_CENTER);
       gtk_widget_set_valign (dot, GTK_ALIGN_CENTER);
 
@@ -914,7 +1803,7 @@ nd_pin_dialog_response_cb (AdwAlertDialog *dialog,
   nd_pin_dialog_answer (dialog, g_strcmp0 (response, ND_PIN_RESPONSE_PAIR) == 0);
 }
 
-/* The fourth digit landed, or Enter was pressed on a full code. */
+/* Enter on a finished code: the user confirmed, so pair. */
 static void
 nd_pin_dialog_completed_cb (NdPinEntry     *pin_entry,
                             AdwAlertDialog *dialog)
@@ -958,12 +1847,12 @@ nd_pin_dialog_present (GtkWidget      *parent,
     }
 
   if (display_name != NULL && *display_name != '\0')
-    body = g_strdup_printf (_("Enter the code shown on %s to pair with it."),
+    body = g_strdup_printf (_("Enter the code shown on %s"),
                             display_name);
   else
-    body = g_strdup (_("Enter the code shown on the display to pair with it."));
+    body = g_strdup (_("Enter the code shown on the display"));
 
-  dialog = adw_alert_dialog_new (_("AirPlay protocol Pairing Code"), body);
+  dialog = adw_alert_dialog_new (_("Pairing Code"), body);
 
   pin_entry = nd_pin_entry_new ();
   adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), pin_entry);

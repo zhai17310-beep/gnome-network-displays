@@ -16,6 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <string.h>
 #include "gnome-network-displays-config.h"
 #include "nd-meta-sink.h"
 #include "nd-sink.h"
@@ -28,6 +29,12 @@ struct _NdMetaSink
   NdSink    *current_sink;
   GPtrArray *sinks;
   gint       preferred_protocol;   /* NdSinkProtocol, or -1 for automatic */
+
+  /* A per-display ranking of protocols, most preferred first (NULL = fall back to
+   * each sink's built-in priority). The built-in priority is a hardcoded constant
+   * per sink type, so a user's override cannot be expressed by changing it. */
+  gint *protocol_order;
+  gsize n_protocol_order;
 };
 
 enum {
@@ -54,6 +61,9 @@ static void nd_meta_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_meta_sink_sink_to_uri (NdSink *sink);
 static void nd_meta_sink_update (NdMetaSink *meta_sink);
 static gboolean sink_is_engaged (NdSink *sink);
+static void nd_meta_sink_child_notify_state_cb (NdMetaSink *meta_sink,
+                                                GParamSpec *pspec,
+                                                NdSink     *sink);
 
 G_DEFINE_TYPE_EXTENDED (NdMetaSink, nd_meta_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
@@ -73,17 +83,50 @@ nd_meta_sink_notify_sink_cb (NdMetaSink *meta_sink, GParamSpec *pspec, NdSink *s
     }
 
   /* The live-sink pin held selection while this sink was engaged. When it goes
-   * idle (or errors) in place, re-run selection so a change deferred during the
-   * stream — a newly discovered higher-priority peer, or a preference change —
-   * takes effect now instead of waiting for an unrelated sink add/remove. */
+   * idle in place, re-run selection so a change deferred during the stream — a
+   * newly discovered higher-priority peer, or a preference change — takes
+   * effect now instead of waiting for an unrelated sink add/remove. (An ERROR
+   * keeps the pin: the failure must be what the display reports until the
+   * failed sink is removed.) */
   if (g_strcmp0 (pspec->name, "state") == 0 &&
       sink == meta_sink->current_sink &&
       !sink_is_engaged (sink))
     nd_meta_sink_update (meta_sink);
 }
 
-/* TRUE while @sink is engaged in a stream (connecting through streaming), i.e.
- * anything but idle or errored. The engaged sink is pinned by the selector. */
+/* Watches the state of EVERY child (not just current_sink). A child that
+ * becomes engaged — typically a freshly-added live sink that has just started
+ * connecting/streaming — must be promoted to current_sink so this display
+ * reports the running session, even if an idle sibling ranks higher under the
+ * protocol order. nd_meta_sink_update() does the promotion and no-ops when
+ * nothing actually moves. */
+static void
+nd_meta_sink_child_notify_state_cb (NdMetaSink *meta_sink, GParamSpec *pspec, NdSink *sink)
+{
+  nd_meta_sink_update (meta_sink);
+}
+
+/* How strongly @sink is preferred. Without a per-display order this is simply the
+ * sink's built-in priority. With one, a ranked protocol outranks EVERY unranked
+ * one (earlier in the list = stronger), and the unranked fall back to the built-in
+ * priority among themselves — so a partial order still behaves sensibly. */
+static gint
+nd_meta_sink_rank (NdMetaSink *meta_sink, NdSink *sink)
+{
+  NdSinkProtocol protocol;
+  gint priority;
+
+  g_object_get (sink, "protocol", &protocol, "priority", &priority, NULL);
+
+  for (gsize i = 0; i < meta_sink->n_protocol_order; i++)
+    if (meta_sink->protocol_order[i] == (gint) protocol)
+      return G_MAXINT - (gint) i;   /* always above any built-in priority */
+
+  return priority;
+}
+
+/* TRUE while @sink is engaged in a stream (connecting through streaming, or
+ * errored), i.e. anything but idle. The engaged sink is pinned by the selector. */
 static gboolean
 sink_is_engaged (NdSink *sink)
 {
@@ -94,7 +137,12 @@ sink_is_engaged (NdSink *sink)
 
   g_object_get (sink, "state", &state, NULL);
 
-  return state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR);
+  /* ERROR counts as engaged: a failed live sink stays in place for a moment so
+   * the error is what this display reports (and the client can show it).
+   * Dropping the pin on ERROR would hand selection to an idle discovery
+   * sibling, whose DISCONNECTED state would mask the failure entirely under a
+   * per-display protocol order. Selection re-runs when the sink is removed. */
+  return state != ND_SINK_STATE_DISCONNECTED;
 }
 
 static void
@@ -125,7 +173,7 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
       gboolean manual;
       sink = g_ptr_array_index (meta_sink->sinks, i);
 
-      g_object_get (sink, "priority", &priority, NULL);
+      priority = nd_meta_sink_rank (meta_sink, sink);
       manual = g_object_get_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY) != NULL;
       if (best_sink && manual == best_manual && priority == best_priority)
         g_debug ("MetaSink: Found two sinks with identical priority! Preferred order is undefined. Priority: %i", priority);
@@ -151,13 +199,30 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
   if (preferred_sink)
     best_sink = preferred_sink;
 
+  /* An engaged child (a live sink that has started connecting/streaming) is the
+   * active session and must win: this display has to report the running stream,
+   * not an idle, higher-ranked discovery sibling that a protocol order would
+   * otherwise select. The pin at the top then keeps it stable for the session. */
+  for (i = 0; i < meta_sink->sinks->len; i++)
+    {
+      NdSink *sink = g_ptr_array_index (meta_sink->sinks, i);
+      if (sink_is_engaged (sink))
+        {
+          best_sink = sink;
+          break;
+        }
+    }
+
   /* Nothing has changed */
   if (best_sink == meta_sink->current_sink)
     return;
 
   if (meta_sink->current_sink)
     {
-      g_signal_handlers_disconnect_by_data (meta_sink->current_sink, meta_sink);
+      /* Only the property pass-through handler; leave the per-child state watch
+       * (also keyed on meta_sink) connected — current_sink is still a child. */
+      g_signal_handlers_disconnect_by_func (meta_sink->current_sink,
+                                            nd_meta_sink_notify_sink_cb, meta_sink);
       g_clear_object (&meta_sink->current_sink);
     }
 
@@ -315,6 +380,7 @@ nd_meta_sink_finalize (GObject *object)
   g_clear_object (&meta_sink->current_sink);
 
   g_clear_pointer (&meta_sink->uuid, g_free);
+  g_clear_pointer (&meta_sink->protocol_order, g_free);
   G_OBJECT_CLASS (nd_meta_sink_parent_class)->finalize (object);
 }
 
@@ -371,6 +437,41 @@ nd_meta_sink_set_preferred_protocol (NdMetaSink *meta_sink, gint protocol)
 
   meta_sink->preferred_protocol = protocol;
   nd_meta_sink_update (meta_sink);
+}
+
+/* Rank the protocols for THIS display, most preferred first. @order may be NULL
+ * (or empty) to fall back to the built-in priority. An explicitly pinned
+ * preferred protocol still wins over the ranking when that protocol is present. */
+void
+nd_meta_sink_set_protocol_order (NdMetaSink *meta_sink, const gint *order, gsize n_order)
+{
+  g_return_if_fail (ND_IS_META_SINK (meta_sink));
+
+  if (meta_sink->n_protocol_order == n_order &&
+      (n_order == 0 ||
+       memcmp (meta_sink->protocol_order, order, n_order * sizeof (gint)) == 0))
+    return;
+
+  g_clear_pointer (&meta_sink->protocol_order, g_free);
+  meta_sink->n_protocol_order = 0;
+
+  if (order && n_order > 0)
+    {
+      meta_sink->protocol_order = g_memdup2 (order, n_order * sizeof (gint));
+      meta_sink->n_protocol_order = n_order;
+    }
+
+  nd_meta_sink_update (meta_sink);
+}
+
+const gint *
+nd_meta_sink_get_protocol_order (NdMetaSink *meta_sink, gsize *n_order)
+{
+  g_return_val_if_fail (ND_IS_META_SINK (meta_sink), NULL);
+
+  if (n_order)
+    *n_order = meta_sink->n_protocol_order;
+  return meta_sink->protocol_order;
 }
 
 gint
@@ -453,6 +554,12 @@ nd_meta_sink_add_sink (NdMetaSink *meta_sink,
 
   g_ptr_array_add (meta_sink->sinks, g_object_ref (sink));
 
+  /* Watch this child's state so a sink that later becomes engaged (a live sink
+   * that started streaming) is promoted to current_sink by nd_meta_sink_update. */
+  g_signal_connect_object (sink, "notify::state",
+                           (GCallback) nd_meta_sink_child_notify_state_cb,
+                           meta_sink, G_CONNECT_SWAPPED);
+
   nd_meta_sink_update (meta_sink);
 
   g_object_notify_by_pspec (G_OBJECT (meta_sink), props[PROP_SINKS]);
@@ -474,6 +581,9 @@ gboolean
 nd_meta_sink_remove_sink (NdMetaSink *meta_sink,
                           NdSink     *sink)
 {
+  g_signal_handlers_disconnect_by_func (sink,
+                                        nd_meta_sink_child_notify_state_cb, meta_sink);
+
   g_assert (g_ptr_array_remove (meta_sink->sinks, sink));
 
   nd_meta_sink_update (meta_sink);

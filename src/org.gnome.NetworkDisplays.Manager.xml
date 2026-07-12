@@ -159,6 +159,27 @@
     </method>
 
     <!--
+        RestoreDisplayProtocol:
+        @short_description: Re-add a protocol a display was proven to support
+                            that discovery has not confirmed this time.
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value (4: WiFi Display MICE,
+                   5: Chromecast, 6: AirPlay protocol)
+        @success: Boolean indicating if a manual sink was injected (or already
+                  existed)
+
+        Like ForceDisplayProtocol, but the protocol counts as proven (it is
+        listed in protocols-available) and the preference is left alone, so
+        SetDisplayProtocol(-1) does not drop it.
+    -->
+    <method name="RestoreDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
         ProvidePin:
         @short_description: Supply the pairing code for a streaming display
 
@@ -235,6 +256,19 @@
         @short_description: Whether Miracast mDNS (MICE) discovery is enabled
     -->
     <property name="WfdMiceEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        ProtocolOrder:
+        @short_description: The global protocol priority order (NdSinkProtocol values, most preferred first)
+
+        The order protocols are tried for a display. An empty array means the
+        built-in priority. Setting it re-ranks every display's meta sink at once
+        and persists to the shared config; a per-display preferred-protocol
+        override still wins over it.
+    -->
+    <property name="ProtocolOrder" type="ai" access="readwrite">
       <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
     </property>
 

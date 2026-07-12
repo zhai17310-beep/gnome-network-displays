@@ -799,10 +799,10 @@ nd_stream_startup (GApplication *app)
 
   g_debug ("NdStream: Exported D-Bus object at %s", self->object_path);
 
-  /* Default resolution and frequency (used for virtual streams) */
-  self->width = 1920;
-  self->height = 1080;
-  self->frequency = 30.0;
+  /* 0 = automatic; the virtual-monitor caps substitute their defaults. */
+  self->width = 0;
+  self->height = 0;
+  self->frequency = 0.0;
   self->video_bin = NULL;
   self->srcfilter = NULL;
 
@@ -814,21 +814,20 @@ nd_stream_startup (GApplication *app)
     const gchar *env_height = g_getenv ("ND_HEIGHT");
     const gchar *env_frequency = g_getenv ("ND_FREQUENCY");
 
-    if (env_width && env_height && env_frequency)
-      {
-        guint width = (guint) g_ascii_strtoull (env_width, NULL, 10);
-        guint height = (guint) g_ascii_strtoull (env_height, NULL, 10);
-        gdouble frequency = g_ascii_strtod (env_frequency, NULL);
+    /* Size and rate are requested independently; an axis left at 0 is
+     * filled in by the sink's policy. */
+    guint width = env_width ? (guint) g_ascii_strtoull (env_width, NULL, 10) : 0;
+    guint height = env_height ? (guint) g_ascii_strtoull (env_height, NULL, 10) : 0;
+    gdouble frequency = env_frequency ? g_ascii_strtod (env_frequency, NULL) : 0.0;
 
-        if (width > 0 && height > 0 && frequency > 0.0)
-          {
-            g_debug ("NdStream: Requested resolution from environment: %ux%u@%.2f",
-                     width, height, frequency);
-            self->width = width;
-            self->height = height;
-            self->frequency = frequency;
-            self->have_requested_resolution = TRUE;
-          }
+    if (width > 0 || height > 0 || frequency > 0.0)
+      {
+        g_debug ("NdStream: Requested resolution from environment: %ux%u@%.2f",
+                 width, height, frequency);
+        self->width = width;
+        self->height = height;
+        self->frequency = frequency;
+        self->have_requested_resolution = TRUE;
       }
   }
 
