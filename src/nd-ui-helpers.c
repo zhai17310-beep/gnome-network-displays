@@ -275,6 +275,109 @@ nd_resolution_menu_new (const gchar *uuid,
 }
 
 /* ------------------------------------------------------------
+ * The shared per-display settings dialog
+ * ------------------------------------------------------------ */
+
+#define ND_SETTINGS_RESOLUTION_BUTTON "nd-settings-resolution-button"
+#define ND_SETTINGS_PROTOCOL_BUTTON "nd-settings-protocol-button"
+#define ND_SETTINGS_PROTOCOL_ROW "nd-settings-protocol-row"
+
+/* One row: a label and the menu button that opens @menu. */
+static AdwActionRow *
+settings_row_new (const gchar *title, GtkMenuButton **out_button)
+{
+  AdwActionRow *row = ADW_ACTION_ROW (adw_action_row_new ());
+  GtkMenuButton *button = GTK_MENU_BUTTON (gtk_menu_button_new ());
+
+  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), title);
+  adw_preferences_row_set_use_markup (ADW_PREFERENCES_ROW (row), FALSE);
+
+  gtk_widget_add_css_class (GTK_WIDGET (button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (button), GTK_ALIGN_CENTER);
+  adw_action_row_add_suffix (row, GTK_WIDGET (button));
+  adw_action_row_set_activatable_widget (row, GTK_WIDGET (button));
+
+  *out_button = button;
+  return row;
+}
+
+void
+nd_display_settings_dialog_update (GtkWidget   *dialog,
+                                   const gchar *display_name,
+                                   GMenuModel  *resolution_menu,
+                                   GMenuModel  *protocol_menu)
+{
+  GtkMenuButton *resolution_button;
+  GtkMenuButton *protocol_button;
+  GtkWidget *protocol_row;
+
+  if (dialog == NULL)
+    return;
+
+  /* A display can rename itself while the dialog is open. */
+  if (display_name && *display_name)
+    adw_alert_dialog_set_heading (ADW_ALERT_DIALOG (dialog), display_name);
+
+  resolution_button = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_RESOLUTION_BUTTON);
+  protocol_button = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_BUTTON);
+  protocol_row = g_object_get_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_ROW);
+
+  if (resolution_button != NULL)
+    gtk_menu_button_set_menu_model (resolution_button, resolution_menu);
+
+  /* No protocol choice (a single-protocol display, or none forcible): hide the
+   * row rather than offer an empty menu. */
+  if (protocol_button != NULL)
+    gtk_menu_button_set_menu_model (protocol_button, protocol_menu);
+  if (protocol_row != NULL)
+    gtk_widget_set_visible (protocol_row, protocol_menu != NULL);
+}
+
+GtkWidget *
+nd_display_settings_dialog_present (GtkWidget   *parent,
+                                    const gchar *display_name,
+                                    GMenuModel  *resolution_menu,
+                                    GMenuModel  *protocol_menu)
+{
+  AdwDialog *dialog;
+  AdwPreferencesGroup *group;
+  AdwActionRow *resolution_row;
+  AdwActionRow *protocol_row;
+  GtkMenuButton *resolution_button = NULL;
+  GtkMenuButton *protocol_button = NULL;
+
+  g_return_val_if_fail (GTK_IS_WIDGET (parent), NULL);
+
+  dialog = adw_alert_dialog_new ((display_name && *display_name) ?
+                                 display_name : _("Display Settings"),
+                                 NULL);
+
+  group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
+
+  resolution_row = settings_row_new (_("Resolution"), &resolution_button);
+  adw_preferences_group_add (group, GTK_WIDGET (resolution_row));
+
+  protocol_row = settings_row_new (_("Streaming Protocol"), &protocol_button);
+  adw_preferences_group_add (group, GTK_WIDGET (protocol_row));
+
+  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (dialog), GTK_WIDGET (group));
+  adw_alert_dialog_add_response (ADW_ALERT_DIALOG (dialog), "close", _("Close"));
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (dialog), "close");
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (dialog), "close");
+
+  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_RESOLUTION_BUTTON, resolution_button);
+  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_BUTTON, protocol_button);
+  g_object_set_data (G_OBJECT (dialog), ND_SETTINGS_PROTOCOL_ROW, protocol_row);
+
+  nd_display_settings_dialog_update (GTK_WIDGET (dialog), display_name,
+                                     resolution_menu, protocol_menu);
+
+  adw_dialog_present (dialog, parent);
+
+  return GTK_WIDGET (dialog);
+}
+
+/* ------------------------------------------------------------
  * NdPinEntry: four single-digit slots for the AirPlay protocol pairing code
  * ------------------------------------------------------------ */
 

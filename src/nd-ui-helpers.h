@@ -52,6 +52,31 @@ GMenu * nd_resolution_menu_new (const gchar *uuid,
 gchar * nd_format_protocol_abilities (const gint *protocols,
                                       gsize       n_protocols);
 
+/*
+ * The per-display settings dialog: resolution, and the streaming protocol when
+ * there is a choice. @resolution_menu and @protocol_menu are menu models the
+ * caller built from its own actions ("win.set-resolution", "win.set-protocol",
+ * "win.force-protocol"), so the app applies them in-process and the client over
+ * D-Bus without this helper knowing the difference. @protocol_menu may be NULL,
+ * which hides that row (a single-protocol display has nothing to choose).
+ *
+ * Returns the dialog, borrowed — it owns itself once presented. Keep it only to
+ * refresh the menus while it is open, and drop the pointer when it closes (use a
+ * weak ref; the dialog is destroyed on close).
+ */
+GtkWidget * nd_display_settings_dialog_present (GtkWidget   *parent,
+                                                const gchar *display_name,
+                                                GMenuModel  *resolution_menu,
+                                                GMenuModel  *protocol_menu);
+
+/* Push a rebuilt name and menus into an open settings dialog, so its title and
+ * check marks track the display while the user has it open. A display can rename
+ * itself mid-session. No-op when @dialog is NULL. */
+void nd_display_settings_dialog_update (GtkWidget   *dialog,
+                                        const gchar *display_name,
+                                        GMenuModel  *resolution_menu,
+                                        GMenuModel  *protocol_menu);
+
 /* Whether two protocol-value lists hold the same set (order-independent). */
 gboolean nd_protocol_lists_equal (const gint *a,
                                   gsize       na,

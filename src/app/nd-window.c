@@ -54,10 +54,23 @@ typedef struct
   AdwPreferencesGroup *group;
 
   /* Suffix widgets */
-  GtkStack      *suffix_stack;         /* "idle" / "streaming" */
-  GtkMenuButton *resolution_button;
-  GtkMenuButton *protocol_button;   /* shown only for multi-protocol displays */
-  GtkButton     *stop_button;
+  GtkStack        *suffix_stack;       /* "idle" / "streaming" */
+  GtkToggleButton *save_button;        /* star: remember this display */
+  GtkButton       *settings_button;    /* opens the per-display settings dialog */
+  GtkButton       *stop_button;
+
+  /* The menus hosted by the settings dialog (resolution always, protocol only
+   * when there is something to choose — NULL hides that row). */
+  GMenuModel *resolution_menu;
+  GMenuModel *protocol_menu;
+
+  /* The open settings dialog, or NULL. Borrowed: the dialog owns itself and a
+   * weak pointer clears this when it closes. */
+  GtkWidget *settings_dialog;
+
+  /* The preference in force before a protocol was forced, so a failure can put it
+   * back even for a display that is not saved (the store has nothing for those). */
+  gint pre_force_protocol;
 
   /* Selected resolution (0 = auto) */
   guint   width;
@@ -67,6 +80,7 @@ typedef struct
   /* Signal handler IDs */
   gulong state_handler_id;
   gulong notify_handler_id;
+  gulong save_handler_id;   /* on the star toggle; blocked while refreshing it */
 } NdSinkEntry;
 
 static void
@@ -82,6 +96,21 @@ nd_sink_entry_free (gpointer data)
 
   if (entry->sink && entry->notify_handler_id)
     g_signal_handler_disconnect (entry->sink, entry->notify_handler_id);
+
+  /* The display went away while its settings dialog was open: drop the weak
+   * pointer into this (about to be freed) struct and close the dialog. */
+  if (entry->settings_dialog)
+    {
+      GtkWidget *dialog = entry->settings_dialog;
+
+      g_object_remove_weak_pointer (G_OBJECT (dialog),
+                                    (gpointer *) &entry->settings_dialog);
+      entry->settings_dialog = NULL;
+      adw_dialog_force_close (ADW_DIALOG (dialog));
+    }
+
+  g_clear_object (&entry->resolution_menu);
+  g_clear_object (&entry->protocol_menu);
 
   g_clear_object (&entry->stream_sink);
   g_clear_object (&entry->sink);
@@ -176,7 +205,11 @@ static void on_sink_removed (NdMetaProvider *provider,
 
 static void update_resolution_menu (NdWindow    *self,
                                     NdSinkEntry *entry);
+static void update_save_button (NdWindow    *self,
+                                NdSinkEntry *entry);
 static gchar * sink_get_ip (NdSink *sink);
+static gboolean sink_is_saved (NdWindow *self,
+                               NdSink   *sink);
 static void save_sink_protocols (NdWindow *self,
                                  NdSink   *sink);
 static gboolean sink_corroborates_settings (NdSink                  *sink,
@@ -826,9 +859,12 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
           g_object_set_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY, NULL);
           save_sink_protocols (self, entry->sink);
 
+          g_autofree gchar *proven_ip = sink_get_ip (entry->sink);
+
+          /* Only a display the user chose to remember is written to the store. */
           g_object_get (entry->sink, "display-name", &key, NULL);
-          if (key && *key)
-            nd_display_store_save_protocol (self->display_store, key, (gint) proto);
+          if (key && *key && sink_is_saved (self, entry->sink))
+            nd_display_store_save_protocol (self->display_store, key, proven_ip, (gint) proto);
         }
     }
 
@@ -893,14 +929,20 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
         {
           g_autofree gchar *key = NULL;
           NdDisplaySettings s = { 0, };
-          gint restored = -1;
+          /* Fall back to the session's own pick: an UNSAVED display has nothing
+           * in the store, and resetting it to Automatic would silently discard a
+           * choice the user made this session. */
+          gint restored = entry->pre_force_protocol;
 
           nd_window_show_toast (self,
                                 g_strdup_printf (_("Could not connect via %s. The display may not support it."),
                                                  nd_pretty_protocol_name (failed_protocol)));
 
+          g_autofree gchar *restore_ip = sink_get_ip (entry->sink);
+
           g_object_get (entry->sink, "display-name", &key, NULL);
-          if (key && *key && nd_display_store_load (self->display_store, key, &s) &&
+          if (key && *key &&
+              nd_display_store_load (self->display_store, key, restore_ip, &s) &&
               sink_corroborates_settings (entry->sink, &s))
             restored = s.preferred_protocol;
           nd_display_settings_clear (&s);
@@ -1034,6 +1076,9 @@ update_sink_row (NdWindow *self, NdSinkEntry *entry)
   /* Disable row activation while streaming */
   gboolean is_busy = (state != ND_SINK_STATE_DISCONNECTED && !(state & ND_SINK_STATE_ERROR));
   gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (entry->row), !is_busy);
+
+  /* The display name (and hence the store lookup) may have flipped */
+  update_save_button (self, entry);
 }
 
 /* ------------------------------------------------------------
@@ -1084,13 +1129,16 @@ on_resolution_action_activated (GSimpleAction *action,
 
   g_debug ("NdWindow: Set resolution for sink → %ux%u@%.0f", width, height, frequency);
 
-  /* Remember this choice for the display across runs. */
-  {
-    g_autofree gchar *key = NULL;
-    g_object_get (entry->sink, "display-name", &key, NULL);
-    if (key && *key)
-      nd_display_store_save_resolution (self->display_store, key, width, height, frequency);
-  }
+  /* Remember this choice for the display across runs — but only for a display
+   * the user saved; for any other it applies to this session only. */
+  if (sink_is_saved (self, entry->sink))
+    {
+      g_autofree gchar *key = NULL;
+      g_autofree gchar *ip = sink_get_ip (entry->sink);
+      g_object_get (entry->sink, "display-name", &key, NULL);
+      if (key && *key)
+        nd_display_store_save_resolution (self->display_store, key, ip, width, height, frequency);
+    }
 
   /* Resolution changes are not applied to a live stream: renegotiating the
    * capture source (and the encoder) mid-session freezes protocols whose
@@ -1134,12 +1182,16 @@ on_protocol_action_activated (GSimpleAction *action,
       child = meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), protocol);
 
     /* Do not persist a forced-but-unproven choice; the proving path saves it
-     * once a stream over it reaches STREAMING. */
-    if (!(child && g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY)))
+     * once a stream over it reaches STREAMING. An unsaved display is never
+     * written either — the preference above still holds for this session. */
+    if (!(child && g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY)) &&
+        sink_is_saved (self, entry->sink))
       {
+        g_autofree gchar *pref_ip = sink_get_ip (entry->sink);
+
         g_object_get (entry->sink, "display-name", &key, NULL);
         if (key && *key)
-          nd_display_store_save_protocol (self->display_store, key, protocol);
+          nd_display_store_save_protocol (self->display_store, key, pref_ip, protocol);
       }
   }
 
@@ -1177,6 +1229,9 @@ on_force_protocol_action_activated (GSimpleAction *action,
   if (!name || !*name || !ip)
     return;
 
+  /* Remember what to go back to if the forced protocol turns out not to work. */
+  entry->pre_force_protocol = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
+
   if (!window_add_manual_sink (self, protocol, name, ip))
     {
       g_warning ("NdWindow: Could not force protocol %d for %s", protocol, name);
@@ -1189,10 +1244,16 @@ on_force_protocol_action_activated (GSimpleAction *action,
   update_resolution_menu (self, entry);
 }
 
+/* Rebuild the menus the per-display settings dialog hosts: the resolution menu
+ * (always) and the protocol menu (only when there is something to choose), and
+ * push them into the dialog if the user has it open. */
 static void
 update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
 {
-  if (!entry || !entry->resolution_button || !entry->sink)
+  g_autoptr(GMenu) res_menu = NULL;
+  g_autoptr(GMenu) protocol_menu = NULL;
+
+  if (!entry || !entry->sink)
     return;
 
   g_autofree gchar *uuid = NULL;
@@ -1200,99 +1261,133 @@ update_resolution_menu (NdWindow *self, NdSinkEntry *entry)
   if (!uuid)
     return;
 
-  GMenu *res_menu = nd_resolution_menu_new (uuid, entry->width, entry->height,
-                                            entry->frequency);
-  gtk_menu_button_set_menu_model (entry->resolution_button, G_MENU_MODEL (res_menu));
-  g_object_unref (res_menu);
+  res_menu = nd_resolution_menu_new (uuid, entry->width, entry->height,
+                                     entry->frequency);
 
-  /* Protocol selector: its own button, shown when the display is reachable by
-   * more than one protocol (pin + persist a choice) or when an undiscovered
-   * protocol could still be forced onto its known address. */
-  if (entry->protocol_button)
+  /* Protocol selector: offered when the display is reachable by more than one
+   * protocol (pin + persist a choice) or when an undiscovered protocol could
+   * still be forced onto its known address. With nothing to choose the menu
+   * stays NULL and the dialog hides that row. */
+  if (ND_IS_META_SINK (entry->sink))
     {
-      gboolean show = FALSE;
+      g_autoptr(GPtrArray) child_sinks = NULL;
+      g_autoptr(GMenu) proto_menu = NULL;
+      g_autoptr(GMenu) force_menu = NULL;
 
-      if (ND_IS_META_SINK (entry->sink))
+      g_object_get (entry->sink, "sinks", &child_sinks, NULL);
+
+      if (child_sinks && child_sinks->len > 1)
         {
-          g_autoptr(GPtrArray) child_sinks = NULL;
-          g_autoptr(GMenu) proto_menu = NULL;
-          g_autoptr(GMenu) force_menu = NULL;
+          gint preferred = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
+          g_autofree gchar *auto_label = g_strdup_printf ("%s%s", _("Automatic"),
+                                                          preferred < 0 ? " ✓" : "");
+          g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
 
-          g_object_get (entry->sink, "sinks", &child_sinks, NULL);
+          proto_menu = g_menu_new ();
+          g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
+                                                   g_variant_new ("(si)", uuid, -1));
+          g_menu_append_item (proto_menu, auto_item);
 
-          if (child_sinks && child_sinks->len > 1)
+          for (guint i = 0; i < child_sinks->len; i++)
             {
-              gint preferred = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
-              g_autofree gchar *auto_label = g_strdup_printf ("%s%s", _("Automatic"),
-                                                              preferred < 0 ? " ✓" : "");
-              g_autoptr(GMenuItem) auto_item = g_menu_item_new (auto_label, NULL);
+              NdSink *child = g_ptr_array_index (child_sinks, i);
+              NdSinkProtocol proto;
+              g_autofree gchar *label = NULL;
+              g_autoptr(GMenuItem) item = NULL;
 
-              proto_menu = g_menu_new ();
-              g_menu_item_set_action_and_target_value (auto_item, "win.set-protocol",
-                                                       g_variant_new ("(si)", uuid, -1));
-              g_menu_append_item (proto_menu, auto_item);
-
-              for (guint i = 0; i < child_sinks->len; i++)
-                {
-                  NdSink *child = g_ptr_array_index (child_sinks, i);
-                  NdSinkProtocol proto;
-                  g_autofree gchar *label = NULL;
-                  g_autoptr(GMenuItem) item = NULL;
-
-                  g_object_get (child, "protocol", &proto, NULL);
-                  label = g_strdup_printf ("%s%s", nd_pretty_protocol_name (proto),
-                                           ((gint) proto == preferred) ? " ✓" : "");
-                  item = g_menu_item_new (label, NULL);
-                  g_menu_item_set_action_and_target_value (item, "win.set-protocol",
-                                                           g_variant_new ("(si)", uuid, (gint) proto));
-                  g_menu_append_item (proto_menu, item);
-                }
-            }
-
-          /* Protocols with no discovered child the user may still force, when
-           * the display has a routable IP and the provider is running. */
-          {
-            static const gint candidates[] = {
-              ND_SINK_PROTOCOL_WFD_MICE, ND_SINK_PROTOCOL_CC, ND_SINK_PROTOCOL_AIRPLAY,
-            };
-            g_autofree gchar *ip = sink_get_ip (entry->sink);
-
-            for (gsize i = 0; ip && i < G_N_ELEMENTS (candidates); i++)
-              {
-                g_autoptr(GMenuItem) item = NULL;
-
-                if (meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), candidates[i]) ||
-                    !window_can_force_protocol (self, candidates[i]))
-                  continue;
-
-                item = g_menu_item_new (nd_pretty_protocol_name (candidates[i]), NULL);
-                g_menu_item_set_action_and_target_value (item, "win.force-protocol",
-                                                         g_variant_new ("(si)", uuid, candidates[i]));
-                if (!force_menu)
-                  force_menu = g_menu_new ();
-                g_menu_append_item (force_menu, item);
-              }
-          }
-
-          if (proto_menu || force_menu)
-            {
-              g_autoptr(GMenu) menu = g_menu_new ();
-
-              if (proto_menu)
-                g_menu_append_section (menu, NULL, G_MENU_MODEL (proto_menu));
-              if (force_menu)
-                g_menu_append_section (menu, _("Not Detected"), G_MENU_MODEL (force_menu));
-              gtk_menu_button_set_menu_model (entry->protocol_button, G_MENU_MODEL (menu));
-              show = TRUE;
+              g_object_get (child, "protocol", &proto, NULL);
+              label = g_strdup_printf ("%s%s", nd_pretty_protocol_name (proto),
+                                       ((gint) proto == preferred) ? " ✓" : "");
+              item = g_menu_item_new (label, NULL);
+              g_menu_item_set_action_and_target_value (item, "win.set-protocol",
+                                                       g_variant_new ("(si)", uuid, (gint) proto));
+              g_menu_append_item (proto_menu, item);
             }
         }
 
-      gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), show);
+      /* Protocols with no discovered child the user may still force, when
+       * the display has a routable IP and the provider is running. */
+      {
+        static const gint candidates[] = {
+          ND_SINK_PROTOCOL_WFD_MICE, ND_SINK_PROTOCOL_CC, ND_SINK_PROTOCOL_AIRPLAY,
+        };
+        g_autofree gchar *ip = sink_get_ip (entry->sink);
+
+        for (gsize i = 0; ip && i < G_N_ELEMENTS (candidates); i++)
+          {
+            g_autoptr(GMenuItem) item = NULL;
+
+            if (meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), candidates[i]) ||
+                !window_can_force_protocol (self, candidates[i]))
+              continue;
+
+            item = g_menu_item_new (nd_pretty_protocol_name (candidates[i]), NULL);
+            g_menu_item_set_action_and_target_value (item, "win.force-protocol",
+                                                     g_variant_new ("(si)", uuid, candidates[i]));
+            if (!force_menu)
+              force_menu = g_menu_new ();
+            g_menu_append_item (force_menu, item);
+          }
+      }
+
+      if (proto_menu || force_menu)
+        {
+          protocol_menu = g_menu_new ();
+
+          if (proto_menu)
+            g_menu_append_section (protocol_menu, NULL, G_MENU_MODEL (proto_menu));
+          if (force_menu)
+            g_menu_append_section (protocol_menu, _("Not Detected"), G_MENU_MODEL (force_menu));
+        }
     }
 
-  /* The resolution popover no longer needs a hand-rolled scroll wrapper: the
-   * top level is short and GtkPopoverMenu scrolls its long "More Resolutions"
-   * submenu in its own internal scrolled window. */
+  g_set_object (&entry->resolution_menu, G_MENU_MODEL (res_menu));
+  if (protocol_menu != NULL)
+    g_set_object (&entry->protocol_menu, G_MENU_MODEL (protocol_menu));
+  else
+    g_clear_object (&entry->protocol_menu);
+
+  /* Refresh an open dialog, so its check marks track the pick just made. */
+  {
+    g_autofree gchar *dn = NULL;
+
+    g_object_get (entry->sink, "display-name", &dn, NULL);
+    nd_display_settings_dialog_update (entry->settings_dialog, dn,
+                                       entry->resolution_menu,
+                                       entry->protocol_menu);
+  }
+}
+
+/* ------------------------------------------------------------
+ * Per-display settings dialog
+ * ------------------------------------------------------------ */
+static void
+on_settings_button_clicked (GtkButton *button, gpointer user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  NdSinkEntry *entry = g_object_get_data (G_OBJECT (button), "nd-entry");
+  g_autofree gchar *display_name = NULL;
+
+  if (!entry || !entry->sink)
+    return;
+
+  /* One dialog per display at a time. */
+  if (entry->settings_dialog)
+    return;
+
+  /* Open on the current picks: the menus may be stale (a protocol appeared, a
+   * resolution was chosen elsewhere). */
+  update_resolution_menu (self, entry);
+
+  g_object_get (entry->sink, "display-name", &display_name, NULL);
+
+  entry->settings_dialog = nd_display_settings_dialog_present (GTK_WIDGET (self),
+                                                               display_name,
+                                                               entry->resolution_menu,
+                                                               entry->protocol_menu);
+  if (entry->settings_dialog)
+    g_object_add_weak_pointer (G_OBJECT (entry->settings_dialog),
+                               (gpointer *) &entry->settings_dialog);
 }
 
 /* ------------------------------------------------------------
@@ -1471,6 +1566,28 @@ sink_get_ip (NdSink *sink)
   return ip;
 }
 
+/* Whether the user asked for this display to be remembered — i.e. whether the
+ * store holds an entry for it. Discovery alone must persist nothing, so EVERY
+ * store write is gated on this: the save_* calls create their group as a side
+ * effect, which is exactly how an unsaved display would end up in displays.ini. */
+static gboolean
+sink_is_saved (NdWindow *self, NdSink *sink)
+{
+  g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
+
+  if (!self->display_store || !sink)
+    return FALSE;
+
+  g_object_get (sink, "display-name", &name, NULL);
+  if (!name || !*name)
+    return FALSE;
+
+  ip = sink_get_ip (sink);
+
+  return nd_display_store_is_saved (self->display_store, name, ip);
+}
+
 /* First child of @meta_sink speaking @protocol (borrowed), or NULL. */
 static NdSink *
 meta_sink_find_child_by_protocol (NdMetaSink *meta_sink, gint protocol)
@@ -1578,6 +1695,27 @@ window_remove_manual_sink (NdWindow *self,
   return FALSE;
 }
 
+/* Hand the store this live display's stable identity tokens, so that resolving
+ * it finds the saved entry even when the name it is currently presented under is
+ * a different protocol's spelling of it. Must run before we ask the store about
+ * the display. */
+static void
+note_sink_identity (NdWindow *self, NdSink *sink, const gchar *name, const gchar *ip)
+{
+  g_autoptr(GPtrArray) matches = NULL;
+
+  if (!sink)
+    return;
+
+  g_object_get (sink, "matches", &matches, NULL);
+  if (!matches || matches->len == 0)
+    return;
+
+  nd_display_store_note_identity (self->display_store, name, ip,
+                                  (const gchar * const *) matches->pdata,
+                                  matches->len);
+}
+
 /* Whether the live @sink corroborates a saved entry's stored identity (@s). A
  * FALSE result means the saved data provably belongs to a DIFFERENT device that
  * is reusing this display's name or (recycled) IP, so its settings/abilities
@@ -1602,6 +1740,7 @@ static void
 save_sink_identity (NdWindow *self, NdSink *sink)
 {
   g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
 
   g_autoptr(GPtrArray) matches = NULL;
 
@@ -1612,9 +1751,17 @@ save_sink_identity (NdWindow *self, NdSink *sink)
   if (!name || !*name)
     return;
 
+  /* The IP lets the store resolve the canonical (MAC-keyed) entry, so a token is
+   * never written into a different display that happens to share this name. */
+  ip = sink_get_ip (sink);
+
+  /* Nothing is persisted for a display the user has not saved. */
+  if (!nd_display_store_is_saved (self->display_store, name, ip))
+    return;
+
   g_object_get (sink, "matches", &matches, NULL);
   if (matches && matches->len)
-    nd_display_store_save_identity (self->display_store, name,
+    nd_display_store_save_identity (self->display_store, name, ip,
                                     (const gchar * const *) matches->pdata, matches->len);
 }
 
@@ -1642,7 +1789,7 @@ inject_saved_protocol_sinks (NdWindow *self, NdSink *sink)
   if (!key || !*key || !ip)
     return;
 
-  if (!nd_display_store_load (self->display_store, key, &settings))
+  if (!nd_display_store_load (self->display_store, key, ip, &settings))
     return;
 
   /* Never force protocols from an entry that belongs to a different device. */
@@ -1723,6 +1870,7 @@ static void
 save_sink_protocols (NdWindow *self, NdSink *sink)
 {
   g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
 
   g_autoptr(GPtrArray) children = NULL;
   g_autoptr(GArray) protos = NULL;
@@ -1736,13 +1884,20 @@ save_sink_protocols (NdWindow *self, NdSink *sink)
   if (!name || !*name)
     return;
 
+  /* The address resolves the canonical entry: two displays can share a name. */
+  ip = sink_get_ip (sink);
+
+  /* Nothing is persisted for a display the user has not saved. */
+  if (!nd_display_store_is_saved (self->display_store, name, ip))
+    return;
+
   g_object_get (sink, "sinks", &children, NULL);
   if (!children)
     return;
 
   /* Start from the stored abilities and add the newly proven protocols. */
   protos = g_array_new (FALSE, FALSE, sizeof (gint));
-  if (nd_display_store_load (self->display_store, name, &s))
+  if (nd_display_store_load (self->display_store, name, ip, &s))
     {
       /* Do not merge this device's abilities into an entry that provably
        * belongs to a different device reusing the name/IP. */
@@ -1789,8 +1944,112 @@ save_sink_protocols (NdWindow *self, NdSink *sink)
   nd_display_settings_clear (&s);
 
   if (changed)
-    nd_display_store_save_protocols (self->display_store, name,
+    nd_display_store_save_protocols (self->display_store, name, ip,
                                      (const gint *) protos->data, protos->len);
+}
+
+/* ------------------------------------------------------------
+ * Save (remember) toggle
+ * ------------------------------------------------------------ */
+/* Reflect the store's current state on the star. The handler is blocked: this
+ * is a refresh, not a user action. */
+static void
+update_save_button (NdWindow *self, NdSinkEntry *entry)
+{
+  gboolean saved;
+
+  if (!entry || !entry->save_button || !entry->sink)
+    return;
+
+  saved = sink_is_saved (self, entry->sink);
+
+  if (entry->save_handler_id)
+    g_signal_handler_block (entry->save_button, entry->save_handler_id);
+  gtk_toggle_button_set_active (entry->save_button, saved);
+  if (entry->save_handler_id)
+    g_signal_handler_unblock (entry->save_button, entry->save_handler_id);
+
+  gtk_button_set_icon_name (GTK_BUTTON (entry->save_button),
+                            saved ? "starred-symbolic" : "non-starred-symbolic");
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->save_button),
+                               saved ? _("Forget this display") : _("Remember this display"));
+}
+
+/* Remember (or forget) the display. Saving can only happen while it is online:
+ * note_online() creates the entry, learns the Wake-on-LAN MAC and canonicalises
+ * the key that load() resolves through — so it runs FIRST, and only then do the
+ * (saved-gated) writes below actually persist what this session already knows. */
+static void
+on_save_button_toggled (GtkToggleButton *button, gpointer user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  NdSinkEntry *entry = g_object_get_data (G_OBJECT (button), "nd-entry");
+  g_autofree gchar *name = NULL;
+  g_autofree gchar *ip = NULL;
+
+  if (!entry || !entry->sink || !self->display_store)
+    return;
+
+  g_object_get (entry->sink, "display-name", &name, NULL);
+  if (!name || !*name)
+    return;
+
+  ip = sink_get_ip (entry->sink);
+
+  if (gtk_toggle_button_get_active (button))
+    {
+      /* A display reachable over the network has to be identifiable and wakeable,
+       * and its hardware address can only be read from the neighbour table while
+       * it is online — i.e. now. Decide BEFORE touching the store: note_online()
+       * may ADOPT an existing entry rather than create one, so undoing it
+       * afterwards could delete settings the user never meant to lose.
+       *
+       * A Wi-Fi Direct display has no infrastructure address at all and cannot
+       * ever have one — do not demand it of them. */
+      if (ip && *ip && !nd_display_store_can_identify (self->display_store, ip))
+        {
+          nd_window_show_toast (self,
+                                g_strdup_printf (_("Could not remember “%s”: its hardware address is not known yet"),
+                                                 name));
+          update_save_button (self, entry);   /* back to unsaved */
+          return;
+        }
+
+      /* Creates the entry (so the gates below open) and learns the MAC. */
+      nd_display_store_note_online (self->display_store, name, ip);
+
+      if (entry->width && entry->height)
+        nd_display_store_save_resolution (self->display_store, name, ip,
+                                          entry->width, entry->height, entry->frequency);
+
+      if (ND_IS_META_SINK (entry->sink))
+        {
+          gint preferred = nd_meta_sink_get_preferred_protocol (ND_META_SINK (entry->sink));
+          NdSink *child = NULL;
+
+          if (preferred >= 0)
+            child = meta_sink_find_child_by_protocol (ND_META_SINK (entry->sink), preferred);
+
+          /* As in the protocol menu: a forced-but-unproven choice is not
+           * persisted; the proving path saves it once a stream reaches
+           * STREAMING (this display is saved by then). */
+          if (preferred >= 0 &&
+              !(child && g_object_get_data (G_OBJECT (child), ND_SINK_UNPROVEN_KEY)))
+            nd_display_store_save_protocol (self->display_store, name, ip, preferred);
+
+          save_sink_protocols (self, entry->sink);
+          save_sink_identity (self, entry->sink);
+        }
+
+      g_debug ("NdWindow: Remembering display %s", name);
+    }
+  else
+    {
+      nd_display_store_remove (self->display_store, name, ip);
+      g_debug ("NdWindow: Forgot display %s", name);
+    }
+
+  update_save_button (self, entry);
 }
 
 static NdSinkEntry *
@@ -1800,9 +2059,12 @@ create_sink_entry (NdWindow *self, NdSink *sink)
 
   entry->sink = g_object_ref (sink);
   entry->group = self->displays_group;
+  entry->pre_force_protocol = -1;
 
-  /* Restore this display's remembered settings and note it reachable now (so it
-   * can be woken later). Keyed by the stable display name. */
+  /* Restore this display's remembered settings and, if it is one the user saved,
+   * note it reachable now (so it can be woken later). Keyed by the stable
+   * display name. A display that was merely discovered is NOT written to the
+   * store — load() simply finds nothing for it and nothing is inherited. */
   {
     g_autofree gchar *key = NULL;
     g_autofree gchar *ip = NULL;
@@ -1814,12 +2076,17 @@ create_sink_entry (NdWindow *self, NdSink *sink)
         gboolean stale = FALSE;
 
         ip = sink_get_ip (sink);
-        /* Record it reachable first, so load() can resolve this name to the
-         * canonical (MAC-keyed) entry even if the settings were saved under a
-         * different protocol's name for the same display. */
-        nd_display_store_note_online (self->display_store, key, ip);
+        /* Identity first: is_saved() and load() must match an entry saved under
+         * a different protocol's name for the same display. */
+        note_sink_identity (self, sink, key, ip);
+        /* Record a saved display reachable first, so load() can resolve this name
+         * to the canonical (MAC-keyed) entry even if the settings were saved
+         * under a different protocol's name for the same display. note_online()
+         * CREATES the entry, so it must not run for an unsaved display. */
+        if (nd_display_store_is_saved (self->display_store, key, ip))
+          nd_display_store_note_online (self->display_store, key, ip);
 
-        if (nd_display_store_load (self->display_store, key, &settings))
+        if (nd_display_store_load (self->display_store, key, ip, &settings))
           {
             /* Only inherit when the saved entry is this display, not a different
              * device that reused its name or IP. */
@@ -1866,24 +2133,30 @@ create_sink_entry (NdWindow *self, NdSink *sink)
   /* Connect activation */
   g_signal_connect (entry->row, "activated", G_CALLBACK (on_row_activated), self);
 
-  /* Resolution menu button */
-  /* Per-display protocol selector (its own dropdown), shown only when the
-   * display is reachable by more than one protocol. */
-  entry->protocol_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
-  gtk_menu_button_set_icon_name (entry->protocol_button, "network-transmit-symbolic");
-  gtk_widget_add_css_class (GTK_WIDGET (entry->protocol_button), "flat");
-  gtk_widget_set_valign (GTK_WIDGET (entry->protocol_button), GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->protocol_button), _("Streaming protocol"));
-  gtk_widget_set_visible (GTK_WIDGET (entry->protocol_button), FALSE);
-  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->protocol_button));
+  /* Save (star) toggle: only a remembered display is persisted. An unsaved
+   * display's picks still apply, just for this session. */
+  entry->save_button = GTK_TOGGLE_BUTTON (gtk_toggle_button_new ());
+  gtk_widget_add_css_class (GTK_WIDGET (entry->save_button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (entry->save_button), GTK_ALIGN_CENTER);
+  g_object_set_data (G_OBJECT (entry->save_button), "nd-entry", entry);
+  entry->save_handler_id = g_signal_connect (entry->save_button, "toggled",
+                                             G_CALLBACK (on_save_button_toggled), self);
+  update_save_button (self, entry);
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->save_button));
 
-  entry->resolution_button = GTK_MENU_BUTTON (gtk_menu_button_new ());
-  gtk_menu_button_set_icon_name (entry->resolution_button, "video-display-symbolic");
-  gtk_widget_add_css_class (GTK_WIDGET (entry->resolution_button), "flat");
-  gtk_widget_set_valign (GTK_WIDGET (entry->resolution_button), GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->resolution_button), _("Resolution"));
+  /* The per-display settings (resolution, streaming protocol) live in their own
+   * dialog; the row just opens it. */
+  entry->settings_button = GTK_BUTTON (gtk_button_new_from_icon_name ("emblem-system-symbolic"));
+  gtk_widget_add_css_class (GTK_WIDGET (entry->settings_button), "flat");
+  gtk_widget_set_valign (GTK_WIDGET (entry->settings_button), GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (entry->settings_button), _("Display settings"));
+  g_object_set_data (G_OBJECT (entry->settings_button), "nd-entry", entry);
+  g_signal_connect (entry->settings_button, "clicked",
+                    G_CALLBACK (on_settings_button_clicked), self);
+  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->settings_button));
+
+  /* Build the menus the dialog hosts (it is opened with whatever is current). */
   update_resolution_menu (self, entry);
-  adw_action_row_add_suffix (entry->row, GTK_WIDGET (entry->resolution_button));
 
   /* Suffix stack for play/stop */
   entry->suffix_stack = GTK_STACK (gtk_stack_new ());
@@ -1947,6 +2220,25 @@ on_wake_button_clicked (GtkButton *button, NdWindow *self)
 /* Show a dimmed row with a Wake button for each remembered display that has a
  * known MAC and is not currently online, so the user can power it on. Rebuilt on
  * every resync. */
+static void sync_offline_displays (NdWindow *self);
+
+/* Forget a remembered display from its offline row. A display is only saved
+ * while it has an entry, and the star that created it lives on the ONLINE row —
+ * so without this the only way to un-save a display would be to wait for it to
+ * come back. */
+static void
+on_forget_button_clicked (GtkButton *button, NdWindow *self)
+{
+  const gchar *key = g_object_get_data (G_OBJECT (button), "nd-display-key");
+
+  if (!key)
+    return;
+
+  /* The display is offline, so @key is already its canonical entry key. */
+  nd_display_store_remove (self->display_store, key, NULL);
+  sync_offline_displays (self);
+}
+
 static void
 sync_offline_displays (NdWindow *self)
 {
@@ -1978,6 +2270,10 @@ sync_offline_displays (NdWindow *self)
 
       g_object_get (entry->sink, "display-name", &name, NULL);
       ip = sink_get_ip (entry->sink);
+      /* Identity first, or a display presented under one protocol's name will
+       * not resolve to the entry saved under another's — and would then ALSO be
+       * drawn as an offline saved row while sitting right there online. */
+      note_sink_identity (self, entry->sink, name, ip);
       key = nd_display_store_online_key (self->display_store, name, ip);
       if (key)
         g_hash_table_add (online, key);
@@ -1993,9 +2289,14 @@ sync_offline_displays (NdWindow *self)
       NdDisplaySettings settings = { 0, };
       AdwActionRow *row;
       GtkButton *wake;
+      GtkButton *forget;
       g_autofree gchar *canonical = NULL;
 
-      if (!nd_display_store_load (self->display_store, saved[i], &settings) || !settings.mac)
+      /* saved[i] is already a canonical entry key and the display is offline, so
+       * there is no address to resolve it by. A saved display with no MAC cannot
+       * be woken, but it must still be listed — otherwise it would vanish from
+       * the UI entirely and could never be forgotten. */
+      if (!nd_display_store_load (self->display_store, saved[i], NULL, &settings))
         {
           nd_display_settings_clear (&settings);
           continue;
@@ -2027,19 +2328,31 @@ sync_offline_displays (NdWindow *self)
         adw_action_row_set_subtitle (row, subtitle);
       }
       /* NOT sensitive=FALSE on the row: sensitivity propagates to its children,
-       * which would render the wake button unclickable. Make it
-       * non-activatable and dim the label instead — it reads as offline while
-       * its action stays usable. */
+       * which would render the wake and forget buttons unclickable. Make it
+       * non-activatable and dim the label instead — it reads as offline while its
+       * actions stay usable. */
       gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
       gtk_widget_add_css_class (GTK_WIDGET (row), "dim-label");
 
-      wake = GTK_BUTTON (gtk_button_new_from_icon_name ("weather-clear-symbolic"));
-      gtk_widget_add_css_class (GTK_WIDGET (wake), "flat");
-      gtk_widget_set_valign (GTK_WIDGET (wake), GTK_ALIGN_CENTER);
-      gtk_widget_set_tooltip_text (GTK_WIDGET (wake), _("Wake this display"));
-      g_object_set_data_full (G_OBJECT (wake), "nd-wol-mac", g_strdup (settings.mac), g_free);
-      g_signal_connect (wake, "clicked", G_CALLBACK (on_wake_button_clicked), self);
-      adw_action_row_add_suffix (row, GTK_WIDGET (wake));
+      /* Only wakeable when we learned its hardware address while it was online. */
+      if (settings.mac)
+        {
+          wake = GTK_BUTTON (gtk_button_new_from_icon_name ("weather-clear-symbolic"));
+          gtk_widget_add_css_class (GTK_WIDGET (wake), "flat");
+          gtk_widget_set_valign (GTK_WIDGET (wake), GTK_ALIGN_CENTER);
+          gtk_widget_set_tooltip_text (GTK_WIDGET (wake), _("Wake this display"));
+          g_object_set_data_full (G_OBJECT (wake), "nd-wol-mac", g_strdup (settings.mac), g_free);
+          g_signal_connect (wake, "clicked", G_CALLBACK (on_wake_button_clicked), self);
+          adw_action_row_add_suffix (row, GTK_WIDGET (wake));
+        }
+
+      forget = GTK_BUTTON (gtk_button_new_from_icon_name ("user-trash-symbolic"));
+      gtk_widget_add_css_class (GTK_WIDGET (forget), "flat");
+      gtk_widget_set_valign (GTK_WIDGET (forget), GTK_ALIGN_CENTER);
+      gtk_widget_set_tooltip_text (GTK_WIDGET (forget), _("Forget this display"));
+      g_object_set_data_full (G_OBJECT (forget), "nd-display-key", g_strdup (saved[i]), g_free);
+      g_signal_connect (forget, "clicked", G_CALLBACK (on_forget_button_clicked), self);
+      adw_action_row_add_suffix (row, GTK_WIDGET (forget));
 
       adw_preferences_group_add (self->displays_group, GTK_WIDGET (row));
       g_ptr_array_add (self->offline_rows, row);
@@ -2167,12 +2480,18 @@ nd_window_resync_sinks_locked (NdWindow *self)
               g_autofree gchar *ip = sink_get_ip (entry->sink);
               g_autofree gchar *dn = NULL;
 
-              /* Keep the stored identity current: the display name may have
+              /* Keep a saved display's stored identity current: its name may have
                * flipped (protocol-priority change) and its IP/MAC may only be
                * resolvable now. note_online is idempotent and only writes on a
-               * real change. */
+               * real change — but it CREATES the entry, so it stays gated on the
+               * display being one the user saved. */
               g_object_get (entry->sink, "display-name", &dn, NULL);
-              if (dn && *dn)
+              /* Teach the store this display's identity FIRST: is_saved() below
+               * must be able to match the saved entry even though the name it is
+               * presented under now may be a different protocol's spelling. */
+              note_sink_identity (self, entry->sink, dn, ip);
+              if (dn && *dn &&
+                  nd_display_store_is_saved (self->display_store, dn, ip))
                 nd_display_store_note_online (self->display_store, dn, ip);
 
               update_sink_row (self, entry);
