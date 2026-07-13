@@ -345,14 +345,17 @@ nd_stream_cleanup (GApplication *app)
     }
   g_clear_object (&self->session);
 
+  /* Destroy the sink first: it owns the GStreamer pipeline whose pulsesrc
+   * captures the null sink's monitor. Unloading the module out from under a live
+   * pulsesrc is a use-after-removal, so tear the pipeline down before it. */
+  g_clear_object (&self->sink);
+
   if (self->pulse)
     {
       g_debug ("NdStream: Unloading PulseAudio client");
       nd_pulseaudio_unload (self->pulse);
       g_clear_object (&self->pulse);
     }
-
-  g_clear_object (&self->sink);
 
   if (self->sigterm_source)
     {

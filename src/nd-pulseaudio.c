@@ -19,7 +19,24 @@ struct _NdPulseaudio
   gchar                *name;
   gchar                *uuid;
 
-  pa_operation         *operation;
+  /* "Stop on switch": our null sink's own name + index, and the current default
+   * sink name. When the default moves off our sink (the user picked another
+   * output in GNOME), we relocate the sink-inputs still on our sink to the new
+   * default, so the mirror audio stops and the app follows to the local device. */
+  gchar   *sink_name;
+  guint32  sink_idx;
+  gchar   *default_sink_name;
+  gboolean was_default;
+
+  /* The capture pulsesrc (a ref; created in _get_source). Muted the moment our
+   * sink stops being the default output, which silences the mirror
+   * DETERMINISTICALLY — unlike moving the sink-inputs, which PipeWire's
+   * per-stream restore policy simply re-attaches. Accessed only under the
+   * mainloop lock (PA callbacks + _get_source both hold it). */
+  GstElement   *capture_src;
+  gboolean      capture_muted;
+
+  pa_operation *operation;
 };
 
 static void      nd_pulseaudio_async_initable_iface_init (GAsyncInitableIface *iface);
@@ -131,6 +148,155 @@ return_idle_success (GTask *task)
   g_idle_add (return_idle_cb, g_object_ref (task));
 }
 
+/* ---- "stop on switch": when our null sink stops being the default output,
+ * relocate the sink-inputs still on it to the new default, so switching the
+ * GNOME output device drains the mirror audio and the app follows to the
+ * newly selected local device. All callbacks run on the PA thread with the
+ * mainloop locked. ---- */
+
+/* Silence (or unmute) the mirror at the capture element. Deterministic and
+ * independent of where the desktop-audio streams are routed. Must run under the
+ * mainloop lock. */
+static void
+nd_pulseaudio_apply_capture_mute (NdPulseaudio *self)
+{
+  if (self->capture_src)
+    g_object_set (self->capture_src, "mute", self->capture_muted, NULL);
+}
+
+/* Move one sink-input onto the new default if it currently sits on our sink. */
+static void
+on_move_sink_input (pa_context *c, const pa_sink_input_info *i, int eol, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+  pa_operation *o;
+
+  if (eol || !i)
+    return;
+  if (self->sink_idx == PA_INVALID_INDEX || i->sink != self->sink_idx || !self->default_sink_name)
+    return;
+
+  g_debug ("NdPulseaudio: output switched away; moving stream %u off the mirror sink to '%s'",
+           i->index, self->default_sink_name);
+  o = pa_context_move_sink_input_by_name (c, i->index, self->default_sink_name, NULL, NULL);
+  if (o)
+    pa_operation_unref (o);
+}
+
+/* The default output changed: remember it, and if the user just switched AWAY
+ * from our sink, drain it by moving its inputs onto the new default. */
+static void
+on_default_server_info (pa_context *c, const pa_server_info *i, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+  pa_operation *o;
+
+  if (!i || !self->sink_name)
+    return;
+
+  g_clear_pointer (&self->default_sink_name, g_free);
+  self->default_sink_name = g_strdup (i->default_sink_name);
+
+  /* Our sink IS the selected output: unmute so its streams mirror. */
+  if (g_strcmp0 (self->default_sink_name, self->sink_name) == 0)
+    {
+      self->was_default = TRUE;
+      if (self->capture_muted)
+        {
+          self->capture_muted = FALSE;
+          g_debug ("NdPulseaudio: mirror sink selected as output; unmuting capture");
+          nd_pulseaudio_apply_capture_mute (self);
+        }
+      return;
+    }
+
+  /* Only act on an actual switch away from our sink. Firing merely because our
+   * sink is not the default would also hit its normal state right after
+   * creation (and whenever only a single app is routed to it). Gating on the
+   * transition also keeps us fail-safe if the server spells the sink name
+   * differently than we asked: we then simply never touch anything. */
+  if (!self->was_default)
+    return;
+
+  self->was_default = FALSE;
+  g_debug ("NdPulseaudio: output switched away from the mirror sink to '%s'",
+           self->default_sink_name ? self->default_sink_name : "(none)");
+
+  /* Stop the mirror audio the RELIABLE way — mute the capture. Moving the
+   * streams (below) is best-effort UX so the app follows to the newly selected
+   * device, but PipeWire's per-stream restore often re-attaches them to our
+   * sink; the mute silences the receiver regardless of where they end up. */
+  self->capture_muted = TRUE;
+  nd_pulseaudio_apply_capture_mute (self);
+
+  o = pa_context_get_sink_input_info_list (c, on_move_sink_input, self);
+  if (o)
+    pa_operation_unref (o);
+}
+
+static void
+on_pa_subscribe (pa_context *c, pa_subscription_event_type_t t, uint32_t idx, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+  pa_operation *o;
+
+  if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) != PA_SUBSCRIPTION_EVENT_SERVER)
+    return;
+
+  /* A server change may be a default-sink change; re-query and react. */
+  o = pa_context_get_server_info (c, on_default_server_info, self);
+  if (o)
+    pa_operation_unref (o);
+}
+
+/* Cache our sink's own index (needed to spot inputs sitting on it) and adopt the
+ * server's own spelling of its name: the default-sink comparison must match what
+ * PA/PipeWire reports back, not the name we asked module-null-sink for. */
+static void
+on_our_sink_index (pa_context *c, const pa_sink_info *i, int eol, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  if (eol || !i)
+    return;
+
+  self->sink_idx = i->index;
+  if (i->name)
+    {
+      g_free (self->sink_name);
+      self->sink_name = g_strdup (i->name);
+    }
+}
+
+/* Once our null sink exists, watch the default output so we can react to the
+ * user switching devices in GNOME. Runs on the PA thread with the mainloop
+ * locked. */
+static void
+nd_pulseaudio_watch_default (NdPulseaudio *self)
+{
+  pa_operation *o;
+
+  if (!self->context || !self->sink_name)
+    return;
+
+  if (self->sink_idx == PA_INVALID_INDEX)
+    {
+      o = pa_context_get_sink_info_by_name (self->context, self->sink_name, on_our_sink_index, self);
+      if (o)
+        pa_operation_unref (o);
+    }
+
+  pa_context_set_subscribe_callback (self->context, on_pa_subscribe, self);
+  o = pa_context_subscribe (self->context, PA_SUBSCRIPTION_MASK_SERVER, NULL, NULL);
+  if (o)
+    pa_operation_unref (o);
+
+  /* Prime the current default so a switch that already happened is handled. */
+  o = pa_context_get_server_info (self->context, on_default_server_info, self);
+  if (o)
+    pa_operation_unref (o);
+}
+
 static void
 on_pa_null_module_loaded (pa_context *c,
                           uint32_t    idx,
@@ -153,6 +319,7 @@ on_pa_null_module_loaded (pa_context *c,
 
   g_debug ("NdPulseaudio: Module loaded, we are ready to grab audio! ");
   self->null_module_idx = idx;
+  nd_pulseaudio_watch_default (self);
   return_idle_success (self->init_task);
   g_clear_object (&self->init_task);
 }
@@ -198,6 +365,13 @@ on_pa_nd_sink_got_info (pa_context         *c,
       g_debug ("NdPulseaudio: Error querying sink info");
       g_debug ("NdPulseaudio: Got a sink info for the expected name");
       self->null_module_idx = i->owner_module;
+      self->sink_idx = i->index;
+      if (i->name)
+        {
+          g_free (self->sink_name);
+          self->sink_name = g_strdup (i->name);
+        }
+      nd_pulseaudio_watch_default (self);
       return_idle_success (self->init_task);
       g_clear_object (&self->init_task);
       return;
@@ -209,6 +383,8 @@ on_pa_nd_sink_got_info (pa_context         *c,
   /* The property list must be a single quoted module argument; unquoted,
    * everything after the first space parses as unknown top-level arguments
    * and strict servers reject the load with "Invalid argument". */
+  /* device.description is user-visible in GNOME's Sound settings, so never let a
+   * NULL reach the %s (glibc would render the literal "(null)"). */
   g_autofree gchar *module_args = g_strdup_printf ("sink_name=%s_%.8s "
                                                    "rate=48000 "
                                                    "sink_properties='device.class=\"sound\" "
@@ -216,7 +392,7 @@ on_pa_nd_sink_got_info (pa_context         *c,
                                                    "device.description=\"%s\"'",
                                                    ND_PA_SINK,
                                                    self->uuid,
-                                                   self->name);
+                                                   self->name ? self->name : "Network Display");
   self->operation = pa_context_load_module (self->context,
                                             "module-null-sink",
                                             module_args,
@@ -352,6 +528,9 @@ nd_pulseaudio_async_initable_init_async (GAsyncInitable     *initable,
 
   self->context = pa_context_new_with_proplist (self->mainloop_api, NULL, proplist);
 
+  /* Our null sink's own name, for default-sink comparison in the switch watch. */
+  self->sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
+
   /* Create our task; we currently don't handle cancellation internally */
   self->init_task = g_task_new (initable, cancellable, callback, user_data);
 
@@ -437,10 +616,10 @@ nd_pulseaudio_finalize (GObject *object)
 
   if (self->context)
     {
-      /* Clear the state callback before disconnecting so that
-       * pa_context_set_state does not re-enter our callback on a
-       * half-destroyed object. */
+      /* Clear the state + subscribe callbacks before disconnecting so PA cannot
+       * re-enter our callbacks on a half-destroyed object. */
       pa_context_set_state_callback (self->context, NULL, NULL);
+      pa_context_set_subscribe_callback (self->context, NULL, NULL);
       pa_context_disconnect (self->context);
     }
   g_clear_pointer (&self->context, pa_context_unref);
@@ -456,6 +635,9 @@ nd_pulseaudio_finalize (GObject *object)
 
   g_clear_pointer (&self->name, g_free);
   g_clear_pointer (&self->uuid, g_free);
+  g_clear_pointer (&self->sink_name, g_free);
+  g_clear_pointer (&self->default_sink_name, g_free);
+  g_clear_object (&self->capture_src);
 
   G_OBJECT_CLASS (nd_pulseaudio_parent_class)->finalize (object);
 }
@@ -488,6 +670,7 @@ static void
 nd_pulseaudio_init (NdPulseaudio *self)
 {
   self->null_module_idx = PA_INVALID_INDEX;
+  self->sink_idx = PA_INVALID_INDEX;
 }
 
 GstElement *
@@ -515,6 +698,12 @@ nd_pulseaudio_get_source (NdPulseaudio *self)
                 "do-timestamp", TRUE,
                 "server", server,
                 NULL);
+
+  /* Keep a ref so the default-sink watch can mute this element on switch-away.
+   * Apply the current state now in case a switch already happened during setup. */
+  g_clear_object (&self->capture_src);
+  self->capture_src = gst_object_ref (src);
+  nd_pulseaudio_apply_capture_mute (self);
 
   pa_threaded_mainloop_unlock (self->mainloop);
 
