@@ -384,7 +384,11 @@ on_pa_nd_sink_got_info (pa_context         *c,
    * everything after the first space parses as unknown top-level arguments
    * and strict servers reject the load with "Invalid argument". */
   /* device.description is user-visible in GNOME's Sound settings, so never let a
-   * NULL reach the %s (glibc would render the literal "(null)"). */
+   * NULL reach the %s (glibc would render the literal "(null)"), nor a quote or
+   * backslash in the display name end either quote level early. */
+  g_autofree gchar *description = g_strdup (self->name ? self->name : "Network Display");
+
+  g_strdelimit (description, "\"'\\", ' ');
   g_autofree gchar *module_args = g_strdup_printf ("sink_name=%s_%.8s "
                                                    "rate=48000 "
                                                    "sink_properties='device.class=\"sound\" "
@@ -392,7 +396,7 @@ on_pa_nd_sink_got_info (pa_context         *c,
                                                    "device.description=\"%s\"'",
                                                    ND_PA_SINK,
                                                    self->uuid,
-                                                   self->name ? self->name : "Network Display");
+                                                   description);
   self->operation = pa_context_load_module (self->context,
                                             "module-null-sink",
                                             module_args,

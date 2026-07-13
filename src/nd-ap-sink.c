@@ -459,6 +459,10 @@ nd_ap_sink_sink_to_uri (NdSink *sink)
   g_hash_table_insert (params, "port", g_strdup_printf ("%u", self->port));
   if (self->device_id)
     g_hash_table_insert (params, "device_id", g_strdup (self->device_id));
+  /* The stream process rebuilds the sink from this URI and names the desktop
+   * audio capture device after it, so carry the human-readable name across. */
+  if (self->display_name)
+    g_hash_table_insert (params, "display_name", g_strdup (self->display_name));
 
   return nd_uri_helpers_generate_uri (params);
 }
@@ -1104,8 +1108,13 @@ nd_ap_sink_from_uri (gchar *uri)
   guint port = port_str ? (guint) g_ascii_strtoull (port_str, NULL, 10) : 7000;
 
   gchar *device_id = g_hash_table_lookup (params, "device_id");
+  /* Fall back to the mDNS instance name so a URI written before display_name was
+   * carried still yields a usable name rather than NULL. */
+  gchar *display_name = g_hash_table_lookup (params, "display_name");
 
-  return nd_ap_sink_new (name, ip, port, NULL, device_id, 0);
+  return nd_ap_sink_new (name, ip, port,
+                         display_name ? display_name : name,
+                         device_id, 0);
 }
 
 void
