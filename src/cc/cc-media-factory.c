@@ -128,12 +128,21 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
       encoder = gst_element_factory_make ("x264enc", "cc-video-encoder");
       gst_preset_load_preset (GST_PRESET (encoder), "Zero Latency");
       gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
-      g_object_set (encoder,
-                    "ref", (guint) 5,
-                    "speed-preset", (guint) 1,
-                    "tune", 0x00000004,
-                    "key-int-max", gop,
-                    NULL);
+      {
+        /* x264enc defaults to 2048 kbps, which starves 1080p; budget the
+         * stream like the mirror path does (default "pass" is already CBR,
+         * so "bitrate" takes effect). */
+        guint width = self->requested_width ? self->requested_width : 1920;
+        guint height = self->requested_height ? self->requested_height : 1080;
+
+        g_object_set (encoder,
+                      "ref", (guint) 5,
+                      "speed-preset", (guint) 1,
+                      "tune", 0x00000004,
+                      "key-int-max", gop,
+                      "bitrate", (guint) (nd_media_video_bitrate_for_size (width, height) / 1000), /* kbps */
+                      NULL);
+      }
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -487,7 +496,17 @@ cc_media_factory_set_resolution (CcMediaFactory *self,
   /* Trigger renegotiation so the new caps take effect */
   encoder = gst_bin_get_by_name (GST_BIN (self->pipeline), "cc-video-encoder");
   if (encoder)
-    gst_element_send_event (encoder, gst_event_new_reconfigure ());
+    {
+      /* Keep the x264 fallback's bitrate budget in step with the new height
+       * (x264enc's bitrate is mutable while playing; the VA/VAAPI/VP8
+       * profiles do not use the ladder here). */
+      if (cc_media_factory_profiles[self->factory_profile].video_encoder == ELEMENT_X264)
+        g_object_set (encoder,
+                      "bitrate", (guint) (nd_media_video_bitrate_for_size (caps_width, caps_height) / 1000), /* kbps */
+                      NULL);
+
+      gst_element_send_event (encoder, gst_event_new_reconfigure ());
+    }
 
   g_debug ("CcMediaFactory: applied resolution %ux%u@%d",
            caps_width, caps_height, caps_framerate);

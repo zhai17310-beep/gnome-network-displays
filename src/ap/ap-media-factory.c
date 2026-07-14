@@ -38,6 +38,9 @@ struct _ApMediaFactory
 
   gint64  last_key_unit_us;
   guint   key_unit_count;
+
+  /* vah264enc's rate control honours "bitrate" */
+  gboolean va_uses_bitrate;
 };
 
 G_DEFINE_TYPE (ApMediaFactory, ap_media_factory, G_TYPE_OBJECT)
@@ -153,6 +156,34 @@ on_new_audio_sample (GstAppSink *appsink, gpointer user_data)
   return GST_FLOW_OK;
 }
 
+/* The shared bitrate ladder for the requested size (1080p when automatic);
+ * vaapih264enc stays on CQP, where no bitrate applies. */
+static void
+ap_media_factory_apply_bitrate (ApMediaFactory *self, GstElement *encoder)
+{
+  guint bitrate = nd_media_video_bitrate_for_size (self->requested_width ? self->requested_width : 1920,
+                                                   self->requested_height ? self->requested_height : 1080);
+
+  switch (self->video_encoder)
+    {
+    case AP_ELEMENT_X264:
+      g_object_set (encoder, "bitrate", bitrate / 1000, NULL); /* kbps */
+      break;
+
+    case AP_ELEMENT_VAH264:
+      if (self->va_uses_bitrate)
+        g_object_set (encoder, "bitrate", bitrate / 1000, NULL); /* kbps */
+      break;
+
+    case AP_ELEMENT_OPENH264:
+      g_object_set (encoder, "bitrate", bitrate, NULL); /* bps */
+      break;
+
+    default:
+      break;
+    }
+}
+
 static GstBin *
 ap_media_factory_create_video_element (ApMediaFactory *self)
 {
@@ -228,7 +259,8 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
 
     case AP_ELEMENT_VAH264:
       encoder = gst_element_factory_make ("vah264enc", "ap-video-encoder");
-      nd_media_encoder_apply_rate_control (encoder);
+      self->va_uses_bitrate =
+        nd_media_rate_control_uses_bitrate (nd_media_encoder_apply_rate_control (encoder));
       g_object_set (encoder, "key-int-max", (guint) 60, NULL);
       break;
 
@@ -248,7 +280,6 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
       g_object_set (encoder,
                     "usage-type", 1,          /* screen content */
                     "rate-control", 1,        /* bitrate */
-                    "bitrate", (guint) 8000000,
                     "gop-size", (guint) 60,
                     "complexity", 0,          /* low, for latency */
                     NULL);
@@ -257,6 +288,7 @@ ap_media_factory_create_video_element (ApMediaFactory *self)
     default:
       g_assert_not_reached ();
     }
+  ap_media_factory_apply_bitrate (self, encoder);
   success &= gst_bin_add (bin, encoder);
 
   /* config-interval=-1 repeats SPS/PPS with every IDR so the receiver can pick
@@ -416,7 +448,10 @@ ap_media_factory_set_resolution (ApMediaFactory *self,
 
   encoder = gst_bin_get_by_name (GST_BIN (self->pipeline), "ap-video-encoder");
   if (encoder)
-    gst_element_send_event (encoder, gst_event_new_reconfigure ());
+    {
+      ap_media_factory_apply_bitrate (self, encoder);
+      gst_element_send_event (encoder, gst_event_new_reconfigure ());
+    }
 
   g_debug ("ApMediaFactory: applied resolution %ux%u@%d",
            caps_width, caps_height, caps_framerate);

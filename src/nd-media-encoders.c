@@ -97,3 +97,25 @@ nd_media_rate_control_uses_bitrate (NdMediaRateControl rate_control)
   return rate_control == ND_MEDIA_RATE_CONTROL_CBR ||
          rate_control == ND_MEDIA_RATE_CONTROL_VBR;
 }
+
+/* Target video bitrate for a given send size, shared by the mirroring paths
+ * so every protocol streams in the same bandwidth neighbourhood. Classed by
+ * pixel area rather than height so portrait phone panels land where their
+ * pixel count puts them — 1224x2700 (3.3 Mpx) is 1440p-class, not the
+ * 4K-class a height rule would make it, and a 408x900 logical size falls
+ * through to the bottom rung. */
+gint
+nd_media_video_bitrate_for_size (guint width, guint height)
+{
+  guint64 area = (guint64) width * height;
+
+  if (area >= 7000000) /* 4K class: 3840x2160 = 8.3 Mpx */
+    return 20000000;
+  if (area >= 3000000) /* 1440p class: 2560x1440 = 3.7 Mpx, 1224x2700 = 3.3 Mpx */
+    return 12000000;
+  if (area >= 1900000) /* 1080p class: 1920x1080 = 2.1 Mpx */
+    return 8000000;
+  if (area >= 900000) /* 720p class: 1280x720 = 0.9 Mpx */
+    return 4000000;
+  return 2500000; /* below 720p, e.g. 408x900 logical = 0.37 Mpx */
+}

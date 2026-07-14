@@ -1338,17 +1338,11 @@ cc_mirror_factory_send_resolution (CcMirrorFactory *self,
 }
 
 /* Target bitrate scaled to the send resolution (the OFFER's maxBitRate is the
- * 4K ceiling): ~20 Mbit at 4K, 8 at 1080p, 4 at 720p, 2.5 below. */
+ * 4K ceiling); the ladder is shared with the other protocols. */
 static gint
-cc_mirror_video_bitrate_for (guint height)
+cc_mirror_video_bitrate_for (guint width, guint height)
 {
-  if (height >= 2160)
-    return 20000000;
-  if (height >= 1080)
-    return 8000000;
-  if (height >= 720)
-    return 4000000;
-  return 2500000;
+  return nd_media_video_bitrate_for_size (width, height);
 }
 
 /* The resolution, framerate and bitrate the OFFER must advertise so it matches
@@ -1394,7 +1388,7 @@ cc_mirror_factory_get_offer_envelope (CcMirrorFactory *self,
   if (out_framerate != NULL)
     *out_framerate = (guint) fps;
   if (out_max_bitrate != NULL)
-    *out_max_bitrate = cc_mirror_video_bitrate_for (h);
+    *out_max_bitrate = cc_mirror_video_bitrate_for (w, h);
 }
 
 /* Build the H.264 encoder, hardware-first (vah264enc -> vaapih264enc ->
@@ -1496,7 +1490,7 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
   cc_mirror_factory_send_resolution (self, &send_width, &send_height, &send_framerate);
   g_message ("CcMirrorFactory: sending video %ux%u@%d (bitrate %d)",
              send_width, send_height, send_framerate,
-             cc_mirror_video_bitrate_for (send_height));
+             cc_mirror_video_bitrate_for (send_width, send_height));
   /* ~1 s GOP (as the CC media factory's H.264 path does); RTCP PLI forces extra
    * key frames on decode errors. */
   gop = send_framerate > 0 ? send_framerate : 30;
@@ -1550,7 +1544,7 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
     {
       g_autofree gchar *enc_factory = NULL;
 
-      encoder = cc_mirror_make_h264_encoder (gop, cc_mirror_video_bitrate_for (send_height));
+      encoder = cc_mirror_make_h264_encoder (gop, cc_mirror_video_bitrate_for (send_width, send_height));
       if (encoder == NULL)
         return NULL;
       success &= gst_bin_add (bin, encoder);
@@ -1590,7 +1584,7 @@ cc_mirror_factory_create_video_bin (CcMirrorFactory *self)
                     "deadline", (gint64) 1, /* realtime: never miss the frame deadline */
                     "cpu-used", -6, /* WebRTC-grade speed; negative lets libvpx shed quality to hold realtime */
                     "end-usage", 1, /* Rate control mode: Constant Bit Rate (CBR) */
-                    "target-bitrate", cc_mirror_video_bitrate_for (send_height), /* scaled to the send resolution */
+                    "target-bitrate", cc_mirror_video_bitrate_for (send_width, send_height), /* scaled to the send resolution */
                     "keyframe-mode", 1, /* Keyframe placement: auto (bounded below) */
                     "keyframe-max-dist", 90, /* ~3 s @ 30 fps; RTCP PLI forces extra key frames */
                     "lag-in-frames", 0, /* no lookahead: zero added latency */

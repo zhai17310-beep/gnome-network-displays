@@ -28,4 +28,10 @@ NdMediaRateControl nd_media_encoder_apply_rate_control (GstElement *encoder);
 /* Whether the "bitrate" property has any effect under @rate_control */
 gboolean nd_media_rate_control_uses_bitrate (NdMediaRateControl rate_control);
 
+/* Target video bitrate (bps) for a given send size; one pixel-area-based
+ * ladder shared by all protocols so they stream in the same bandwidth
+ * neighbourhood (portrait phone panels included). */
+gint nd_media_video_bitrate_for_size (guint width,
+                                      guint height);
+
 G_END_DECLS

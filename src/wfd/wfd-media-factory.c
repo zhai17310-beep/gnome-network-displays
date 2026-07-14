@@ -569,8 +569,8 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
 
   /* If the sink provided a maximum bitrate via MS-WFDPE, use that.
-   * Otherwise, limit initial video bitrate to 512kBit/s to ensure we don't
-   * saturate the wifi link. */
+   * Otherwise fall back to the shared resolution-based bitrate ladder so we
+   * don't saturate the wifi link. */
   if (params->ms_max_bitrate > 0)
     {
       /* Not below 1 Mbit/s: a smaller cap would make the stream unusable. */
@@ -580,13 +580,19 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
     }
   else
     {
-      guint fallback_cap_kbit = 512 * 8;
+      guint ladder_kbit = nd_media_video_bitrate_for_size (resolution->width, resolution->height) / 1000;
+      guint fallback_cap_kbit;
 
-      /* Above 1080p (1440p/4K) a Full-HD-sized cap starves the picture; give
-       * the higher modes proportionally more headroom. Still bounded by the
+      /* Budget the stream from the shared ladder, like the Chromecast and
+       * AirPlay protocol paths do (8 Mbit at 1080p-class areas, 12 for 1440p-class
+       * incl. tall phone panels, 4 at 720p) — except 4K-class modes, which
+       * keep this branch's historical 30 Mbit headroom instead of the
+       * ladder's 20 so the picture is not starved. Still bounded by the
        * codec's level-derived maximum above. */
-      if (resolution->width > 1920 || resolution->height > 1080)
+      if (ladder_kbit >= 20 * 1000)
         fallback_cap_kbit = 30 * 1000;
+      else
+        fallback_cap_kbit = ladder_kbit;
 
       bitrate_kbit = MIN (bitrate_kbit, fallback_cap_kbit);
     }
