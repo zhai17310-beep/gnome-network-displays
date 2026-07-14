@@ -42,3 +42,13 @@ cc_cast_channel = static_library(
   cc_sources,
   dependencies: cc_deps,
 )
+
+# The test #includes cc-comm.c, so it must link cc_cast_channel as a plain
+# archive: link_whole would define the cc_comm_* symbols twice.
+comm_cleanup_test = executable(
+  'test-cc-comm-cleanup', '../../tests/test-cc-comm-cleanup.c', '../nd-media-encoders.c',
+  dependencies: [cc_deps, meson.get_compiler('c').find_library('m', required: false)],
+  link_with: cc_cast_channel,
+  include_directories: include_directories('..'),
+)
+test('cc-comm-cleanup', comm_cleanup_test, timeout: 10)

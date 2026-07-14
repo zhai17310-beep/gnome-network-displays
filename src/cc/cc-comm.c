@@ -97,77 +97,95 @@ cc_comm_accept_certificate (GTlsClientConnection *conn,
 static gboolean
 on_read_bytes (GPollableInputStream *istream, CcComm *comm)
 {
+  g_autoptr(GObject) owner = comm->owner ? g_object_ref (comm->owner) : NULL;
+  guint8 tmp_buffer[4096];
   gssize io_bytes;   /* signed: read_nonblocking returns -1 on WOULD_BLOCK/error */
-  guint8 tmp_buffer[4096]; /* 4 KiB at a time */
-  guint32 header_buffer;
 
-  g_autoptr(GByteArray) data = NULL;
   g_autoptr(GError) err = NULL;
 
-  data = g_byte_array_new ();
+  /* Cast messages are length-prefixed (BE32 size + protobuf body) but arrive on
+   * a byte stream: one wakeup can carry a partial header, a partial body, or
+   * SEVERAL messages back-to-back (heartbeat + status). Reads therefore go
+   * through a persistent accumulator and only complete frames are parsed off
+   * its front. Chunked reads sized to one message's remainder would overshoot
+   * into the next message, concatenate the two, and fail the protobuf unpack
+   * for both — losing, among others, the receiver's heartbeat PING. */
+  if (comm->read_buf == NULL)
+    comm->read_buf = g_byte_array_new ();
 
-  io_bytes = g_pollable_input_stream_read_nonblocking (istream, &header_buffer, 4, comm->cancellable, &err);
+  g_autoptr(GByteArray) read_buf = g_byte_array_ref (comm->read_buf);
+
+  /* Drain what is available, but read at most one maximal frame per wakeup:
+   * a peer that keeps sending must not hold the main loop or grow the buffer
+   * without bound. The watch fires again for whatever is left. */
+  io_bytes = 1;
+  while (read_buf->len < 4 + CC_MAX_MSG_SIZE)
+    {
+      io_bytes = g_pollable_input_stream_read_nonblocking (istream, tmp_buffer,
+                                                           sizeof (tmp_buffer),
+                                                           comm->cancellable, &err);
+      if (io_bytes <= 0)
+        break;
+      g_byte_array_append (read_buf, tmp_buffer, (guint) io_bytes);
+    }
 
   if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    return FALSE;
-  else if (io_bytes == 4)
-    {
-      guint32 message_size = GINT_FROM_BE (header_buffer);
-      g_debug ("CcComm: Received message size: %d", message_size);
-      do
-        {
-          io_bytes = g_pollable_input_stream_read_nonblocking (istream, tmp_buffer, sizeof (tmp_buffer), comm->cancellable, &err);
-          if (io_bytes > 0)
-            g_byte_array_append (data, tmp_buffer, io_bytes);
-        }
-      while (io_bytes > 0 && (message_size -= io_bytes) > 0);
-    }
-  else
-    {
-      /* io_bytes == 0 means EOF (connection closed), other values indicate error */
-      if (io_bytes == 0)
-        g_debug ("CcComm: Connection closed by remote (EOF on header read)");
-      else if (err)
-        g_debug ("CcComm: Header read error: %s (io_bytes=%" G_GSSIZE_FORMAT ")", err->message, io_bytes);
-      else
-        g_debug ("CcComm: Header read returned %" G_GSSIZE_FORMAT " bytes (expected 4)", io_bytes);
+    return FALSE;   /* our own shutdown */
 
-      /* A closed or reset connection — EOF, or any error other than a transient
-      * WOULD_BLOCK — must tear the stream down now. Just dropping the read
-      * watch would leave the session hanging until cc-ctrl's ping watchdog
-      * eventually times out. (CANCELLED is our own shutdown, handled above.) */
-      if (io_bytes == 0 ||
-          (err && !g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)))
+  /* Dispatch every complete frame accumulated so far — also on EOF, so
+   * whatever was fully received still gets handled before the teardown. */
+  while (read_buf->len >= 4)
+    {
+      guint32 message_size;
+
+      memcpy (&message_size, read_buf->data, 4);
+      message_size = GUINT32_FROM_BE (message_size);
+
+      if (message_size == 0 || message_size > CC_MAX_MSG_SIZE)
         {
           GError *error_ = g_error_new (CC_ERROR, CC_ERROR_TLS_READ_FAILED,
-                                        "Header read failed: %s",
-                                        err ? err->message : "connection closed by remote");
+                                        "Nonsensical cast message size %u — desynced or corrupt stream",
+                                        message_size);
+          g_warning ("CcComm: %s", error_->message);
           cc_comm_close_connection (comm, error_);
+          return FALSE;
         }
-      return FALSE;
+
+      if (read_buf->len < 4 + (gsize) message_size)
+        break;   /* incomplete frame: wait for the rest */
+
+      {
+        g_autoptr(GByteArray) message = g_byte_array_sized_new (message_size);
+
+        g_byte_array_append (message, read_buf->data + 4, message_size);
+        g_byte_array_remove_range (read_buf, 0, 4 + message_size);
+
+        cc_comm_dump_message ("Received message bytes:", message);
+        cc_comm_parse_received_data (comm, message);
+        /* Dispatch may finish the connection or replace it reentrantly. The
+         * retained buffer makes its identity an unambiguous session fence. */
+        if (comm->read_buf != read_buf)
+          return FALSE;
+      }
     }
 
-  if (data->len == 0 || g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    return FALSE;
-  else if (data->len > 0 || g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+  /* A closed or reset connection — EOF, or any error other than a transient
+   * WOULD_BLOCK — must surface now. Just dropping the read watch would leave
+   * the session hanging until cc-ctrl's ping watchdog eventually times out.
+   * (CANCELLED is our own shutdown, handled above.) */
+  if (io_bytes == 0 ||
+      (err && !g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)))
     {
-      /* no more data to read */
-      cc_comm_dump_message ("Received message bytes:", data);
-      cc_comm_parse_received_data (comm, data);
-      return TRUE;
-    }
-  else
-    {
-      GError *error_ = g_error_new (CC_ERROR,
-                                    CC_ERROR_TLS_READ_FAILED,
-                                    "TLS read error: %s",
-                                    err ? err->message : "none");
-      g_warning ("CcComm: %s", error_->message);
+      GError *error_ = g_error_new (CC_ERROR, CC_ERROR_TLS_READ_FAILED,
+                                    "Cast channel read failed: %s",
+                                    err ? err->message : "connection closed by remote");
+
+      g_debug ("CcComm: %s", error_->message);
       cc_comm_close_connection (comm, error_);
       return FALSE;
     }
 
-  return FALSE;
+  return TRUE;   /* WOULD_BLOCK: keep the watch, wait for more */
 }
 
 static gchar *
@@ -502,6 +520,11 @@ cc_comm_finish (CcComm *comm)
   g_clear_pointer (&comm->sender_id, g_free);
   g_clear_pointer (&comm->local_address, g_free);
   g_clear_pointer (&comm->remote_address, g_free);
+  if (comm->read_buf)
+    {
+      g_byte_array_unref (comm->read_buf);
+      comm->read_buf = NULL;
+    }
   if (comm->input_source)
     {
       g_source_destroy (comm->input_source);

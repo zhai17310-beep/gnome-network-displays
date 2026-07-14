@@ -45,11 +45,16 @@ struct _CcComm
   GCancellable  *cancellable;
   CcCommClosure *closure;
 
+  /* Optional, unowned object enclosing this CcComm. A read dispatch holds a
+   * temporary reference because message callbacks may release its last owner. */
+  GObject *owner;
+
   /*< private >*/
-  gchar   *sender_id;
-  gchar   *local_address;
-  gchar   *remote_address; /* TLS peer host we connected to (Cast mirroring remote IP) */
-  GSource *input_source;
+  gchar      *sender_id;
+  gchar      *local_address;
+  gchar      *remote_address; /* TLS peer host we connected to (Cast mirroring remote IP) */
+  GSource    *input_source;
+  GByteArray *read_buf;       /* length-prefixed frame accumulator (see on_read_bytes) */
 };
 
 typedef struct _CcComm CcComm;

@@ -255,3 +255,13 @@ meta_provider_test = executable('test-meta-provider',
   build_by_default: false,
 )
 test('meta-provider', meta_provider_test)
+
+cc_sink_owner_test = executable('test-cc-sink-owner',
+  '../tests/test-cc-sink-owner.c', 'nd-sink.c', 'nd-media-encoders.c', 'nd-resolution.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  link_with: cc_cast_channel,
+  build_by_default: false,
+)
+test('cc-sink-owner', cc_sink_owner_test)

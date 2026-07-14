@@ -103,6 +103,13 @@ struct _CcCtrl
   /* Cast mirroring (Cast Streaming) negotiation state; NULL on the default
    * media path. Created when the mirroring app opens, freed in cc_ctrl_finish. */
   CcWebrtc *webrtc;
+
+  /* TRUE once the cast channel died mid-mirror and the mirror carried on: the
+   * stop must not try to send over it. */
+  gboolean channel_lost;
+  /* TRUE inside cc_ctrl_finish: a send failing there must not start another
+   * teardown. */
+  gboolean finishing;
 };
 
 typedef struct _CcCtrl CcCtrl;

@@ -122,6 +122,11 @@ typedef struct
 /* Sender Report cadence (~every 500 ms). */
 #define CC_MIRROR_SR_INTERVAL_MS 500
 
+/* A receiver that has sent RTCP feedback and then falls silent this long is
+ * gone (it may have been switched off). Without the cast channel, which can be
+ * lost mid-session, nothing else would notice. */
+#define CC_MIRROR_FEEDBACK_TIMEOUT_US (10 * G_USEC_PER_SEC)
+
 /* Retransmit-buffer bound per stream, in frames (openscreen constants.h
  * kMaxUnackedFrames: the 8-bit wire frame id cannot address more anyway). */
 #define CC_MIRROR_RETRANSMIT_MAX_FRAMES 120
@@ -156,6 +161,7 @@ struct _CcMirrorFactory
   /* RTCP loop (Phase 4), both on the main context. */
   guint    sr_timer_id;          /* periodic Sender Reports */
   GSource *rtcp_source;          /* G_IO_IN feedback watch on udp_socket */
+  gint64   last_feedback_us;     /* last receiver feedback; 0 = none yet */
 
   /* Queued fatal end-stream emission, if any (see
    * cc_mirror_factory_defer_end_stream); torn down with the session so it
@@ -327,8 +333,8 @@ cc_mirror_end_stream_free (gpointer user_data)
  *
  * The source id is kept so stop() can drop a still-queued emission: a session
  * torn down for another reason must not have a stale fatal error land on the
- * next one. Only one emission is ever queued per session (the send path guards
- * with send_failure_reported). */
+ * next one. Only one emission is ever queued per session (the send path and
+ * the liveness check guard with video.send_failure_reported). */
 static void
 cc_mirror_factory_defer_end_stream (CcMirrorFactory *self, GError *error)
 {
@@ -865,6 +871,19 @@ cc_mirror_factory_sr_timer_cb (gpointer user_data)
   if (self->udp_socket == NULL)
     return G_SOURCE_CONTINUE;
 
+  /* One end-stream per session, shared with the send-failure path. */
+  if (self->last_feedback_us != 0 &&
+      mono_now_us - self->last_feedback_us > CC_MIRROR_FEEDBACK_TIMEOUT_US &&
+      g_atomic_int_compare_and_exchange (&self->video.send_failure_reported, FALSE, TRUE))
+    {
+      GError *fatal = g_error_new (CC_ERROR, CC_ERROR_APP_COMMUNICATION_FAILED,
+                                   "The receiver stopped responding");
+
+      g_warning ("CcMirrorFactory: %s", fatal->message);
+      cc_mirror_factory_defer_end_stream (self, fatal);
+      return G_SOURCE_CONTINUE;
+    }
+
   if (self->video.active)
     cc_mirror_factory_send_sender_report (self, &self->video, mono_now_us);
   if (self->audio.active)
@@ -1222,7 +1241,10 @@ cc_mirror_factory_rtcp_in_cb (GSocket     *socket,
         }
 
       if (cc_cast_rtcp_parse_feedback (buf, (gsize) len, &fb))
-        cc_mirror_factory_handle_feedback (self, &fb);
+        {
+          self->last_feedback_us = g_get_monotonic_time ();
+          cc_mirror_factory_handle_feedback (self, &fb);
+        }
       else
         {
           g_autofree gchar *hex = cc_mirror_hexdump (buf, MIN ((gsize) len, 32));
@@ -1992,6 +2014,7 @@ cc_mirror_factory_start (CcMirrorFactory      *self,
    * main context (the session clocks were anchored above, pre-PLAYING). */
   self->force_key_unit_count = 0;
   self->last_force_key_unit_us = 0;
+  self->last_feedback_us = 0;
 
   self->sr_timer_id = g_timeout_add (CC_MIRROR_SR_INTERVAL_MS,
                                      cc_mirror_factory_sr_timer_cb, self);

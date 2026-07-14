@@ -160,9 +160,21 @@ cc_ctrl_send_ping (CcCtrl *ctrl)
                              CC_MESSAGE_TYPE_PING,
                              json))
     {
-      GError *error_ = g_error_new (CC_ERROR,
-                                    CC_ERROR_MESSAGE_SEND_FAILED,
-                                    "Connection lost (ping failed)");
+      GError *error_;
+
+      /* Mid-mirroring the channel is only a heartbeat carrier; losing it must
+       * not stop the UDP mirror (see cc_ctrl_error_close_connection_cb). */
+      if (ctrl->state == CC_CTRL_STATE_MIRRORING)
+        {
+          g_message ("CcCtrl: PING failed mid-mirroring; dropping the cast channel, mirror continues");
+          ctrl->ping_timeout_handle = 0;   /* removed by returning G_SOURCE_REMOVE */
+          ctrl->channel_lost = TRUE;
+          return G_SOURCE_REMOVE;
+        }
+
+      error_ = g_error_new (CC_ERROR,
+                            CC_ERROR_MESSAGE_SEND_FAILED,
+                            "Connection lost (ping failed)");
       g_debug ("CcCtrl: %s", error_->message);
       cc_ctrl_close_connection (ctrl, error_);
       return G_SOURCE_REMOVE;
@@ -663,9 +675,16 @@ cc_ctrl_handle_close (CcCtrl *ctrl, Cast__Channel__CastMessage *message)
     }
 
   /* Cast mirroring: a CLOSE from the app transport mid-session means the
-   * receiver ended mirroring. Route it through the error-close path so
-   * everything (mirror factory, webrtc context, sink state) tears down,
-   * instead of silently relaunching the app under a live session. */
+   * receiver ENDED mirroring — it stopped the app, on its own or because the
+   * user did. Tear everything down (mirror factory, webrtc context, sink state).
+   *
+   * This must NOT go through cc_ctrl_error_close_connection_cb: that path
+   * deliberately SURVIVES a lost cast channel while mirroring, on the assumption
+   * the receiver is still rendering and only the TCP side died. Here the channel
+   * is fine and the receiver is telling us the opposite — the session is over. A
+   * socket dying and the receiver saying "I stopped" are not the same event, and
+   * routing this through the survival path made us ignore it and keep pushing UDP
+   * at a receiver that had stopped listening. */
   if (ctrl->state == CC_CTRL_STATE_WEBRTC_OFFER_SENT ||
       ctrl->state == CC_CTRL_STATE_MIRRORING)
     {
@@ -673,7 +692,7 @@ cc_ctrl_handle_close (CcCtrl *ctrl, Cast__Channel__CastMessage *message)
                                     CC_ERROR_APP_COMMUNICATION_FAILED,
                                     "Receiver closed the mirroring session");
       g_warning ("CcCtrl: %s", error_->message);
-      cc_ctrl_error_close_connection_cb (ctrl, error_);
+      cc_ctrl_close_connection (ctrl, error_);
       return;
     }
 
@@ -769,6 +788,23 @@ cc_ctrl_handle_received_msg (gpointer                    userdata,
       g_debug ("CcCtrl: Received CAPABILITIES_RESPONSE");
       break;
 
+    case CC_REC_MSG_TYPE_PING:
+      {
+        /* The receiver heartbeats us too; leaving its PING unanswered gets the
+         * whole cast channel closed a few seconds into a session. */
+        g_autofree gchar *pong = cc_json_helper_build_string (
+          "type", CC_JSON_TYPE_STRING, "PONG",
+          NULL);
+
+        if (!cc_comm_send_request (&ctrl->comm,
+                                   message->source_id ? message->source_id :
+                                   CC_DEFAULT_RECEIVER_ID,
+                                   CC_MESSAGE_TYPE_PONG,
+                                   pong))
+          g_debug ("CcCtrl: Failed to answer the receiver's PING");
+        break;
+      }
+
     case CC_REC_MSG_TYPE_PONG:
       break;
 
@@ -786,6 +822,13 @@ cc_ctrl_handle_received_msg (gpointer                    userdata,
 static void
 cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
 {
+  /* A send failing inside cc_ctrl_finish: the teardown is already running. */
+  if (ctrl->finishing)
+    {
+      g_clear_error (&error);
+      return;
+    }
+
   /* avoid multiple calls */
   if (ctrl->state == CC_CTRL_STATE_ERROR)
     {
@@ -816,6 +859,22 @@ void
 cc_ctrl_error_close_connection_cb (gpointer userdata, GError *error)
 {
   CcCtrl *ctrl = (CcCtrl *) userdata;
+
+  /* Once the mirror is running it lives on its own UDP session: the TCP cast
+   * channel only carries heartbeat/status. Losing the channel mid-mirror (the
+   * receiver closes or resets it — some do while busy rendering) must NOT tear
+   * the stream down and leave the TV frozen on the last frame; drop the channel,
+   * stop heartbeating, and let the mirror run. A later user stop skips the sends
+   * (channel_lost), and the receiver exits on UDP silence. */
+  if (ctrl->state == CC_CTRL_STATE_MIRRORING)
+    {
+      g_message ("CcCtrl: cast channel lost mid-mirroring (%s); continuing the UDP mirror without it",
+                 error ? error->message : "no error");
+      g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
+      ctrl->channel_lost = TRUE;
+      g_clear_error (&error);
+      return;
+    }
 
   cc_ctrl_close_connection (ctrl, error);
 }
@@ -1048,6 +1107,7 @@ cc_ctrl_finish (CcCtrl *ctrl)
     return;
 
   g_debug ("CcCtrl: Finishing");
+  ctrl->finishing = TRUE;
 
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
   g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
@@ -1058,7 +1118,7 @@ cc_ctrl_finish (CcCtrl *ctrl)
    * dead, so skip those sends — but still tear the transport down and reset the
    * state below, so the CcCtrl (which the sink reuses across streams) is
    * connectable again rather than stuck in ERROR. */
-  if (ctrl->state != CC_CTRL_STATE_ERROR)
+  if (ctrl->state != CC_CTRL_STATE_ERROR && !ctrl->channel_lost)
     {
       if (ctrl->state >= CC_CTRL_STATE_APP_OPEN &&
           !cc_ctrl_send_close_app (ctrl, ctrl->session_id))
@@ -1076,5 +1136,7 @@ cc_ctrl_finish (CcCtrl *ctrl)
   cc_comm_finish (&ctrl->comm);
   g_clear_pointer (&ctrl->comm.closure, g_free);
 
+  ctrl->channel_lost = FALSE;
+  ctrl->finishing = FALSE;
   ctrl->state = CC_CTRL_STATE_DISCONNECTED;
 }

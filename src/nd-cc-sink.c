@@ -380,6 +380,7 @@ nd_cc_sink_init (NdCCSink *self)
   self->state = ND_SINK_STATE_DISCONNECTED;
   self->interface = 0;
   self->ctrl.state = CC_CTRL_STATE_DISCONNECTED;
+  self->ctrl.comm.owner = G_OBJECT (self);
 
   closure = (CcCtrlClosure *) g_malloc (sizeof (CcCtrlClosure));
   closure->userdata = self;
