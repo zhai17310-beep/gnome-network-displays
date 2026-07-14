@@ -11,6 +11,7 @@ static const gchar * wfd_gst_elements[ELEMENT_NONE + 1] = {
   [ELEMENT_VIDEO_NONE] = NULL,
 
   [ELEMENT_AAC_FDK] = "fdkaacenc",
+  [ELEMENT_AAC_VO] = "voaacenc",
   [ELEMENT_AAC_AVENC] = "avenc_aac",
   [ELEMENT_AAC_FAAC] = "faac",
   [ELEMENT_AUDIO_NONE] = NULL,
@@ -409,10 +410,12 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   if (!audio_source)
     return NULL;
 
-  g_autoptr(GstCaps) caps = NULL;
+  g_autoptr(GstCaps) raw_caps = NULL;
+  g_autoptr(GstCaps) encoded_caps = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
 
   GstElement *audioencoder;
+  GstElement *audioparse;
   GstElement *audioresample;
   GstElement *audioconvert;
   GstElement *queue_mpegmux_audio;
@@ -434,6 +437,16 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
     {
     case ELEMENT_AAC_FDK:
       audioencoder = gst_element_factory_make ("fdkaacenc", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
+      break;
+
+    case ELEMENT_AAC_VO:
+      audioencoder = gst_element_factory_make ("voaacenc", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
       break;
 
     case ELEMENT_AAC_FAAC:
@@ -442,12 +455,23 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
 
     case ELEMENT_AAC_AVENC:
       audioencoder = gst_element_factory_make ("avenc_aac", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
       break;
 
     default:
       g_assert_not_reached ();
     }
   success &= gst_bin_add (audio_pipeline, audioencoder);
+
+  /* Some sinks freeze on the first frame if the AAC stream is not cleanly
+   * framed; reparse the encoder output rather than passing it through. */
+  audioparse = gst_element_factory_make ("aacparse", "wfd-audio-aac-parse");
+  g_object_set (audioparse,
+                "disable-passthrough", TRUE,
+                NULL);
+  success &= gst_bin_add (audio_pipeline, audioparse);
 
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
   /* max-size-time bounds the maximum latency; see the video mpegmux queue. */
@@ -458,15 +482,25 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
 
-  caps = gst_caps_new_simple ("audio/mpeg",
-                              "channels", G_TYPE_INT, 2,
-                              "rate", G_TYPE_INT, 48000,
-                              NULL);
+  raw_caps = gst_caps_new_simple ("audio/x-raw",
+                                  "channels", G_TYPE_INT, 2,
+                                  "rate", G_TYPE_INT, 48000,
+                                  NULL);
+
+  /* Pin the exact stream layout going into the muxer: bare audio/mpeg caps
+   * leave the AAC framing ambiguous, which freezes picky sinks. */
+  encoded_caps = gst_caps_new_simple ("audio/mpeg",
+                                      "mpegversion", G_TYPE_INT, 4,
+                                      "stream-format", G_TYPE_STRING, "raw",
+                                      "framed", G_TYPE_BOOLEAN, TRUE,
+                                      "channels", G_TYPE_INT, 2,
+                                      "rate", G_TYPE_INT, 48000,
+                                      NULL);
 
   success &= gst_element_link_many (audio_source, audioresample, audioconvert, NULL);
-  success &= gst_element_link (audioconvert, audioencoder);
-  success &= gst_element_link_filtered (audioencoder, queue_mpegmux_audio, caps);
-  g_clear_pointer (&caps, gst_caps_unref);
+  success &= gst_element_link_filtered (audioconvert, audioencoder, raw_caps);
+  success &= gst_element_link (audioencoder, audioparse);
+  success &= gst_element_link_filtered (audioparse, queue_mpegmux_audio, encoded_caps);
 
   gst_element_add_pad (GST_ELEMENT (audio_pipeline),
                        gst_ghost_pad_new ("src",
@@ -914,9 +948,16 @@ wfd_gst_media_profile_present (WfdMediaProfile media_profile)
       if (wfd_media_factory_profiles[factory_profile].media_profile == media_profile &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].video_encoder) &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].audio_encoder) &&
+          /* The audio chain also needs aacparse (see create_audio_element);
+           * without it, fall through to the AUDIO_NONE rows. */
+          (wfd_media_factory_profiles[factory_profile].audio_encoder == ELEMENT_AUDIO_NONE ||
+           nd_media_element_present ("aacparse")) &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].muxer))
         {
-          g_debug ("WfdMediaFactory: Found elements for media profile: %d", media_profile);
+          g_debug ("WfdMediaFactory: Found elements for media profile: %d using video=%s audio=%s",
+                   media_profile,
+                   wfd_gst_elements[wfd_media_factory_profiles[factory_profile].video_encoder] ? : "none",
+                   wfd_gst_elements[wfd_media_factory_profiles[factory_profile].audio_encoder] ? : "none");
           return factory_profile;
         }
     }
@@ -1011,10 +1052,12 @@ missing_elements:
     }
 
   if (!wfd_gst_element_present (ELEMENT_AAC_FDK) &&
+      !wfd_gst_element_present (ELEMENT_AAC_VO) &&
       !wfd_gst_element_present (ELEMENT_AAC_AVENC) &&
       !wfd_gst_element_present (ELEMENT_AAC_FAAC))
     {
-      gchar *missing[4] = { (gchar *) wfd_gst_elements[ELEMENT_AAC_FDK],
+      gchar *missing[5] = { (gchar *) wfd_gst_elements[ELEMENT_AAC_FDK],
+                            (gchar *) wfd_gst_elements[ELEMENT_AAC_VO],
                             (gchar *) wfd_gst_elements[ELEMENT_AAC_AVENC],
                             (gchar *) wfd_gst_elements[ELEMENT_AAC_FAAC],
                             NULL };
