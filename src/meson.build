@@ -25,7 +25,7 @@ gnome_nd_common_sources = [
   'nd-dummy-provider.c',
   'nd-dummy-wfd-sink.c',
   'nd-dummy-cc-sink.c',
-  'nd-pulseaudio.c',
+  'nd-pw-sink.c',
   'nd-uri-helpers.c',
 ]
 
@@ -57,13 +57,14 @@ gnome_nd_common_sources += enum_sources
 gnome_nd_common_deps = [
   dependency('gio-2.0', version: '>= 2.50'),
   dependency('gstreamer-1.0', version: '>= 1.14'),
+  dependency('gstreamer-app-1.0', version: '>= 1.14'),
   dependency('gstreamer-pbutils-1.0', version: '>= 1.14'),
   dependency('gstreamer-plugins-base-1.0'),
   dependency('gstreamer-rtsp-server-1.0'),
   dependency('gtk4', version: '>= 4.13.0'),
   dependency('libnm', version: '>= 1.15'),
+  dependency('libpipewire-0.3', version: '>= 0.3.40'),
   dependency('libportal-gtk4', version: '>= 0.7'),
-  dependency('libpulse-mainloop-glib'),
   dependency('libadwaita-1', version: '>= 1.6.0'),
   dependency('libsecret-1'),
 ]

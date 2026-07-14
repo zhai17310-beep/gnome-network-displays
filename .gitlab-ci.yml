@@ -26,6 +26,9 @@ build-native:
   before_script:
     - dnf -y install git meson ninja-build
     - dnf -y builddep gnome-network-displays
+    # Native PipeWire virtual audio sink (replaces the PulseAudio null-sink path);
+    # not yet in the distro spec's build deps, so install it explicitly.
+    - dnf -y install pipewire-devel
   script:
     - meson setup "${MESON_BUILD_DIR}"
     # Fails if POTFILES.in lists a file that no longer exists.

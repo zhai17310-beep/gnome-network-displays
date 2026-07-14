@@ -562,8 +562,8 @@ cc_mirror_factory_send_frame (CcMirrorFactory *self,
    * fixed one; sent raw the receiver buffers video forever and shows black) —
    * but zero alone is NOT a shared origin: the receiver compares the two
    * streams' RTP timelines directly, and audio may start only when the user
-   * routes desktop audio to our sink, seconds into the session (a PipeWire
-   * null-sink monitor produces nothing until then). A late stream rebased to 0
+   * routes desktop audio to our sink, seconds into the session (our PipeWire
+   * virtual sink stays silent until then). A late stream rebased to 0
    * sits permanently behind the other, and the receiver freezes the picture
    * waiting for it to catch up. So each stream is anchored where it actually
    * started on the session clock: normalized = (pts - base_pts) + its capture

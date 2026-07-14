@@ -27,7 +27,7 @@
 
 #include "gnome-network-displays-config.h"
 #include "nd-stream.h"
-#include "nd-pulseaudio.h"
+#include "nd-pw-sink.h"
 #include "nd-sink.h"
 #include "nd-ap-sink.h"
 #include "nd-dbus-stream.h"
@@ -43,7 +43,7 @@ struct _NdStream
   XdpPortal             *portal;
   XdpSession            *session;
   NdDBusStream          *stream_proxy;
-  NdPulseaudio          *pulse;
+  NdPwSink              *pulse;
   NdScreenCastSourceType screencast_type;
   gboolean               have_requested_resolution;
   gboolean               held;         /* TRUE once g_application_hold ran */
@@ -316,7 +316,7 @@ sink_create_audio_source_cb (NdStream * self, NdSink * sink)
   if (!self->pulse)
     return NULL;
 
-  res = nd_pulseaudio_get_source (self->pulse);
+  res = nd_pw_sink_get_source (self->pulse);
 
   return g_object_ref_sink (res);
 }
@@ -345,15 +345,15 @@ nd_stream_cleanup (GApplication *app)
     }
   g_clear_object (&self->session);
 
-  /* Destroy the sink first: it owns the GStreamer pipeline whose pulsesrc
-   * captures the null sink's monitor. Unloading the module out from under a live
-   * pulsesrc is a use-after-removal, so tear the pipeline down before it. */
+  /* Destroy the sink first: it owns the GStreamer pipeline whose appsrc the
+   * PipeWire sink feeds. Disconnecting the sink out from under a live appsrc is
+   * a use-after-removal, so tear the pipeline down before it. */
   g_clear_object (&self->sink);
 
   if (self->pulse)
     {
-      g_debug ("NdStream: Unloading PulseAudio client");
-      nd_pulseaudio_unload (self->pulse);
+      g_debug ("NdStream: Unloading PipeWire sink");
+      nd_pw_sink_unload (self->pulse);
       g_clear_object (&self->pulse);
     }
 
@@ -689,9 +689,9 @@ nd_screencast_started_cb (GObject      *source_object,
 }
 
 static void
-nd_pulseaudio_init_async_cb (GObject      *source_object,
-                             GAsyncResult *res,
-                             gpointer      user_data)
+nd_pw_sink_init_async_cb (GObject      *source_object,
+                          GAsyncResult *res,
+                          gpointer      user_data)
 {
   g_autoptr(GError) error = NULL;
   NdStream *self = ND_STREAM (user_data);
@@ -750,11 +750,11 @@ nd_screencast_init_cb (GObject      *source_object,
   g_object_get (sink, "display-name", &name, NULL);
   g_object_get (sink, "uuid", &uuid, NULL);
 
-  self->pulse = nd_pulseaudio_new (name, uuid);
+  self->pulse = nd_pw_sink_new (name, uuid);
   g_async_initable_init_async (G_ASYNC_INITABLE (self->pulse),
                                G_PRIORITY_LOW,
                                self->cancellable,
-                               nd_pulseaudio_init_async_cb,
+                               nd_pw_sink_init_async_cb,
                                self);
 }
 

@@ -106,3 +106,16 @@ test_nd_resolution = executable(
   include_directories: include_directories('../src'),
 )
 test('nd-resolution', test_nd_resolution)
+
+# Real appsrc/appsink and an owned clock, without PipeWire initialization.
+gst_check_dep = dependency('gstreamer-check-1.0', required: false)
+if gst_check_dep.found()
+  test_pw_audio_timeline = executable(
+    'test-pw-audio-timeline', 'test-pw-audio-timeline.c',
+    dependencies: [gio_dep, dependency('gstreamer-app-1.0'), gst_check_dep,
+                   dependency('libpipewire-0.3'),
+                   meson.get_compiler('c').find_library('m', required: false)],
+    include_directories: include_directories('../src'),
+  )
+  test('pw-audio-timeline', test_pw_audio_timeline, timeout: 30)
+endif

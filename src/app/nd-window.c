@@ -25,7 +25,7 @@
 #include "nd-dummy-provider.h"
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
-#include "nd-pulseaudio.h"
+#include "nd-pw-sink.h"
 #include "nd-sink.h"
 #include "nd-ui-helpers.h"
 #include "nd-window.h"
@@ -146,7 +146,7 @@ struct _NdWindow
   NdScreenCastSourceType screencast_type;
 
   /* Audio */
-  NdPulseaudio *pulse;
+  NdPwSink     *pulse;
 
   GCancellable *cancellable;
 
@@ -693,7 +693,7 @@ sink_create_audio_source_cb (NdWindow *self, NdSink *sink)
   if (!self->pulse)
     return NULL;
 
-  res = nd_pulseaudio_get_source (self->pulse);
+  res = nd_pw_sink_get_source (self->pulse);
 
   return g_object_ref_sink (res);
 }
@@ -3000,12 +3000,12 @@ on_has_providers_changed (NdWindow *self, GParamSpec *pspec, NdMetaProvider *pro
 }
 
 /* ------------------------------------------------------------
- * PulseAudio init callback
+ * Audio sink init callback
  * ------------------------------------------------------------ */
 static void
-nd_pulseaudio_init_async_cb (GObject      *source_object,
-                             GAsyncResult *res,
-                             gpointer      user_data)
+nd_pw_sink_init_async_cb (GObject      *source_object,
+                          GAsyncResult *res,
+                          gpointer      user_data)
 {
   NdWindow *self = ND_WINDOW (user_data);
 
@@ -3014,12 +3014,12 @@ nd_pulseaudio_init_async_cb (GObject      *source_object,
   if (!g_async_initable_init_finish (G_ASYNC_INITABLE (source_object), res, &error))
     {
       if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        g_warning ("Error initializing PulseAudio: %s", error->message);
+        g_warning ("Error initializing audio sink: %s", error->message);
       g_object_unref (source_object);
       return;
     }
 
-  self->pulse = ND_PULSEAUDIO (source_object);
+  self->pulse = ND_PW_SINK (source_object);
 }
 
 /* ------------------------------------------------------------
@@ -3083,7 +3083,7 @@ gnome_nd_window_finalize (GObject *obj)
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
 
-  nd_pulseaudio_unload (self->pulse);
+  nd_pw_sink_unload (self->pulse);
   g_clear_object (&self->pulse);
   g_clear_object (&self->portal);
 
@@ -3251,7 +3251,7 @@ static void
 gnome_nd_window_init (NdWindow *self)
 {
   g_autoptr(GError) error = NULL;
-  NdPulseaudio *pulse;
+  NdPwSink *pulse;
 
   self->dummy_mode = g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0;
 
@@ -3385,11 +3385,11 @@ gnome_nd_window_init (NdWindow *self)
     }
 
   /* Initialize PulseAudio */
-  pulse = nd_pulseaudio_new ("GNOME Network Displays", "gnome-network-displays");
+  pulse = nd_pw_sink_new ("GNOME Network Displays", "gnome-network-displays");
   g_async_initable_init_async (G_ASYNC_INITABLE (pulse),
                                G_PRIORITY_LOW,
                                self->cancellable,
-                               nd_pulseaudio_init_async_cb,
+                               nd_pw_sink_init_async_cb,
                                self);
 
   /* Enable discovery */

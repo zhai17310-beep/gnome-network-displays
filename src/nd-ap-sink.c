@@ -810,7 +810,7 @@ factory_end_stream_cb (ApMediaFactory *factory, GError *error, NdApSink *self)
 }
 
 /* The factory needs a desktop audio source: relay to the sink's own
- * "create-audio-source", which the app/stream answers (PulseAudio monitor). */
+ * "create-audio-source", which the app/stream answers (a PipeWire virtual sink). */
 static GstElement *
 factory_create_audio_source_cb (NdApSink *self, ApMediaFactory *factory)
 {
