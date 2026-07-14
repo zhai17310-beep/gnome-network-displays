@@ -90,6 +90,25 @@ void ap_session_set_resolution (ApSession *self,
                                 guint16    width,
                                 guint16    height);
 
+/* Whether the receiver takes volume changes. That is only knowable from a reply,
+ * so it is probed rather than assumed: @supported is TRUE once the receiver
+ * reports its volume (GET_PARAMETER) or accepts a SET_PARAMETER volume, FALSE
+ * if it refuses one. The sink turns this into volume caps; on FALSE the gain
+ * stays with PipeWire, so the slider still works. */
+typedef void (*ApSessionVolumeCapsFunc) (gpointer user_data,
+                                         gboolean supported);
+
+void ap_session_set_volume_caps_cb (ApSession              *self,
+                                    ApSessionVolumeCapsFunc caps,
+                                    gpointer                user_data);
+
+/* Set the receiver's volume. @level is the slider fraction 0..1. Held until the
+ * session is streaming (RTSP SET_PARAMETER is only meaningful after RECORD) and
+ * flushed once on entering it, so a slider moved while connecting is not lost. */
+void ap_session_set_volume (ApSession *self,
+                            gdouble    level,
+                            gboolean   muted);
+
 /* Provide a stored identity for code-free reconnect (pair-verify only). When
  * set, start() skips pair-setup and never raises pin_required. */
 void ap_session_set_identity (ApSession            *self,

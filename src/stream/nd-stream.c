@@ -289,19 +289,9 @@ nd_stream_bind_volume (NdStream *self)
    * existed. */
   sink_volume_caps_changed_cb (self, nd_sink_get_volume_caps (self->sink));
 
-  /* Seed the receiver with the current desktop volume ONCE, deliberately
-   * ungated by the caps: a sink that probes its volume path with the first
-   * write needs it to establish the caps in the first place (nothing else
-   * ever calls set_volume while caps are NONE — a chicken-and-egg). Sinks
-   * with no volume path return FALSE — harmless. */
-  {
-    gdouble level = 1.0;
-    gboolean muted = FALSE;
-
-    nd_pw_sink_get_volume (self->pulse, &level, &muted);
-    if (!nd_sink_set_volume (self->sink, level, muted))
-      g_debug ("NdStream: initial volume seed not accepted (no volume path yet)");
-  }
+  /* No initial write: this node starts at unity, which would send the receiver
+   * to full volume. The receiver keeps its own level until the user moves the
+   * slider. */
 
   g_debug ("NdStream: volume sync bound");
 }

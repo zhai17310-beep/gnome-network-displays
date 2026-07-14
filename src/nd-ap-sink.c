@@ -58,6 +58,11 @@ struct _NdApSink
   guint   display_height;
   gdouble display_fps;
 
+  /* Raised once the receiver reports its volume or accepts a volume
+   * SET_PARAMETER; until then the gain stays with PipeWire, so the slider still
+   * works. */
+  NdSinkVolumeCaps volume_caps;
+
   /* Verify -> pair-setup fallback state. When a reconnect with a stored identity
    * is rejected (the receiver no longer holds our controller record), the stale
    * identity is discarded and a fresh pair-setup is attempted exactly once per
@@ -105,6 +110,13 @@ static void nd_ap_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_ap_sink_sink_to_uri (NdSink *sink);
 
 static void nd_ap_sink_sink_stop_stream_int (NdApSink *self);
+
+static void ap_session_volume_caps_cb (gpointer user_data,
+                                       gboolean supported);
+static gboolean nd_ap_sink_set_volume (NdSink  *sink,
+                                       gdouble  level,
+                                       gboolean muted);
+static NdSinkVolumeCaps nd_ap_sink_get_volume_caps (NdSink *sink);
 
 G_DEFINE_TYPE_EXTENDED (NdApSink, nd_ap_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
@@ -351,6 +363,13 @@ nd_ap_sink_sink_stop_stream_int (NdApSink *self)
 
   /* A frame already past the handler disconnect holds its own reference. */
   nd_ap_sink_set_session (self, NULL);
+
+  /* The next session finds out afresh what the receiver lets us do. */
+  if (self->volume_caps != ND_SINK_VOLUME_NONE)
+    {
+      self->volume_caps = ND_SINK_VOLUME_NONE;
+      g_signal_emit_by_name (self, "volume-caps-changed", (guint) self->volume_caps);
+    }
 }
 
 static void
@@ -947,6 +966,7 @@ ap_pairing_retry_cb (gpointer user_data)
                             session_pin_cb, session_paired_cb, self);
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
   ap_session_set_display_cb (self->session, ap_session_display_cb, self);
+  ap_session_set_volume_caps_cb (self->session, ap_session_volume_caps_cb, self);
   apply_resolution (self);
 
   ap_session_start (self->session);
@@ -1011,6 +1031,7 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
                             session_pin_cb, session_paired_cb, self);
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
   ap_session_set_display_cb (self->session, ap_session_display_cb, self);
+  ap_session_set_volume_caps_cb (self->session, ap_session_volume_caps_cb, self);
   apply_resolution (self);
 
   self->used_stored_identity = FALSE;
@@ -1035,6 +1056,46 @@ error:
   return g_object_ref (sink);
 }
 
+/* ---- volume ---- */
+
+static void
+ap_session_volume_caps_cb (gpointer user_data, gboolean supported)
+{
+  NdApSink *self = ND_AP_SINK (user_data);
+
+  /* AirPlay protocol tells us nothing about volume until we try it, and it has no way to
+   * tell us the receiver's own volume changed — so SET|MUTE only, never NOTIFY. */
+  self->volume_caps = supported ?
+                      (ND_SINK_VOLUME_SET | ND_SINK_VOLUME_MUTE) :
+                      ND_SINK_VOLUME_NONE;
+
+  g_debug ("NdApSink: volume caps now 0x%x", self->volume_caps);
+  g_signal_emit_by_name (self, "volume-caps-changed", (guint) self->volume_caps);
+}
+
+static gboolean
+nd_ap_sink_set_volume (NdSink  *sink,
+                       gdouble  level,
+                       gboolean muted)
+{
+  NdApSink *self = ND_AP_SINK (sink);
+
+  if (!self->session)
+    return FALSE;
+
+  ap_session_set_volume (self->session, level, muted);
+
+  return TRUE;
+}
+
+static NdSinkVolumeCaps
+nd_ap_sink_get_volume_caps (NdSink *sink)
+{
+  NdApSink *self = ND_AP_SINK (sink);
+
+  return self->volume_caps;
+}
+
 static void
 nd_ap_sink_sink_iface_init (NdSinkIface *iface)
 {
@@ -1042,6 +1103,8 @@ nd_ap_sink_sink_iface_init (NdSinkIface *iface)
   iface->stop_stream = nd_ap_sink_sink_stop_stream;
   iface->to_uri = nd_ap_sink_sink_to_uri;
   iface->set_resolution = nd_ap_sink_set_resolution;
+  iface->set_volume = nd_ap_sink_set_volume;
+  iface->get_volume_caps = nd_ap_sink_get_volume_caps;
 }
 
 /******************************************************************

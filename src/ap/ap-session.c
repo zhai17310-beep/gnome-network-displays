@@ -10,6 +10,7 @@
 
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include "ap-session.h"
 #include "ap-rtsp-client.h"
 #include "ap-cipher.h"
@@ -72,7 +73,19 @@ struct _ApSession
   gint                  pending_au;  /* frame jobs queued to the main context (atomic) */
   gint                  au_overflow; /* frames were dropped at push time (atomic) */
 
-  gboolean              stopping;
+  /* Volume. @volume_level is the slider fraction 0..1. Whether the receiver
+   * honours SET_PARAMETER volume at all is only knowable from its reply, so it
+   * is probed rather than declared: until a 200 arrives the sink reports no
+   * volume control and PipeWire keeps applying the gain. */
+  gdouble                 volume_level;
+  gboolean                volume_muted;
+  gboolean                volume_pending; /* set before RECORD; flushed on STREAMING */
+  gboolean                volume_caps_known;
+  gboolean                volume_supported;
+  ApSessionVolumeCapsFunc volume_caps_cb;
+  gpointer                volume_caps_ud;
+
+  gboolean                stopping;
 };
 
 /* The shared A/V presentation-latency budget, in milliseconds.
@@ -432,6 +445,172 @@ send_feedback (gpointer u)
   return G_SOURCE_CONTINUE;
 }
 
+/* ---- volume ----
+ *
+ * AirPlay/RAOP carries volume as dB over RTSP SET_PARAMETER: -30 is the minimum,
+ * 0 the maximum, and -144 means muted. @level is already the perceptual slider
+ * fraction, which is exactly the quantity RAOP derives as cbrt(linear)*30-30, so
+ * the mapping from it is affine.
+ *
+ * Note 0.0 maps to -30 dB (quietest), NOT to mute: silence is only reachable
+ * through the mute flag. */
+static void
+on_set_volume_reply (gpointer user_data, int status,
+                     GHashTable *headers, const guint8 *body, gsize body_len)
+{
+  ApSession *self = user_data;
+  gboolean supported = (status >= 200 && status < 300);
+
+  if (self->stopping)
+    return;
+
+  if (self->volume_caps_known && self->volume_supported == supported)
+    return;
+
+  self->volume_caps_known = TRUE;
+  self->volume_supported = supported;
+
+  g_debug ("ApSession: receiver %s volume control (SET_PARAMETER -> %d)",
+           supported ? "supports" : "refuses", status);
+
+  if (self->volume_caps_cb)
+    self->volume_caps_cb (self->volume_caps_ud, supported);
+}
+
+/* Parse a `volume: <dB>` parameter out of @text (@len bytes, not necessarily
+ * NUL-terminated at @len). */
+static gboolean
+parse_volume_param (const gchar *text, gsize len, gdouble *db_out)
+{
+  g_autofree gchar *copy = g_strndup (text, len);
+  const gchar *p = g_strrstr (copy, "volume:");
+  gchar *end = NULL;
+  gdouble db;
+
+  if (!p)
+    return FALSE;
+
+  db = g_ascii_strtod (p + strlen ("volume:"), &end);
+  if (end == p + strlen ("volume:") || !isfinite (db))
+    return FALSE;
+
+  *db_out = db;
+  return TRUE;
+}
+
+/* Reply to the GET_PARAMETER volume probe: a receiver that reports its volume
+ * takes SET_PARAMETER volume too, and keeps its own level at the start (as a
+ * Cast receiver does) instead of being set to the desktop's. */
+static void
+on_get_volume_reply (gpointer user_data, int status,
+                     GHashTable *headers, const guint8 *body, gsize body_len)
+{
+  ApSession *self = user_data;
+  gdouble db;
+
+  if (self->stopping || self->volume_caps_known)
+    return;
+
+  if (status < 200 || status >= 300 || !body ||
+      !parse_volume_param ((const gchar *) body, body_len, &db))
+    {
+      /* Unknown rather than unsupported: the first SET_PARAMETER the user
+       * causes will tell. */
+      g_debug ("ApSession: receiver does not report its volume (GET_PARAMETER -> %d)", status);
+      return;
+    }
+
+  self->volume_caps_known = TRUE;
+  self->volume_supported = TRUE;
+  self->volume_muted = (db <= -144.0);
+  if (!self->volume_muted)
+    self->volume_level = CLAMP ((db + 30.0) / 30.0, 0.0, 1.0);
+
+  g_debug ("ApSession: receiver volume %.1f dB (level=%.3f muted=%d)",
+           db, self->volume_level, self->volume_muted);
+
+  if (self->volume_caps_cb)
+    self->volume_caps_cb (self->volume_caps_ud, TRUE);
+}
+
+static void
+probe_volume (ApSession *self)
+{
+  static const gchar body[] = "volume\r\n";
+  GHashTable *h;
+
+  if (self->stopping || !self->rtsp)
+    return;
+
+  h = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "GET_PARAMETER",
+                          ap_rtsp_client_get_url (self->rtsp),
+                          h, "text/parameters",
+                          (const guint8 *) body, strlen (body),
+                          on_get_volume_reply, self);
+  g_hash_table_unref (h);
+}
+
+static void
+do_send_volume (ApSession *self)
+{
+  g_autofree gchar *body = NULL;
+  gchar num[G_ASCII_DTOSTR_BUF_SIZE];
+  GHashTable *h;
+  gdouble db;
+
+  if (self->stopping || !self->rtsp)
+    return;
+
+  db = self->volume_muted ?
+       -144.0 :
+       CLAMP (self->volume_level * 30.0 - 30.0, -30.0, 0.0);
+
+  /* The receiver reads a C-locale number, whatever ours is. */
+  body = g_strdup_printf ("volume: %s\r\n", g_ascii_formatd (num, sizeof num, "%f", db));
+
+  h = ua_headers ();
+  ap_rtsp_client_request (self->rtsp, "SET_PARAMETER",
+                          ap_rtsp_client_get_url (self->rtsp),
+                          h, "text/parameters",
+                          (const guint8 *) body, strlen (body),
+                          on_set_volume_reply, self);
+  g_hash_table_unref (h);
+
+  g_debug ("ApSession: SET_PARAMETER volume: %.1f dB (level=%.3f muted=%d)",
+           db, self->volume_level, self->volume_muted);
+}
+
+void
+ap_session_set_volume (ApSession *self, gdouble level, gboolean muted)
+{
+  g_return_if_fail (self != NULL);
+
+  self->volume_level = CLAMP (level, 0.0, 1.0);
+  self->volume_muted = muted;
+  self->volume_pending = TRUE;
+
+  /* SET_PARAMETER is only meaningful once the session is recording; hold the
+   * value and flush it on entering STREAMING, or a slider moved while we were
+   * still connecting would be silently dropped. */
+  if (self->state != AP_SESSION_STREAMING)
+    return;
+
+  self->volume_pending = FALSE;
+  do_send_volume (self);
+}
+
+void
+ap_session_set_volume_caps_cb (ApSession              *self,
+                               ApSessionVolumeCapsFunc caps,
+                               gpointer                user_data)
+{
+  g_return_if_fail (self != NULL);
+
+  self->volume_caps_cb = caps;
+  self->volume_caps_ud = user_data;
+}
+
 /* ---- stream SETUP + RECORD ---- */
 static void
 on_record (gpointer u, int status, GHashTable *h, const guint8 *b, gsize l)
@@ -477,6 +656,17 @@ on_record (gpointer u, int status, GHashTable *h, const guint8 *b, gsize l)
   self->state = AP_SESSION_STREAMING;
   g_debug ("ApSession: streaming (dataPort=%u, scid=%" G_GUINT64_FORMAT ")",
            self->data_port, self->scid);
+
+  /* A volume the user set while we were still connecting was held back
+   * (SET_PARAMETER is only meaningful after RECORD); send it now. Otherwise ask
+   * the receiver for its own volume, which also tells whether it takes ours. */
+  if (self->volume_pending)
+    {
+      self->volume_pending = FALSE;
+      do_send_volume (self);
+    }
+  else
+    probe_volume (self);
 
   if (self->ready_cb)
     self->ready_cb (self->user_data);
@@ -892,6 +1082,7 @@ ap_session_new (const gchar *host, guint16 port)
   self->width = 1920;
   self->height = 1080;
   self->feedback_id = 0;
+  self->volume_level = 1.0;
 
   /* A positive 63-bit streamConnectionID: the receiver formats it as an unsigned
    * decimal in the mirror key salt, so keeping the sign bit clear makes our
@@ -1064,6 +1255,7 @@ ap_session_free (ApSession *self)
   self->paired_cb = NULL;
   self->keyframe_cb = NULL;
   self->display_cb = NULL;
+  self->volume_caps_cb = NULL;
 
   if (self->feedback_id)
     {
