@@ -44,6 +44,7 @@ struct _NdStream
   XdpSession            *session;
   NdDBusStream          *stream_proxy;
   NdPwSink              *pulse;
+  gboolean               volume_bound; /* sink <-> pw sink volume signals wired */
   NdScreenCastSourceType screencast_type;
   gboolean               have_requested_resolution;
   gboolean               held;         /* TRUE once g_application_hold ran */
@@ -69,6 +70,8 @@ enum {
   PROP_FREQUENCY,
   PROP_LAST,
 };
+
+static void nd_stream_bind_volume (NdStream *self);
 
 G_DEFINE_TYPE (NdStream, nd_stream, G_TYPE_APPLICATION)
 
@@ -213,6 +216,94 @@ nd_stream_get_source (NdStream *self,
   gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
 
   return g_steal_pointer (&src);
+}
+
+/* ---- volume ----
+ *
+ * The desktop slider moved: tell the receiver. Always forwarded, NOT gated on
+ * the volume caps: every sink drops an unusable set safely (no vfunc, or a
+ * path it has not validated yet), and a sink that PROBES its volume path with
+ * the first write must keep receiving these even while its caps are still
+ * NONE — gating here would starve the probe and freeze the forwarded value at
+ * whatever the node reported first (WirePlumber restores the real volume
+ * moments AFTER our bind-time seed). While the caps stay NONE PipeWire is
+ * also applying the gain itself, so a forwarded set that a sink drops loses
+ * nothing. */
+static void
+pw_volume_changed_cb (NdStream *self, gdouble level, gboolean muted)
+{
+  if (!self->sink)
+    return;
+
+  nd_sink_set_volume (self->sink, level, muted);
+}
+
+/* The receiver's volume changed at the receiver (its remote): move the slider. */
+static void
+sink_volume_changed_cb (NdStream *self, gdouble level, gboolean muted)
+{
+  if (!self->pulse)
+    return;
+
+  nd_pw_sink_set_volume (self->pulse, level, muted);
+}
+
+/* We now know what the receiver can do. If it can set its own volume, hand the
+ * gain over to it (PipeWire's own gain goes to unity, so it is not applied
+ * twice). If it cannot — or it could and just lost the channel — take the gain
+ * back, or the slider goes dead. */
+static void
+sink_volume_caps_changed_cb (NdStream *self, guint caps)
+{
+  if (!self->pulse)
+    return;
+
+  nd_pw_sink_set_device_volume_control (self->pulse,
+                                        (caps & ND_SINK_VOLUME_SET) != 0);
+}
+
+/* Both halves arrive asynchronously and in no guaranteed order (the sink appears
+ * when the stream starts, the PipeWire node when its async init lands), so this
+ * is called from both and must be idempotent. */
+static void
+nd_stream_bind_volume (NdStream *self)
+{
+  if (self->volume_bound || !self->sink || !self->pulse)
+    return;
+
+  self->volume_bound = TRUE;
+
+  g_signal_connect_object (self->pulse, "volume-changed",
+                           (GCallback) pw_volume_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->sink, "volume-changed",
+                           (GCallback) sink_volume_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->sink, "volume-caps-changed",
+                           (GCallback) sink_volume_caps_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  /* The receiver may already have reported its volume before both halves
+   * existed. */
+  sink_volume_caps_changed_cb (self, nd_sink_get_volume_caps (self->sink));
+
+  /* Seed the receiver with the current desktop volume ONCE, deliberately
+   * ungated by the caps: a sink that probes its volume path with the first
+   * write needs it to establish the caps in the first place (nothing else
+   * ever calls set_volume while caps are NONE — a chicken-and-egg). Sinks
+   * with no volume path return FALSE — harmless. */
+  {
+    gdouble level = 1.0;
+    gboolean muted = FALSE;
+
+    nd_pw_sink_get_volume (self->pulse, &level, &muted);
+    if (!nd_sink_set_volume (self->sink, level, muted))
+      g_debug ("NdStream: initial volume seed not accepted (no volume path yet)");
+  }
+
+  g_debug ("NdStream: volume sync bound");
 }
 
 void
@@ -649,6 +740,8 @@ nd_screencast_started_cb (GObject      *source_object,
       return;
     }
 
+  nd_stream_bind_volume (self);
+
   /* Hand the requested resolution to the concrete sink; before any media
    * exists this is stored and honored during protocol negotiation. */
   if (self->have_requested_resolution &&
@@ -696,20 +789,22 @@ nd_pw_sink_init_async_cb (GObject      *source_object,
   g_autoptr(GError) error = NULL;
   NdStream *self = ND_STREAM (user_data);
 
-  g_debug ("NdStream: Pulseaudio init async cb");
+  g_debug ("NdStream: PipeWire sink init async cb");
 
   if (!g_async_initable_init_finish (G_ASYNC_INITABLE (source_object),
                                      res,
                                      &error))
     {
       if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        g_warning ("NdStream: Error initializing pulse audio sink: %s",
+        g_warning ("NdStream: Error initializing audio sink: %s",
                    error->message);
 
       /* Drop our reference; the GTask will drop its own when destroyed. */
       g_clear_object (&self->pulse);
       return;
     }
+
+  nd_stream_bind_volume (self);
 }
 
 static void

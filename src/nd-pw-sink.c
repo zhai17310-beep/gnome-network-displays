@@ -5,10 +5,15 @@
 
 #include "nd-pw-sink.h"
 
+#include <math.h>
+#include <string.h>
+
 #include <gst/app/gstappsrc.h>
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
+#include <spa/pod/builder.h>
 #include <spa/utils/result.h>
 
 /* node.name prefix; the display shortid is appended so concurrent sessions and
@@ -69,7 +74,50 @@ struct _NdPwSink
   GstClockTime ts_base_rt;   /* running-time anchor; NONE = not anchored yet */
   GstClockTime ts_base_time; /* pipeline base time the anchor belongs to */
   guint64      ts_samples;   /* frames pushed since the anchor */
+
+  /* Volume. All of it is touched either on the PipeWire thread (props_changed)
+   * or on the GLib thread while holding pw_thread_loop_lock().
+   *
+   * device_volume says who applies the gain. FALSE (the default, and the state
+   * for every receiver without volume control — Miracast, or Cast reporting
+   * controlType=fixed): we touch no soft* props, so PipeWire's adapter keeps
+   * applying channelVolumes to the samples we capture and the GNOME slider
+   * simply attenuates what we encode. TRUE: we pin the adapter's gain at unity
+   * (softVolumes=1.0, softMute=false) and the receiver applies the volume
+   * instead — otherwise the gain would be applied twice. Getting this backwards
+   * is the whole hazard: unity gain with no device volume = a dead slider and a
+   * receiver stuck at full blast. */
+  gboolean device_volume;
+  gboolean applying_remote;  /* re-entrancy guard around our own set_param */
+  gdouble  last_level;       /* slider fraction 0..1, for echo suppression */
+  gboolean last_muted;
+  guint32  n_vols;
+  gfloat   last_vols[SPA_AUDIO_MAX_CHANNELS];
 };
+
+enum {
+  SIGNAL_VOLUME_CHANGED,
+  N_SIGNALS,
+};
+
+static guint signals[N_SIGNALS] = { 0, };
+
+/* PipeWire channelVolumes are LINEAR amplitude; the GNOME/PulseAudio slider is
+ * the CUBE ROOT of it (pipewire-pulse: v = cbrt(linear)). Cast's volume.level
+ * and AirPlay protocol's dB are both slider-percentage-class quantities, so the whole
+ * codebase speaks the slider fraction and the curve is confined to these two. */
+static inline gdouble
+nd_pw_sink_linear_to_level (gdouble linear)
+{
+  return CLAMP (cbrt (linear), 0.0, 1.0);
+}
+
+static inline gdouble
+nd_pw_sink_level_to_linear (gdouble level)
+{
+  level = CLAMP (level, 0.0, 1.0);
+  return level * level * level;
+}
 
 static void      nd_pw_sink_async_initable_iface_init (GAsyncInitableIface *iface);
 static void      nd_pw_sink_async_initable_init_async (GAsyncInitable     *initable,
@@ -390,13 +438,181 @@ on_silence_tick (void *data, uint64_t expirations)
   nd_pw_sink_push_stamped (self, gstbuf, SILENCE_FRAMES);
 }
 
+/* ---- volume ---- */
+
+typedef struct
+{
+  NdPwSink *self;
+  gdouble   level;
+  gboolean  muted;
+} NdPwSinkVolumeEmit;
+
+static gboolean
+emit_volume_idle_cb (gpointer user_data)
+{
+  NdPwSinkVolumeEmit *emit = user_data;
+
+  g_signal_emit (emit->self, signals[SIGNAL_VOLUME_CHANGED], 0,
+                 emit->level, emit->muted);
+
+  g_object_unref (emit->self);
+  g_free (emit);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* props_changed runs on the PipeWire thread, but the protocol sinks it feeds do
+ * synchronous network I/O on the GLib main thread — so hop, as init does. */
+static void
+nd_pw_sink_emit_volume (NdPwSink *self, gdouble level, gboolean muted)
+{
+  NdPwSinkVolumeEmit *emit = g_new0 (NdPwSinkVolumeEmit, 1);
+
+  emit->self = g_object_ref (self);
+  emit->level = level;
+  emit->muted = muted;
+
+  g_idle_add (emit_volume_idle_cb, emit);
+}
+
+/* GNOME moved the slider (or WirePlumber restored a saved volume): PipeWire
+ * hands us the node's Props. Read the level out, tell whoever is listening, and
+ * — only when the receiver applies the volume itself — pin the adapter's own
+ * gain at unity so it is not applied twice.
+ *
+ * CAREFUL: the moment we call pw_stream_set_param() from in here, audioadapter
+ * stops forwarding the ORIGINAL pod to audioconvert (its in_set_param
+ * generation counter), so OUR reply becomes the only Props audioconvert ever
+ * sees. Every prop we do not consume must be echoed back verbatim or it is
+ * silently lost. Runs on the PipeWire thread. */
+static void
+nd_pw_sink_props_changed (NdPwSink *self, uint32_t id, const struct spa_pod *param)
+{
+  guint8 buffer[4096];
+  struct spa_pod_builder b = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
+  struct spa_pod_frame f[1];
+  struct spa_pod_object *obj = (struct spa_pod_object *) param;
+  struct spa_pod_prop *prop;
+  gboolean have_volume = FALSE;
+  gdouble level = self->last_level;
+  gboolean muted = self->last_muted;
+
+  spa_pod_builder_push_object (&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+
+  SPA_POD_OBJECT_FOREACH (obj, prop)
+  {
+    switch (prop->key)
+      {
+      case SPA_PROP_mute:
+        {
+          bool mute;
+
+          if (spa_pod_get_bool (&prop->value, &mute) == 0)
+            {
+              muted = mute;
+              have_volume = TRUE;
+            }
+
+          /* softMute stays FALSE even when muted: a receiver that mutes itself
+           * must not ALSO be sent digital silence, or it displays "unmuted"
+           * while playing nothing. */
+          if (self->device_volume)
+            {
+              spa_pod_builder_prop (&b, SPA_PROP_softMute, 0);
+              spa_pod_builder_bool (&b, false);
+            }
+          spa_pod_builder_raw_padded (&b, prop, SPA_POD_PROP_SIZE (prop));
+          break;
+        }
+
+      case SPA_PROP_channelVolumes:
+        {
+          gfloat vols[SPA_AUDIO_MAX_CHANNELS];
+          gfloat soft[SPA_AUDIO_MAX_CHANNELS];
+          guint32 n, i;
+
+          n = spa_pod_copy_array (&prop->value, SPA_TYPE_Float,
+                                  vols, SPA_N_ELEMENTS (vols));
+          if (n > 0)
+            {
+              gdouble mean = 0.0;
+
+              for (i = 0; i < n; i++)
+                {
+                  mean += vols[i];
+                  soft[i] = 1.0f;
+                }
+              mean /= n;
+
+              /* channelVolumes are LINEAR; the slider is the cube root. */
+              level = nd_pw_sink_linear_to_level (mean);
+              have_volume = TRUE;
+
+              self->n_vols = n;
+              memcpy (self->last_vols, vols, n * sizeof (gfloat));
+
+              if (self->device_volume)
+                {
+                  spa_pod_builder_prop (&b, SPA_PROP_softVolumes, 0);
+                  spa_pod_builder_array (&b, sizeof (gfloat), SPA_TYPE_Float, n, soft);
+                }
+            }
+          spa_pod_builder_raw_padded (&b, prop, SPA_POD_PROP_SIZE (prop));
+          break;
+        }
+
+      case SPA_PROP_softVolumes:
+      case SPA_PROP_softMute:
+        /* Ours to decide; drop whatever was handed in. */
+        break;
+
+      default:
+        /* MUST be echoed — see the warning above. */
+        spa_pod_builder_raw_padded (&b, prop, SPA_POD_PROP_SIZE (prop));
+        break;
+      }
+  }
+
+  param = spa_pod_builder_pop (&b, &f[0]);
+
+  if (self->device_volume)
+    pw_stream_set_param (self->stream, id, param);
+
+  if (!have_volume)
+    return;
+
+  /* Echo suppression. The adapter re-sends Props liberally, and a volume we
+   * ourselves just pushed in FROM the receiver would otherwise bounce straight
+   * back out TO it. The cache is updated before either side is poked. */
+  if (ABS (level - self->last_level) < 1e-3 && muted == self->last_muted)
+    return;
+
+  self->last_level = level;
+  self->last_muted = muted;
+
+  if (self->applying_remote)
+    return;
+
+  g_debug ("NdPwSink: local volume: level=%.3f muted=%d", level, muted);
+  nd_pw_sink_emit_volume (self, level, muted);
+}
+
 static void
 on_param_changed (void *data, uint32_t id, const struct spa_pod *param)
 {
   NdPwSink *self = data;
   struct spa_audio_info_raw info = { 0, };
 
-  if (param == NULL || id != SPA_PARAM_Format)
+  if (param == NULL)
+    return;
+
+  if (id == SPA_PARAM_Props)
+    {
+      nd_pw_sink_props_changed (self, id, param);
+      return;
+    }
+
+  if (id != SPA_PARAM_Format)
     return;
 
   if (spa_format_audio_raw_parse (param, &info) < 0)
@@ -501,12 +717,22 @@ nd_pw_sink_async_initable_init_async (GAsyncInitable     *initable,
   /* A virtual Audio/Sink node: it shows up in GNOME's output list under @name,
    * apps route to it, and the built-in adapter mixes+converts to our one format.
    * node.virtual keeps it out of automatic device routing heuristics. */
+  /* state.restore-props=false: every session starts at unity gain instead of
+   * whatever WirePlumber remembered for this node name. The remembered value
+   * is a trap because the slider means different things in different sessions:
+   * with a device-volume receiver it mirrors the TV's master volume (9% there
+   * is a normal listening level), but in a software-gain session that same 9%
+   * is CUBED into the samples (-63 dB) — inherited across sessions it plays
+   * inaudible "silence" while everything looks healthy. Receivers with
+   * device volume re-sync the slider from their own level right after the
+   * caps handover, so nothing is lost there either. */
   props_pw = pw_properties_new (PW_KEY_MEDIA_CLASS, "Audio/Sink",
                                 PW_KEY_NODE_NAME, node_name,
                                 PW_KEY_NODE_DESCRIPTION, self->name ? self->name : "Network Display",
                                 PW_KEY_NODE_VIRTUAL, "true",
                                 PW_KEY_MEDIA_NAME, "GNOME Network Displays audio",
                                 PW_KEY_APP_NAME, "GNOME Network Displays",
+                                "state.restore-props", "false",
                                 NULL);
 
   pw_thread_loop_lock (self->loop);
@@ -648,6 +874,150 @@ nd_pw_sink_get_source (NdPwSink *self)
   return g_steal_pointer (&src);
 }
 
+/* The most recent desktop volume, from the node's cached gain state. GLib
+ * thread; safe before the node reports (defaults to 1.0/unmuted). The loop
+ * lock guards against a concurrent props_changed on the PipeWire thread. */
+void
+nd_pw_sink_get_volume (NdPwSink *self, gdouble *level, gboolean *muted)
+{
+  g_return_if_fail (ND_IS_PW_SINK (self));
+
+  if (self->loop)
+    pw_thread_loop_lock (self->loop);
+
+  if (level)
+    *level = self->last_level;
+  if (muted)
+    *muted = self->last_muted;
+
+  if (self->loop)
+    pw_thread_loop_unlock (self->loop);
+}
+
+/* Push a volume that originated AT THE RECEIVER (its remote) into the node, so
+ * GNOME's slider moves to match. GLib thread. */
+void
+nd_pw_sink_set_volume (NdPwSink *self, gdouble level, gboolean muted)
+{
+  guint8 buffer[4096];
+  struct spa_pod_builder b = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
+  struct spa_pod_frame f[1];
+  const struct spa_pod *param;
+  gfloat vols[SPA_AUDIO_MAX_CHANNELS];
+  gfloat soft[SPA_AUDIO_MAX_CHANNELS];
+  gdouble linear;
+  guint32 n, i;
+
+  g_return_if_fail (ND_IS_PW_SINK (self));
+
+  if (self->loop == NULL || self->stream == NULL)
+    return;
+
+  level = CLAMP (level, 0.0, 1.0);
+  linear = nd_pw_sink_level_to_linear (level);
+
+  pw_thread_loop_lock (self->loop);
+
+  n = CLAMP (self->n_vols, 1, SPA_AUDIO_MAX_CHANNELS);
+  for (i = 0; i < n; i++)
+    {
+      vols[i] = (gfloat) linear;
+      soft[i] = 1.0f;
+    }
+
+  /* Update the cache BEFORE poking the graph: setting Props comes back through
+   * props_changed, and the compare there is what stops this bouncing back out to
+   * the receiver as if the user had moved the slider. */
+  self->last_level = level;
+  self->last_muted = muted;
+  memcpy (self->last_vols, vols, n * sizeof (gfloat));
+  self->applying_remote = TRUE;
+
+  spa_pod_builder_push_object (&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+  spa_pod_builder_prop (&b, SPA_PROP_mute, 0);
+  spa_pod_builder_bool (&b, muted);
+  spa_pod_builder_prop (&b, SPA_PROP_channelVolumes, 0);
+  spa_pod_builder_array (&b, sizeof (gfloat), SPA_TYPE_Float, n, vols);
+  if (self->device_volume)
+    {
+      spa_pod_builder_prop (&b, SPA_PROP_softMute, 0);
+      spa_pod_builder_bool (&b, false);
+      spa_pod_builder_prop (&b, SPA_PROP_softVolumes, 0);
+      spa_pod_builder_array (&b, sizeof (gfloat), SPA_TYPE_Float, n, soft);
+    }
+  param = spa_pod_builder_pop (&b, &f[0]);
+
+  pw_stream_set_param (self->stream, SPA_PARAM_Props, param);
+
+  self->applying_remote = FALSE;
+
+  pw_thread_loop_unlock (self->loop);
+
+  g_debug ("NdPwSink: receiver volume applied: level=%.3f muted=%d", level, muted);
+}
+
+/* Decide who applies the gain. Call with TRUE only while a receiver that can
+ * actually set its own volume is bound; FALSE (the default) leaves it to
+ * PipeWire, which attenuates the samples we encode — a working slider for every
+ * receiver with no volume control at all. GLib thread. */
+void
+nd_pw_sink_set_device_volume_control (NdPwSink *self, gboolean device_volume)
+{
+  guint8 buffer[4096];
+  struct spa_pod_builder b = SPA_POD_BUILDER_INIT (buffer, sizeof (buffer));
+  struct spa_pod_frame f[1];
+  const struct spa_pod *param;
+  gfloat soft[SPA_AUDIO_MAX_CHANNELS];
+  guint32 n, i;
+
+  g_return_if_fail (ND_IS_PW_SINK (self));
+
+  if (self->loop == NULL || self->stream == NULL)
+    return;
+
+  pw_thread_loop_lock (self->loop);
+
+  if (self->device_volume == device_volume)
+    {
+      pw_thread_loop_unlock (self->loop);
+      return;
+    }
+
+  self->device_volume = device_volume;
+
+  n = CLAMP (self->n_vols, 1, SPA_AUDIO_MAX_CHANNELS);
+  for (i = 0; i < n; i++)
+    soft[i] = 1.0f;
+
+  /* Re-state Props so the adapter picks up the new arrangement. Handing the gain
+   * BACK means omitting the soft* props entirely — that is what makes
+   * audioconvert forget it had a soft volume and resume applying channelVolumes
+   * to the samples. Skipping this leaves the node permanently gain-less, and on
+   * the app path (where one node outlives every stream) the slider would look
+   * dead for every later session. */
+  spa_pod_builder_push_object (&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+  spa_pod_builder_prop (&b, SPA_PROP_mute, 0);
+  spa_pod_builder_bool (&b, self->last_muted);
+  spa_pod_builder_prop (&b, SPA_PROP_channelVolumes, 0);
+  spa_pod_builder_array (&b, sizeof (gfloat), SPA_TYPE_Float, n, self->last_vols);
+  if (device_volume)
+    {
+      spa_pod_builder_prop (&b, SPA_PROP_softMute, 0);
+      spa_pod_builder_bool (&b, false);
+      spa_pod_builder_prop (&b, SPA_PROP_softVolumes, 0);
+      spa_pod_builder_array (&b, sizeof (gfloat), SPA_TYPE_Float, n, soft);
+    }
+  param = spa_pod_builder_pop (&b, &f[0]);
+
+  pw_stream_set_param (self->stream, SPA_PARAM_Props, param);
+
+  pw_thread_loop_unlock (self->loop);
+
+  g_debug ("NdPwSink: gain applied by %s",
+           device_volume ? "the receiver (adapter pinned at unity)" :
+           "PipeWire (software gain)");
+}
+
 void
 nd_pw_sink_unload (NdPwSink *self)
 {
@@ -754,10 +1124,26 @@ nd_pw_sink_class_init (NdPwSinkClass *klass)
                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
 
   g_object_class_install_properties (object_class, PROP_LAST, props);
+
+  /* The desktop volume changed (GNOME's slider). @level is the slider fraction
+   * 0..1. Always emitted on the GLib main thread. */
+  signals[SIGNAL_VOLUME_CHANGED] =
+    g_signal_new ("volume-changed", ND_TYPE_PW_SINK, G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 2, G_TYPE_DOUBLE, G_TYPE_BOOLEAN);
 }
 
 static void
 nd_pw_sink_init (NdPwSink *self)
 {
+  guint32 i;
+
+  /* A fresh node sits at unity. Seeding the cache with that (rather than 0)
+   * matters: it is what a first Props change is compared against. */
+  self->last_level = 1.0;
+  self->last_muted = FALSE;
+  self->n_vols = CAPTURE_CHANNELS;
   self->ts_base_rt = GST_CLOCK_TIME_NONE;
+  for (i = 0; i < SPA_AUDIO_MAX_CHANNELS; i++)
+    self->last_vols[i] = 1.0f;
 }

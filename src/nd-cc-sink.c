@@ -51,7 +51,12 @@ struct _NdCCSink
   GSocketClient *client;
 
   CcCtrl         ctrl;
-  CcHttpServer  *http_server;
+
+  /* What this receiver turns out to be able to do with its volume. Only known
+  * once it has told us (the first RECEIVER_STATUS), and back to NONE when the
+  * cast channel goes away — which is what hands the gain back to PipeWire. */
+  NdSinkVolumeCaps volume_caps;
+  CcHttpServer    *http_server;
   /* Cast mirroring: the encoded-RTP media sender, started once the OFFER/ANSWER
   * negotiation succeeds. NULL on the media-receiver path. The path is chosen at
   * runtime (AUTO default; GND_CC_MIRRORING forces on/off — see cc-webrtc.h). */
@@ -94,6 +99,15 @@ static gchar * nd_cc_sink_sink_to_uri (NdSink *sink);
 static void nd_cc_sink_sink_stop_stream_int (NdCCSink *self);
 
 static gboolean nd_cc_sink_mirror_encoders_present_cb (gpointer userdata);
+static void nd_cc_sink_volume_changed_cb (gpointer userdata,
+                                          gdouble  level,
+                                          gboolean muted);
+static void nd_cc_sink_volume_caps_changed_cb (gpointer userdata,
+                                               guint    caps);
+static gboolean nd_cc_sink_set_volume (NdSink  *sink,
+                                       gdouble  level,
+                                       gboolean muted);
+static NdSinkVolumeCaps nd_cc_sink_get_volume_caps (NdSink *sink);
 static gboolean nd_cc_sink_build_media_path_cb (gpointer userdata,
                                                 gboolean use_mirroring,
                                                 GError **error);
@@ -387,6 +401,8 @@ nd_cc_sink_init (NdCCSink *self)
   closure->end_stream = end_stream_callback;
   closure->mirror_encoders_present = nd_cc_sink_mirror_encoders_present_cb;
   closure->build_media_path = nd_cc_sink_build_media_path_cb;
+  closure->volume_changed = nd_cc_sink_volume_changed_cb;
+  closure->volume_caps_changed = nd_cc_sink_volume_caps_changed_cb;
   self->ctrl.closure = closure;
 
   srand (time (NULL));
@@ -452,6 +468,53 @@ nd_cc_sink_set_resolution (NdSink *sink,
   return TRUE;
 }
 
+/* ---- volume ----
+ *
+ * The receiver's volume changed at the receiver (someone used its remote).
+ * Re-emit on the NdSink interface; the stream wires that to the PipeWire sink,
+ * which moves GNOME's slider. */
+static void
+nd_cc_sink_volume_changed_cb (gpointer userdata,
+                              gdouble  level,
+                              gboolean muted)
+{
+  NdCCSink *self = ND_CC_SINK (userdata);
+
+  g_signal_emit_by_name (self, "volume-changed", level, muted);
+}
+
+static void
+nd_cc_sink_volume_caps_changed_cb (gpointer userdata,
+                                   guint    caps)
+{
+  NdCCSink *self = ND_CC_SINK (userdata);
+
+  /* CcCtrl deliberately speaks raw bits (it must not depend on nd-sink.h); the
+   * values are the NdSinkVolumeCaps ones. */
+  self->volume_caps = (NdSinkVolumeCaps) caps;
+
+  g_debug ("NdCCSink: volume caps now 0x%x", caps);
+  g_signal_emit_by_name (self, "volume-caps-changed", caps);
+}
+
+static gboolean
+nd_cc_sink_set_volume (NdSink  *sink,
+                       gdouble  level,
+                       gboolean muted)
+{
+  NdCCSink *self = ND_CC_SINK (sink);
+
+  return cc_ctrl_set_volume (&self->ctrl, level, muted);
+}
+
+static NdSinkVolumeCaps
+nd_cc_sink_get_volume_caps (NdSink *sink)
+{
+  NdCCSink *self = ND_CC_SINK (sink);
+
+  return self->volume_caps;
+}
+
 static void
 nd_cc_sink_sink_iface_init (NdSinkIface *iface)
 {
@@ -459,6 +522,8 @@ nd_cc_sink_sink_iface_init (NdSinkIface *iface)
   iface->stop_stream = nd_cc_sink_sink_stop_stream;
   iface->to_uri = nd_cc_sink_sink_to_uri;
   iface->set_resolution = nd_cc_sink_set_resolution;
+  iface->set_volume = nd_cc_sink_set_volume;
+  iface->get_volume_caps = nd_cc_sink_get_volume_caps;
 }
 
 static GstElement *

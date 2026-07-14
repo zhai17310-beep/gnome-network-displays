@@ -45,6 +45,29 @@ typedef struct _CcWebrtc CcWebrtc;
 /* Opaque Cast mirroring media sender (see cc-mirror-factory.h). */
 typedef struct _CcMirrorFactory CcMirrorFactory;
 
+/* What the receiver last told us about its own volume, and what it will let us
+ * do with it. This is the authoritative copy: it is updated BEFORE either side
+ * of the loop is poked, which is what stops a volume echoing back and forth
+ * (receiver -> us -> receiver -> ...). @level is the slider fraction 0..1.
+ *
+ * @fixed mirrors controlType="fixed": the receiver ignores SET_VOLUME, so we
+ * must not fight it — the caller then leaves the gain to PipeWire instead. */
+typedef struct
+{
+  gdouble  level;
+  gboolean muted;
+  gdouble  step;   /* stepInterval; 0 = unquantised */
+  gboolean fixed;  /* controlType == "fixed": SET_VOLUME is a no-op */
+  gboolean valid;  /* seeded by the first RECEIVER_STATUS carrying a volume */
+  guint    caps;   /* last reported NdSinkVolumeCaps, to spot changes */
+
+  /* Levels we sent lately: during a drag the receiver echoes earlier ones,
+   * which are not remote changes. */
+  gdouble sent[4];
+  guint   n_sent;
+  gint64  sent_until_us;
+} CcVolume;
+
 struct _CcCtrlClosure
 {
   gpointer userdata;
@@ -66,6 +89,18 @@ struct _CcCtrlClosure
   gboolean (*build_media_path) (gpointer userdata,
                                 gboolean use_mirroring,
                                 GError **error);
+
+  /* The receiver's own volume changed (someone used its remote). @level is the
+   * slider fraction 0..1. May be NULL. */
+  void (*volume_changed) (gpointer userdata,
+                          gdouble  level,
+                          gboolean muted);
+
+  /* What the receiver turns out to support (NdSinkVolumeCaps, passed as a guint
+   * to keep cc/ independent of nd-sink.h). Dropping to 0 hands the gain back to
+   * PipeWire. May be NULL. */
+  void (*volume_caps_changed) (gpointer userdata,
+                               guint    caps);
 };
 
 typedef struct _CcCtrlClosure CcCtrlClosure;
@@ -104,6 +139,15 @@ struct _CcCtrl
    * media path. Created when the mirroring app opens, freed in cc_ctrl_finish. */
   CcWebrtc *webrtc;
 
+  /* Volume. @vol is the authoritative record of the RECEIVER's volume; the
+   * pending_/handle fields coalesce a slider drag, which would otherwise emit a
+   * SET_VOLUME per pixel into CcComm's synchronous TLS writes. */
+  CcVolume vol;
+  gdouble  pending_level;
+  gboolean pending_muted;
+  gboolean pending_dirty;
+  guint    volume_send_handle;
+
   /* TRUE once the cast channel died mid-mirror and the mirror carried on: the
    * stop must not try to send over it. */
   gboolean channel_lost;
@@ -119,6 +163,15 @@ gboolean cc_ctrl_connection_init (CcCtrl *ctrl,
                                   gchar  *remote_address);
 void cc_ctrl_send_media_request (CcCtrl *ctrl);
 void cc_ctrl_finish (CcCtrl *ctrl);
+
+/* Set the RECEIVER's volume (the desktop slider moved). @level is the slider
+ * fraction 0..1. Returns FALSE if the receiver has no settable volume (not yet
+ * known, or controlType=fixed) — the caller then leaves the gain to PipeWire.
+ * Never tears the connection down on failure: a mirror deliberately survives
+ * cast-channel loss, and a slider nudge must not kill it. */
+gboolean cc_ctrl_set_volume (CcCtrl  *ctrl,
+                             gdouble  level,
+                             gboolean muted);
 
 /* Tear the connection down with @error (state -> ERROR, notifies the sink).
  * Exposed so the Cast mirroring negotiator (cc-webrtc) can fail gracefully. */

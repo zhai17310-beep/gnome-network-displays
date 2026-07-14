@@ -147,6 +147,7 @@ struct _NdWindow
 
   /* Audio */
   NdPwSink     *pulse;
+  gboolean      volume_bound; /* stream sink <-> pw sink volume signals wired */
 
   GCancellable *cancellable;
 
@@ -193,6 +194,7 @@ struct _NdWindow
 G_DEFINE_TYPE (NdWindow, gnome_nd_window, ADW_TYPE_APPLICATION_WINDOW)
 
 /* Forward declarations */
+static void nd_window_bind_volume (NdWindow *self);
 static void update_visible_page (NdWindow *self);
 static void update_sink_row (NdWindow    *self,
                              NdSinkEntry *entry);
@@ -896,6 +898,91 @@ on_ap_pin_required (NdApSink *sink, NdWindow *self)
     g_hash_table_insert (self->pin_prompts, sink, g_object_ref (dialog));
 }
 
+/* ---- volume ----
+ *
+ * Mirror of the stream process's binding (see nd-stream.c), with one extra
+ * obligation: this NdPwSink node is created once at window init and outlives
+ * every stream, so the gain MUST be handed back to PipeWire when a stream ends. */
+static void
+pw_volume_changed_cb (NdWindow *self, gdouble level, gboolean muted)
+{
+  NdSink *sink;
+
+  if (!self->streaming_entry || !self->streaming_entry->stream_sink)
+    return;
+
+  sink = self->streaming_entry->stream_sink;
+
+  /* Ungated by the caps, as in the stream process: a sink may learn whether it
+   * can set the receiver's volume only from the first write. Sinks without a
+   * volume path return FALSE. */
+  nd_sink_set_volume (sink, level, muted);
+}
+
+static void
+sink_volume_changed_cb (NdWindow *self, gdouble level, gboolean muted)
+{
+  if (!self->pulse)
+    return;
+
+  nd_pw_sink_set_volume (self->pulse, level, muted);
+}
+
+static void
+sink_volume_caps_changed_cb (NdWindow *self, guint caps)
+{
+  if (!self->pulse)
+    return;
+
+  nd_pw_sink_set_device_volume_control (self->pulse,
+                                        (caps & ND_SINK_VOLUME_SET) != 0);
+}
+
+static void
+nd_window_bind_volume (NdWindow *self)
+{
+  NdSink *sink;
+
+  if (self->volume_bound || !self->pulse ||
+      !self->streaming_entry || !self->streaming_entry->stream_sink)
+    return;
+
+  sink = self->streaming_entry->stream_sink;
+  self->volume_bound = TRUE;
+
+  g_signal_connect_object (self->pulse, "volume-changed",
+                           (GCallback) pw_volume_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (sink, "volume-changed",
+                           (GCallback) sink_volume_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (sink, "volume-caps-changed",
+                           (GCallback) sink_volume_caps_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+
+  sink_volume_caps_changed_cb (self, nd_sink_get_volume_caps (sink));
+
+  g_debug ("NdWindow: volume sync bound");
+}
+
+static void
+nd_window_unbind_volume (NdWindow *self, NdSink *sink)
+{
+  if (!self->volume_bound)
+    return;
+
+  if (self->pulse)
+    g_signal_handlers_disconnect_by_func (self->pulse, pw_volume_changed_cb, self);
+  if (sink)
+    {
+      g_signal_handlers_disconnect_by_func (sink, sink_volume_changed_cb, self);
+      g_signal_handlers_disconnect_by_func (sink, sink_volume_caps_changed_cb, self);
+    }
+  self->volume_bound = FALSE;
+}
+
 static void
 on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
 {
@@ -979,6 +1066,14 @@ on_stream_sink_state_changed (NdSink *sink, GParamSpec *pspec, NdWindow *self)
       /* Only call stop_stream on error to reset state - disconnected means already stopped */
       if ((state & ND_SINK_STATE_ERROR) && entry->stream_sink)
         nd_sink_stop_stream (entry->stream_sink);
+
+      /* Take the gain back into PipeWire. Unlike the stream process, this node is
+       * created once and outlives every stream, so skipping this would leave it
+       * permanently pinned at unity and the volume slider would look dead for
+       * every later session. */
+      nd_window_unbind_volume (self, entry->stream_sink);
+      if (self->pulse)
+        nd_pw_sink_set_device_volume_control (self->pulse, FALSE);
 
       /* Connected per stream in window_start_stream; the sink outlives it. */
       g_signal_handlers_disconnect_by_func (entry->stream_sink, sink_create_source_cb, self);
@@ -1768,6 +1863,8 @@ window_start_stream (NdWindow *self, NdSinkEntry *entry)
                            (GCallback) sink_create_audio_source_cb,
                            self,
                            G_CONNECT_SWAPPED);
+
+  nd_window_bind_volume (self);
 
   /* AirPlay protocol receivers that show a code on-screen ask for the PIN mid-pairing. */
   if (ND_IS_AP_SINK (entry->stream_sink))
@@ -3020,6 +3117,9 @@ nd_pw_sink_init_async_cb (GObject      *source_object,
     }
 
   self->pulse = ND_PW_SINK (source_object);
+
+  /* A stream may already be running: the node's init is independent of it. */
+  nd_window_bind_volume (self);
 }
 
 /* ------------------------------------------------------------

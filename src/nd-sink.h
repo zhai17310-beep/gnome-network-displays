@@ -67,6 +67,25 @@ typedef enum {
   ND_SINK_PROTOCOL_AIRPLAY,
 } NdSinkProtocol;
 
+/* What a receiver can do with volume. None of it is known at discovery time:
+ * Cast's caps arrive with the first RECEIVER_STATUS, AirPlay protocol's only from the
+ * reply to a SET_PARAMETER probe — hence a runtime query plus a change signal
+ * rather than a static property.
+ *
+ * A sink that leaves the vfuncs NULL reports NONE, and that is a complete,
+ * working story rather than a missing feature: NdPwSink then leaves the volume
+ * to PipeWire's adapter, which attenuates the samples we encode, so the GNOME
+ * slider still changes what the receiver plays (software gain). Only when a sink
+ * reports SET does NdPwSink hand the gain over to the device. This is why
+ * Miracast needs no code at all — see nd-pw-sink.c. */
+typedef enum /*< flags >*/ {
+  ND_SINK_VOLUME_NONE        = 0,
+  ND_SINK_VOLUME_SET         = 1 << 0, /* we -> receiver: set the level      */
+  ND_SINK_VOLUME_MUTE        = 1 << 1, /* we -> receiver: set mute           */
+  ND_SINK_VOLUME_NOTIFY      = 1 << 2, /* receiver -> we: level pushed to us */
+  ND_SINK_VOLUME_MUTE_NOTIFY = 1 << 3, /* receiver -> we: mute pushed to us  */
+} NdSinkVolumeCaps;
+
 struct _NdSinkIface
 {
   /*< private >*/
@@ -80,6 +99,16 @@ struct _NdSinkIface
                                guint   width,
                                guint   height,
                                gdouble framerate);
+
+  /* Both optional. @level is the perceptual slider fraction (0..1), NOT a linear
+   * gain — the cube-root conversion lives in nd-pw-sink.c and nowhere else.
+   * Volume is always driven against the CONCRETE sink returned by
+   * nd_sink_start_stream(), never against an NdMetaSink, so the meta sink needs
+   * no forwarding here (same as set_resolution). */
+  gboolean (* set_volume)      (NdSink  *sink,
+                                gdouble  level,
+                                gboolean muted);
+  NdSinkVolumeCaps (* get_volume_caps) (NdSink *sink);
 };
 
 GType nd_sink_get_type (void) G_GNUC_CONST;
@@ -91,6 +120,13 @@ gboolean nd_sink_set_resolution (NdSink *sink,
                                  guint   width,
                                  guint   height,
                                  gdouble framerate);
+
+/* FALSE if the sink has no volume control (the caller then leaves the gain to
+ * PipeWire). @level is the slider fraction 0..1. */
+gboolean         nd_sink_set_volume (NdSink  *sink,
+                                     gdouble  level,
+                                     gboolean muted);
+NdSinkVolumeCaps nd_sink_get_volume_caps (NdSink *sink);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdSink, g_object_unref)
 

@@ -16,6 +16,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
+
 #include "gnome-network-displays-config.h"
 #include "cc-ctrl.h"
 #include "cc-comm.h"
@@ -35,6 +37,7 @@
 
 static void cc_ctrl_close_connection (CcCtrl *ctrl,
                                       GError *error);
+static void cc_ctrl_drop_volume (CcCtrl *ctrl);
 static void cc_ctrl_select_and_launch (CcCtrl  *ctrl,
                                        gboolean mirror_available,
                                        gboolean emit_unsupported_log);
@@ -169,6 +172,7 @@ cc_ctrl_send_ping (CcCtrl *ctrl)
           g_message ("CcCtrl: PING failed mid-mirroring; dropping the cast channel, mirror continues");
           ctrl->ping_timeout_handle = 0;   /* removed by returning G_SOURCE_REMOVE */
           ctrl->channel_lost = TRUE;
+          cc_ctrl_drop_volume (ctrl);
           return G_SOURCE_REMOVE;
         }
 
@@ -209,6 +213,263 @@ cc_ctrl_send_get_status (CcCtrl *ctrl, gchar *destination_id)
   cc_ctrl_arm_ping (ctrl);
 
   return TRUE;
+}
+
+/* ---- volume ----
+ *
+ * Mirrors NdSinkVolumeCaps (nd-sink.h); kept as raw bits so cc/ does not depend
+ * on the sink layer. */
+#define CC_VOLUME_CAP_SET (1 << 0)
+#define CC_VOLUME_CAP_MUTE (1 << 1)
+#define CC_VOLUME_CAP_NOTIFY (1 << 2)
+#define CC_VOLUME_CAP_MUTE_NOTIFY (1 << 3)
+
+/* A slider drag emits a volume change per pixel, and CcComm writes TLS
+ * SYNCHRONOUSLY on the main loop; unthrottled that stalls the loop and provokes
+ * a status broadcast storm back at us. One send per window, plus a trailing send
+ * so the position the user actually let go on always lands. */
+#define CC_VOLUME_SEND_INTERVAL_MS 150
+
+/* Device volume is a receiver-0 concept — the mirroring app has no volume
+ * namespace — so this must never be addressed to the session/transport id.
+ *
+ * Failure is SOFT. Every other send helper here closes the connection on a
+ * failed write; doing that in this path would tear down a mirror that
+ * deliberately survives cast-channel loss, the moment the user nudged the
+ * slider. */
+static void
+cc_ctrl_send_set_volume (CcCtrl *ctrl, gdouble level)
+{
+  g_autofree gchar *json = NULL;
+
+  json = cc_json_helper_build_string (
+    "type", CC_JSON_TYPE_STRING, "SET_VOLUME",
+    "volume", CC_JSON_TYPE_OBJECT, cc_json_helper_build_node (
+      "level", CC_JSON_TYPE_DOUBLE, level,
+      NULL),
+    "requestId", CC_JSON_TYPE_INT, ++ctrl->request_id,
+    NULL);
+
+  g_debug ("CcCtrl: SET_VOLUME level=%.3f", level);
+
+  ctrl->vol.sent[ctrl->vol.n_sent++ % G_N_ELEMENTS (ctrl->vol.sent)] = level;
+  ctrl->vol.sent_until_us = g_get_monotonic_time () + 2 * G_USEC_PER_SEC;
+
+  if (!cc_comm_send_request (&ctrl->comm,
+                             CC_DEFAULT_RECEIVER_ID,
+                             CC_MESSAGE_TYPE_RECEIVER,
+                             json))
+    g_debug ("CcCtrl: SET_VOLUME send failed (ignored, mirror kept alive)");
+}
+
+static void
+cc_ctrl_send_set_mute (CcCtrl *ctrl, gboolean muted)
+{
+  g_autofree gchar *json = NULL;
+
+  json = cc_json_helper_build_string (
+    "type", CC_JSON_TYPE_STRING, "SET_VOLUME",
+    "volume", CC_JSON_TYPE_OBJECT, cc_json_helper_build_node (
+      "muted", CC_JSON_TYPE_BOOLEAN, muted,
+      NULL),
+    "requestId", CC_JSON_TYPE_INT, ++ctrl->request_id,
+    NULL);
+
+  g_debug ("CcCtrl: SET_VOLUME muted=%d", muted);
+
+  if (!cc_comm_send_request (&ctrl->comm,
+                             CC_DEFAULT_RECEIVER_ID,
+                             CC_MESSAGE_TYPE_RECEIVER,
+                             json))
+    g_debug ("CcCtrl: SET_VOLUME (mute) send failed (ignored, mirror kept alive)");
+}
+
+static gboolean
+cc_ctrl_volume_flush_cb (gpointer userdata)
+{
+  CcCtrl *ctrl = userdata;
+
+  if (!ctrl->pending_dirty)
+    {
+      /* A quiet window: the drag is over and the last value already went out. */
+      ctrl->volume_send_handle = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  ctrl->pending_dirty = FALSE;
+  cc_ctrl_send_set_volume (ctrl, ctrl->pending_level);
+
+  return G_SOURCE_CONTINUE;
+}
+
+gboolean
+cc_ctrl_set_volume (CcCtrl *ctrl, gdouble level, gboolean muted)
+{
+  gboolean mute_changed;
+  gdouble eps;
+
+  g_return_val_if_fail (ctrl != NULL, FALSE);
+
+  /* Refuse until the receiver has told us its own volume. A freshly created
+   * virtual sink node sits at unity, and forwarding THAT before we know the
+   * receiver's level would slam it to 100% at session start. The receiver wins
+   * at start; the desktop only ever wins on a later user gesture. */
+  if (!ctrl->vol.valid)
+    return FALSE;
+
+  /* controlType=fixed: the receiver ignores SET_VOLUME. Do not fight it — the
+  * caller leaves the gain to PipeWire, so the slider still does something. */
+  if (ctrl->vol.fixed)
+    return FALSE;
+
+  level = CLAMP (level, 0.0, 1.0);
+  if (ctrl->vol.step > 0.0)
+    level = CLAMP (round (level / ctrl->vol.step) * ctrl->vol.step, 0.0, 1.0);
+
+  eps = MAX (ctrl->vol.step / 2.0, 1e-3);
+  mute_changed = (muted != ctrl->vol.muted);
+
+  /* Already there — including when this IS the receiver's own value coming back
+   * around the loop. */
+  if (!mute_changed && ABS (level - ctrl->vol.level) < eps)
+    return TRUE;
+
+  /* Cache BEFORE sending: the receiver echoes a RECEIVER_STATUS back at us, and
+   * the compare in cc_ctrl_handle_volume is what kills it there instead of
+   * letting it loop round again. */
+  ctrl->vol.level = level;
+  ctrl->vol.muted = muted;
+
+  /* Mute is a discrete click, not a drag: send it straight away. */
+  if (mute_changed)
+    cc_ctrl_send_set_mute (ctrl, muted);
+
+  ctrl->pending_level = level;
+  ctrl->pending_muted = muted;
+
+  if (ctrl->volume_send_handle == 0)
+    {
+      ctrl->pending_dirty = FALSE;
+      cc_ctrl_send_set_volume (ctrl, level);
+      ctrl->volume_send_handle = g_timeout_add (CC_VOLUME_SEND_INTERVAL_MS,
+                                                cc_ctrl_volume_flush_cb,
+                                                ctrl);
+    }
+  else
+    ctrl->pending_dirty = TRUE;
+
+  return TRUE;
+}
+
+/* @level is the echo of a SET_VOLUME we sent lately. */
+static gboolean
+cc_ctrl_volume_is_echo (CcCtrl *ctrl, gdouble level, gdouble eps)
+{
+  if (g_get_monotonic_time () > ctrl->vol.sent_until_us)
+    return FALSE;
+
+  for (guint i = 0; i < MIN (ctrl->vol.n_sent, G_N_ELEMENTS (ctrl->vol.sent)); i++)
+    if (ABS (level - ctrl->vol.sent[i]) < eps)
+      return TRUE;
+  return FALSE;
+}
+
+/* Read $.status.volume out of a RECEIVER_STATUS. This MUST run before every
+ * early return in cc_ctrl_handle_receiver_status: the steady-state mirroring
+ * path returns early, and that is precisely when the user reaches for the
+ * remote. The receiver broadcasts an unsolicited RECEIVER_STATUS (requestId 0)
+ * on a remote-initiated change, so no polling is needed. */
+static void
+cc_ctrl_handle_volume (CcCtrl *ctrl, JsonParser *parser)
+{
+  g_autoptr(JsonReader) reader = NULL;
+  gboolean have_volume = FALSE;
+  gboolean was_valid;
+  gdouble level;
+  gboolean muted;
+  gdouble eps;
+  guint caps;
+
+  reader = json_reader_new (json_parser_get_root (parser));
+
+  level = ctrl->vol.level;
+  muted = ctrl->vol.muted;
+
+  if (json_reader_read_member (reader, "status"))
+    {
+      if (json_reader_read_member (reader, "volume"))
+        {
+          if (json_reader_read_member (reader, "level"))
+            {
+              level = json_reader_get_double_value (reader);
+              have_volume = TRUE;
+            }
+          json_reader_end_member (reader);
+
+          if (json_reader_read_member (reader, "muted"))
+            {
+              muted = json_reader_get_boolean_value (reader);
+              have_volume = TRUE;
+            }
+          json_reader_end_member (reader);
+
+          if (json_reader_read_member (reader, "controlType"))
+            ctrl->vol.fixed =
+              (g_strcmp0 (json_reader_get_string_value (reader), "fixed") == 0);
+          json_reader_end_member (reader);
+
+          if (json_reader_read_member (reader, "stepInterval"))
+            ctrl->vol.step = json_reader_get_double_value (reader);
+          json_reader_end_member (reader);
+        }
+      json_reader_end_member (reader);
+    }
+  json_reader_end_member (reader);
+
+  if (!have_volume)
+    return;
+
+  was_valid = ctrl->vol.valid;
+  level = CLAMP (level, 0.0, 1.0);
+
+  /* What the receiver turns out to support. Announce it whenever it changes —
+   * dropping to none hands the gain back to PipeWire. */
+  caps = ctrl->vol.fixed ?
+         0 :
+         (CC_VOLUME_CAP_SET | CC_VOLUME_CAP_MUTE |
+          CC_VOLUME_CAP_NOTIFY | CC_VOLUME_CAP_MUTE_NOTIFY);
+
+  ctrl->vol.valid = TRUE;
+
+  if (caps != ctrl->vol.caps)
+    {
+      ctrl->vol.caps = caps;
+      g_debug ("CcCtrl: receiver volume control: %s",
+               ctrl->vol.fixed ? "fixed (none)" : "set+mute+notify");
+      if (ctrl->closure->volume_caps_changed)
+        ctrl->closure->volume_caps_changed (ctrl->closure->userdata, caps);
+    }
+
+  /* Suppress the echo of our own SET_VOLUME, and redundant re-broadcasts. The
+   * receiver quantises, so exact equality will not hold on the round trip. */
+  eps = MAX (ctrl->vol.step / 2.0, 1e-3);
+  if (was_valid &&
+      (ABS (level - ctrl->vol.level) < eps || cc_ctrl_volume_is_echo (ctrl, level, eps)) &&
+      muted == ctrl->vol.muted)
+    return;
+
+  ctrl->vol.level = level;
+  ctrl->vol.muted = muted;
+
+  g_debug ("CcCtrl: receiver volume: level=%.3f muted=%d%s",
+           level, muted, was_valid ? " (remote)" : " (initial)");
+
+  /* A fixed volume is not ours to show: the gain stays with PipeWire. */
+  if (ctrl->vol.fixed)
+    return;
+
+  if (ctrl->closure->volume_changed)
+    ctrl->closure->volume_changed (ctrl->closure->userdata, level, muted);
 }
 
 static gboolean
@@ -515,6 +776,12 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
   g_autofree gchar *parsed_payload = NULL;
 
+  /* FIRST, before every early return below. The receiver reports its volume on
+   * every RECEIVER_STATUS, and it broadcasts one unsolicited whenever its remote
+   * changes the volume — but most of this function's early returns fire during
+   * steady-state mirroring, which is exactly when that happens. */
+  cc_ctrl_handle_volume (ctrl, parser);
+
   /* AUTO pre-flight in progress: the path is not decided yet and the only thing
    * we are waiting on is the GET_APP_AVAILABILITY reply. Ignore any receiver
    * status until the decision (and the resulting LAUNCH) has been made. */
@@ -819,6 +1086,25 @@ cc_ctrl_handle_received_msg (gpointer                    userdata,
     }
 }
 
+/* Forget what the receiver could do with its volume, and drop a coalesced send:
+ * with the channel gone we cannot set its volume any more, so the caller must
+ * take the gain back into PipeWire or the slider would go dead. */
+static void
+cc_ctrl_drop_volume (CcCtrl *ctrl)
+{
+  g_clear_handle_id (&ctrl->volume_send_handle, g_source_remove);
+  ctrl->pending_dirty = FALSE;
+  ctrl->vol.n_sent = 0;
+  ctrl->vol.sent_until_us = 0;
+  if (ctrl->vol.valid || ctrl->vol.caps != 0)
+    {
+      ctrl->vol.valid = FALSE;
+      ctrl->vol.caps = 0;
+      if (ctrl->closure->volume_caps_changed)
+        ctrl->closure->volume_caps_changed (ctrl->closure->userdata, 0);
+    }
+}
+
 static void
 cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
 {
@@ -846,6 +1132,8 @@ cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
   /* Stop the ping timer to prevent sending on a dead connection */
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
 
+  cc_ctrl_drop_volume (ctrl);
+
   /* Drop the AUTO pre-flight fallback timer if it is still pending */
   g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
 
@@ -872,6 +1160,7 @@ cc_ctrl_error_close_connection_cb (gpointer userdata, GError *error)
                  error ? error->message : "no error");
       g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
       ctrl->channel_lost = TRUE;
+      cc_ctrl_drop_volume (ctrl);
       g_clear_error (&error);
       return;
     }
@@ -1112,6 +1401,10 @@ cc_ctrl_finish (CcCtrl *ctrl)
   g_clear_handle_id (&ctrl->ping_timeout_handle, g_source_remove);
   g_clear_handle_id (&ctrl->availability_timeout_handle, g_source_remove);
   g_clear_handle_id (&ctrl->launch_timeout_handle, g_source_remove);
+
+  /* As in cc_ctrl_close_connection: with the channel gone a later desktop
+   * volume change must not try to reach the receiver. */
+  cc_ctrl_drop_volume (ctrl);
 
   /* On a clean teardown, gracefully close the app and the virtual connection
    * over the still-live connection. On the ERROR path the connection is already

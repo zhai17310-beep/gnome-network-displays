@@ -369,6 +369,57 @@ stop_after_channel_loss (void)
   g_assert_null (ctrl.comm.closure);
 }
 
+static guint volume_changes;
+static void
+volume_changed_cb (gpointer data, gdouble level, gboolean muted)
+{
+  volume_changes++;
+}
+static void
+feed_volume (CcCtrl *ctrl, const gchar *volume)
+{
+  Cast__Channel__CastMessage message = CAST__CHANNEL__CAST_MESSAGE__INIT;
+  g_autofree gchar *payload = g_strdup_printf ("{\"type\":\"RECEIVER_STATUS\",\"requestId\":0,"
+                                               "\"status\":{\"volume\":%s}}", volume);
+
+  message.source_id = "receiver-0";
+  message.destination_id = "sender-0";
+  message.namespace_ = "urn:x-cast:com.google.cast.receiver";
+  message.payload_type = CAST__CHANNEL__CAST_MESSAGE__PAYLOAD_TYPE__STRING;
+  message.payload_utf8 = payload;
+  cc_ctrl_handle_received_msg (ctrl, &message);
+}
+/* Mid-drag, the receiver echoes a level we sent before the latest one: not a
+ * remote change. A fixed volume is never reported. */
+static void
+volume_echo (void)
+{
+  CcCtrl ctrl = {0};
+  CcCtrlClosure closure = {0};
+
+  closure.userdata = &ctrl;
+  closure.volume_changed = volume_changed_cb;
+  ctrl.closure = &closure;
+  ctrl.state = CC_CTRL_STATE_AVAILABILITY_SENT; /* status handling stops after the volume */
+  volume_changes = 0;
+
+  feed_volume (&ctrl, "{\"level\":0.5,\"muted\":false,\"stepInterval\":0.01}");
+  g_assert_cmpuint (volume_changes, ==, 1);
+
+  g_assert_true (cc_ctrl_set_volume (&ctrl, 0.3, FALSE)); /* sent */
+  g_assert_true (cc_ctrl_set_volume (&ctrl, 0.4, FALSE)); /* coalesced */
+  feed_volume (&ctrl, "{\"level\":0.3,\"muted\":false,\"stepInterval\":0.01}");
+  g_assert_cmpuint (volume_changes, ==, 1);
+
+  feed_volume (&ctrl, "{\"level\":0.7,\"muted\":false,\"stepInterval\":0.01}");
+  g_assert_cmpuint (volume_changes, ==, 2);
+
+  feed_volume (&ctrl, "{\"level\":0.2,\"muted\":false,\"controlType\":\"fixed\"}");
+  g_assert_cmpuint (volume_changes, ==, 2);
+
+  g_clear_handle_id (&ctrl.volume_send_handle, g_source_remove);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -386,5 +437,6 @@ main (int argc, char **argv)
   g_test_add_func ("/cc-comm/read-budget", read_budget);
   g_test_add_func ("/cc-comm/replaced-watch", replaced_watch);
   g_test_add_func ("/cc-comm/stop-after-channel-loss", stop_after_channel_loss);
+  g_test_add_func ("/cc-ctrl/volume-echo", volume_echo);
   return g_test_run ();
 }
