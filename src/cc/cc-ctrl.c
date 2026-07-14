@@ -766,6 +766,43 @@ cc_ctrl_handle_get_app_availability (CcCtrl *ctrl, JsonReader *reader)
   }
 }
 
+/* Is the session we adopted still among the receiver's open apps?
+ *
+ * @app_status is the JsonPath match for $.status.applications, so it arrives
+ * wrapped: [ [ {app}, ... ] ]. Every app is checked, not just the first — the
+ * receiver may have opened something else alongside (or instead of) ours. */
+static gboolean
+cc_ctrl_session_is_open (CcCtrl *ctrl, JsonNode *app_status)
+{
+  g_autoptr(JsonReader) reader = json_reader_new (app_status);
+  gboolean found = FALSE;
+  gint n_apps;
+
+  if (!json_reader_read_element (reader, 0))
+    {
+      json_reader_end_element (reader);
+      return FALSE;
+    }
+
+  n_apps = json_reader_count_elements (reader);
+
+  for (gint i = 0; i < n_apps && !found; i++)
+    {
+      if (json_reader_read_element (reader, i))
+        {
+          if (json_reader_read_member (reader, "sessionId"))
+            found = (g_strcmp0 (json_reader_get_string_value (reader),
+                                ctrl->session_id) == 0);
+          json_reader_end_member (reader);
+        }
+      json_reader_end_element (reader);
+    }
+
+  json_reader_end_element (reader);
+
+  return found;
+}
+
 /* handler messages for received messages */
 /* reports all the open apps (the relevant stuff) */
 static void
@@ -799,12 +836,30 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
   parsed_payload = json_generator_to_data (generator, NULL);
 
+  /* The session we adopted is no longer listed: the receiver ended it — it
+   * stopped our app, or another app took the screen. Not every receiver sends a
+   * CLOSE when it does this, so the status is the only notice we get, and
+   * ignoring it left the mirror running against a receiver that had stopped
+   * listening. The channel is healthy, so this is a normal end of session rather
+   * than a failure. */
+  if (ctrl->state >= CC_CTRL_STATE_APP_OPEN &&
+      ctrl->session_id != NULL &&
+      !cc_ctrl_session_is_open (ctrl, app_status))
+    {
+      g_message ("CcCtrl: the receiver ended our session (%s); stopping the stream",
+                 ctrl->session_id);
+      cc_ctrl_close_connection (ctrl, NULL);
+      return;
+    }
+
   /* applications key not found = []
    * applications key found but empty = [[]]
    */
   if (g_str_equal (parsed_payload, "[]") || g_str_equal (parsed_payload, "[[]]"))
     {
       g_debug ("CcCtrl: No apps open");
+      /* Our app was never open (the check above covers the case where it was), so
+       * this is a launch still in flight. */
       if (ctrl->state >= CC_CTRL_STATE_LAUNCH_SENT)
         return;
 
@@ -963,7 +1018,17 @@ cc_ctrl_handle_close (CcCtrl *ctrl, Cast__Channel__CastMessage *message)
       return;
     }
 
-  /* the app closed */
+  /* Our app closed after we adopted its session: the receiver ended it, like a
+   * RECEIVER_STATUS no longer listing the session. Relaunching would leave a
+   * fresh app on the TV that nothing connects to. */
+  if (ctrl->state >= CC_CTRL_STATE_APP_OPEN)
+    {
+      g_message ("CcCtrl: the receiver closed our app; stopping the stream");
+      cc_ctrl_close_connection (ctrl, NULL);
+      return;
+    }
+
+  /* the app closed before it opened for us */
   g_debug ("CcCtrl: App sent a close message, launching again");
   cc_ctrl_send_launch_app (ctrl, (gchar *) cc_ctrl_target_app_id (ctrl));
 }
