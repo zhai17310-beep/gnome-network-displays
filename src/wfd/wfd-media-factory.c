@@ -226,6 +226,23 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
       success &= gst_bin_add (bin, encoder);
 
       gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
+      /* Bound the encoder's reported latency already at construction time.
+       * wfd_configure_media_element () sets these again later, but the
+       * pipeline's latency can be negotiated before it runs, and x264enc's
+       * defaults (40-frame rc-lookahead plus frame threads) report a minimum
+       * latency of over 2 s. That exceeds the mpegtsmux queues' bound and
+       * makes the aggregator fail latency negotiation (min > max), producing
+       * clock errors during streaming. */
+      g_object_set (encoder,
+                    "tune", 0x4, /* zero latency */
+                    "speed-preset", 1, /* ultrafast */
+                    "rc-lookahead", 0,
+                    "sync-lookahead", 0,
+                    "b-adapt", FALSE,
+                    "bframes", (guint) 0,
+                    "sliced-threads", FALSE,
+                    "threads", 1,
+                    NULL);
       break;
 
     case ELEMENT_VAH264:
@@ -346,9 +363,13 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
   queue_mpegmux_video = gst_element_factory_make ("queue", "wfd-mpegmux-video-queue");
   success &= gst_bin_add (bin, queue_mpegmux_video);
+  /* Generous max-size-time: a queue's time bound caps the pipeline's maximum
+   * latency, and if a transient encoder latency spike pushes the minimum
+   * above it the mpegtsmux aggregator fails latency negotiation (min > max).
+   * The queue only fills as needed, so the headroom adds no delay. */
   g_object_set (queue_mpegmux_video,
                 "max-size-buffers", (guint) 1000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", (guint64) 3000 * GST_MSECOND,
                 NULL);
 
   success &= gst_element_link_many (source,
@@ -429,9 +450,10 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   success &= gst_bin_add (audio_pipeline, audioencoder);
 
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
+  /* max-size-time bounds the maximum latency; see the video mpegmux queue. */
   g_object_set (queue_mpegmux_audio,
                 "max-size-buffers", (guint) 100000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", (guint64) 3000 * GST_MSECOND,
                 "leaky", 0,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
@@ -538,14 +560,31 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
 static GstElement *
 wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *media)
 {
+  WfdMediaFactory *self = WFD_MEDIA_FACTORY (factory);
+  GstClockTime latency;
   GstElement *pipeline;
 
   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
 
-  /* We need a high latency for the openh264 encoder at least when the
-   * usage-type is set to "screen". After e.g. scene changes the latency will
-   * be very high for short periods of time, and this prevents further issues. */
-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 500 * GST_MSECOND);
+  /* The RTSP server's RTP udpsink runs with sync=TRUE, so the configured
+   * latency directly paces the outgoing packets and becomes glass-to-glass
+   * delay: keep it as low as the selected encoder allows. The hardware and
+   * x264 (zerolatency, bounded at construction time in
+   * wfd_media_factory_create_video_element) paths stay well under 250 ms.
+   * openh264 needs more headroom: after e.g. scene changes its latency
+   * spikes for short periods without being reported in its minimum, and a
+   * budget below that causes further issues downstream. */
+  switch (wfd_media_factory_profiles[self->factory_profile].video_encoder)
+    {
+    case ELEMENT_OPENH264:
+      latency = 500 * GST_MSECOND;
+      break;
+
+    default:
+      latency = 250 * GST_MSECOND;
+      break;
+    }
+  gst_pipeline_set_latency (GST_PIPELINE (pipeline), latency);
 
   return pipeline;
 }
@@ -676,14 +715,16 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
           gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
         }
 
+      /* Note: x264enc's pass=4 is "quant" (constant quantizer), despite the
+       * old comment here claiming constant bitrate; it silently disabled the
+       * "bitrate" property below. The default pass=0 is the actual CBR mode. */
       g_object_set (encoder,
                     "qos", TRUE,
-                    "pass", 4, /* constant bit rate encoding */
+                    "pass", 0, /* constant bit rate encoding */
                     "tune", 0x4, /* zero latency */
                     "speed-preset", 1, /* ultrafast */
-                    "rc-lookahead", 1,
                     "threads", 1,
-                    "vbv-buf-capacity", 50,
+                    "vbv-buf-capacity", 250, /* sized to the pipeline's low-latency budget */
                     "dct8x8", FALSE,
                     "ref", 1,
                     "cabac", FALSE,
