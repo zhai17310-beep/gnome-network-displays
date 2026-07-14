@@ -53,9 +53,12 @@ struct _ApSession
   GSource             *timing_source;
   guint16              timing_port;
 
-  GSocketConnection   *event_conn; /* event channel (idle, but must be opened) */
-  GCancellable        *event_cancellable; /* the event channel's connect */
+  GSocketConnection   *event_conn; /* event channel: receiver pushes events to us */
+  GCancellable        *event_cancellable; /* the event channel's connect and reads */
   GMainContext        *context; /* where its sources live, and where it is torn down */
+  ApCipher            *event_cipher; /* Events-* ChaCha20-Poly1305 (receiver->sender read) */
+  GByteArray          *event_cipher_in; /* ciphertext accumulator across reads */
+  GString             *event_plain; /* decrypted-but-unparsed tail (partial RTSP messages) */
   guint                feedback_id; /* /feedback keepalive timeout */
   guint                info_timeout_id; /* fallback: pair even if GET /info never replies */
 
@@ -82,8 +85,11 @@ struct _ApSession
   gboolean                volume_pending; /* set before RECORD; flushed on STREAMING */
   gboolean                volume_caps_known;
   gboolean                volume_supported;
+  gboolean                volume_notify_seen; /* the receiver has pushed a volume over events */
   ApSessionVolumeCapsFunc volume_caps_cb;
   gpointer                volume_caps_ud;
+  ApSessionVolumeFunc     volume_cb; /* receiver->sender: its volume changed */
+  gpointer                volume_ud;
 
   gboolean                stopping;
 };
@@ -531,6 +537,8 @@ on_get_volume_reply (gpointer user_data, int status,
 
   if (self->volume_caps_cb)
     self->volume_caps_cb (self->volume_caps_ud, TRUE);
+  if (self->volume_cb)
+    self->volume_cb (self->volume_ud, self->volume_level, self->volume_muted);
 }
 
 static void
@@ -609,6 +617,25 @@ ap_session_set_volume_caps_cb (ApSession              *self,
 
   self->volume_caps_cb = caps;
   self->volume_caps_ud = user_data;
+}
+
+void
+ap_session_set_volume_cb (ApSession          *self,
+                          ApSessionVolumeFunc cb,
+                          gpointer            user_data)
+{
+  g_return_if_fail (self != NULL);
+
+  self->volume_cb = cb;
+  self->volume_ud = user_data;
+}
+
+gboolean
+ap_session_receiver_pushes_volume (ApSession *self)
+{
+  g_return_val_if_fail (self != NULL, FALSE);
+
+  return self->volume_notify_seen;
 }
 
 /* ---- stream SETUP + RECORD ---- */
@@ -794,6 +821,156 @@ do_stream_setup (ApSession *self)
 }
 
 /* ---- session SETUP ---- */
+
+/* The receiver reports its own volume as an RTSP-style `volume: <dB>` parameter,
+ * the same scale the sender sets (-30 quietest, 0 loudest, <= -144 muted). This
+ * is the receiver->sender direction of that same parameter — the plausible way a
+ * remote-initiated volume change reaches us. If the receiver turns out to phrase
+ * it differently, the full event dump below shows exactly how, and this is where
+ * to adjust. @body is one decrypted event message. Returns TRUE if it carried a
+ * volume. */
+static gboolean
+event_extract_volume (ApSession *self, const gchar *body, gsize len)
+{
+  gdouble db, level;
+  gboolean muted;
+
+  if (!parse_volume_param (body, len, &db))
+    return FALSE;
+
+  /* Inverse of do_send_volume: level = (dB + 30) / 30, and a very negative dB is
+   * the mute sentinel rather than a real level. */
+  muted = (db <= -144.0);
+  level = muted ? self->volume_level : CLAMP ((db + 30.0) / 30.0, 0.0, 1.0);
+
+  if (!self->volume_notify_seen)
+    {
+      self->volume_notify_seen = TRUE;
+      g_debug ("ApSession: receiver reports its own volume over the event channel");
+    }
+
+  g_debug ("ApSession: receiver volume event: %.1f dB -> level=%.3f muted=%d",
+           db, level, muted);
+
+  self->volume_level = level;
+  self->volume_muted = muted;
+
+  /* The sink turns this into the notify capability + moves GNOME's slider. */
+  if (self->volume_cb)
+    self->volume_cb (self->volume_ud, level, muted);
+
+  return TRUE;
+}
+
+/* Log one decrypted event and pull anything useful out of it. The event channel
+ * carries RTSP-framed messages (updateInfo, remote commands, and — the point of
+ * decrypting it — possibly the receiver's own volume). Printable-ise for the log
+ * so a binary plist body does not corrupt the journal. */
+static void
+process_event_message (ApSession *self, const gchar *msg, gsize len)
+{
+  g_autofree gchar *printable = g_strndup (msg, MIN (len, 400));
+
+  for (gsize i = 0; i < strlen (printable); i++)
+    if (!g_ascii_isprint (printable[i]) && printable[i] != '\n' && printable[i] != '\r')
+      printable[i] = '.';
+
+  g_debug ("ApSession: event (%zu bytes decrypted):\n%s%s",
+           len, printable, len > 400 ? "\n…" : "");
+
+  event_extract_volume (self, msg, len);
+}
+
+/* Plaintext of one event message we are willing to wait for. */
+#define AP_EVENT_MAX_MESSAGE (64 * 1024)
+
+/* The event channel speaks the same ChaCha20-Poly1305 block framing as the
+ * control channel; feed accumulated ciphertext through the Events-read cipher,
+ * then split the plaintext into whole RTSP messages on the blank-line boundary.
+ * FALSE once the channel is beyond use: undecryptable, or a message without end.
+ */
+static gboolean
+event_feed (ApSession *self, const guint8 *raw, gsize n)
+{
+  uint8_t *plain = NULL;
+  gsize plain_len = 0;
+  gssize consumed;
+  char *sep;
+
+  if (!self->event_cipher)
+    return TRUE;
+
+  g_byte_array_append (self->event_cipher_in, raw, n);
+  consumed = ap_cipher_decrypt (self->event_cipher,
+                                self->event_cipher_in->data,
+                                self->event_cipher_in->len,
+                                &plain, &plain_len);
+  if (consumed < 0)
+    {
+      /* Wrong keys/framing, or the channel is not encrypted at all. Show a
+       * sample of the raw bytes so the two are distinguishable when tested: a
+       * plaintext "RTSP/1.0"/"POST" line means the framing assumption is wrong,
+       * random bytes mean the keys/nonce are. */
+      g_autofree gchar *sample = g_strndup ((const gchar *) self->event_cipher_in->data,
+                                            MIN (self->event_cipher_in->len, 64));
+
+      for (gsize i = 0; i < strlen (sample); i++)
+        if (!g_ascii_isprint (sample[i]))
+          sample[i] = '.';
+      g_debug ("ApSession: event channel decrypt failed; raw head: %s", sample);
+      return FALSE;
+    }
+  if (plain && plain_len)
+    g_string_append_len (self->event_plain, (const gchar *) plain, plain_len);
+  free (plain);
+  if (consumed > 0)
+    g_byte_array_remove_range (self->event_cipher_in, 0, consumed);
+
+  /* Dispatch each complete RTSP message (terminated by a blank line). A body
+   * after the headers is included with its message; a receiver that sends a
+   * Content-Length body split across the boundary is rare and still logged (the
+   * next blank line flushes it), which is enough to reveal the wire format. */
+  while ((sep = g_strstr_len (self->event_plain->str, self->event_plain->len, "\r\n\r\n")))
+    {
+      gsize msg_len = (sep - self->event_plain->str) + 4;
+
+      process_event_message (self, self->event_plain->str, msg_len);
+      g_string_erase (self->event_plain, 0, msg_len);
+    }
+  return self->event_plain->len <= AP_EVENT_MAX_MESSAGE;
+}
+
+typedef struct
+{
+  ApSession *self;   /* holds a session ref across the async read */
+  guint8     buf[2048];
+} EventRead;
+
+static void
+event_read_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  EventRead *er = user_data;
+  ApSession *self = er->self;
+  gssize n = g_input_stream_read_finish (G_INPUT_STREAM (source), res, NULL);
+
+  if (n > 0 && !self->stopping && self->event_conn)
+    {
+      if (event_feed (self, er->buf, (gsize) n))
+        {
+          g_input_stream_read_async (G_INPUT_STREAM (source), er->buf, sizeof (er->buf),
+                                     G_PRIORITY_DEFAULT, self->event_cancellable, event_read_cb, er);
+          return;
+        }
+
+      /* Only the receiver's volume reports go with it. */
+      g_debug ("ApSession: closing the unusable event channel");
+      g_io_stream_close (G_IO_STREAM (self->event_conn), NULL, NULL);
+      g_clear_object (&self->event_conn);
+    }
+
+  session_unref (self);
+  g_free (er);
+}
 static void
 event_connected_cb (GObject *source, GAsyncResult *res, gpointer user_data)
 {
@@ -806,7 +983,7 @@ event_connected_cb (GObject *source, GAsyncResult *res, gpointer user_data)
     g_debug ("ApSession: event channel connect failed: %s", e ? e->message : "?");
   g_clear_error (&e);
 
-  /* Connected after the session stopped: nothing may use it any more. */
+  /* Connected after the session stopped: nothing may read from it any more. */
   if (conn && self->stopping)
     {
       g_io_stream_close (G_IO_STREAM (conn), NULL, NULL);
@@ -814,6 +991,29 @@ event_connected_cb (GObject *source, GAsyncResult *res, gpointer user_data)
     }
   self->event_conn = conn;
 
+  if (self->event_conn)
+    {
+      EventRead *er = g_new0 (EventRead, 1);
+
+      /* Same ecdh ikm as the control channel, Events-* labels, its own nonce
+       * sequence (a fresh cipher counts from 0). Built here because the event
+       * channel opens only after pair-verify has populated the secret. */
+      if (!self->event_cipher && self->shared_secret_len)
+        {
+          self->event_cipher = ap_cipher_new (self->shared_secret,
+                                              self->shared_secret_len,
+                                              AP_EVENTS_SALT, AP_EVENTS_ENC_INFO,
+                                              AP_EVENTS_SALT, AP_EVENTS_DEC_INFO);
+          self->event_cipher_in = g_byte_array_new ();
+          self->event_plain = g_string_new (NULL);
+        }
+
+      er->self = self;
+      g_atomic_ref_count_inc (&self->refcount);   /* released when the read loop ends */
+      g_input_stream_read_async (g_io_stream_get_input_stream (G_IO_STREAM (self->event_conn)),
+                                 er->buf, sizeof (er->buf),
+                                 G_PRIORITY_DEFAULT, self->event_cancellable, event_read_cb, er);
+    }
   session_unref (self);
   g_object_unref (source);
 }
@@ -1202,6 +1402,11 @@ session_teardown (ApSession *self)
   g_clear_object (&self->event_conn);
   g_clear_object (&self->event_cancellable);
   g_clear_pointer (&self->context, g_main_context_unref);
+  g_clear_pointer (&self->event_cipher, ap_cipher_free);
+  g_clear_pointer (&self->event_cipher_in, g_byte_array_unref);
+  if (self->event_plain)
+    g_string_free (self->event_plain, TRUE);
+  self->event_plain = NULL;
 
   explicit_bzero (self->shared_secret, sizeof (self->shared_secret));
   explicit_bzero (&self->identity, sizeof (self->identity));
@@ -1245,9 +1450,10 @@ ap_session_free (ApSession *self)
   if (!self)
     return;
 
-  /* Stop the session now: nothing calls back into the creator any more. The
-   * RTSP client, pairing and transports go with the last reference (a queued
-   * frame job), as this may run inside one of their own callbacks. */
+  /* Stop the session now: nothing calls back into the creator any more, and the
+   * event channel's read loop ends. The RTSP client, pairing and transports go
+   * with the last reference (a queued frame job), as this may run inside one of
+   * their own callbacks. */
   self->stopping = TRUE;
   self->ready_cb = NULL;
   self->error_cb = NULL;
@@ -1256,6 +1462,7 @@ ap_session_free (ApSession *self)
   self->keyframe_cb = NULL;
   self->display_cb = NULL;
   self->volume_caps_cb = NULL;
+  self->volume_cb = NULL;
 
   if (self->feedback_id)
     {

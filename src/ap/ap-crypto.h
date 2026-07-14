@@ -19,6 +19,13 @@
 #define AP_CONTROL_ENC_INFO "Control-Write-Encryption-Key"
 #define AP_CONTROL_DEC_INFO "Control-Read-Encryption-Key"
 
+/* The event channel (receiver's eventPort): same ChaCha20-Poly1305 framing as
+ * the control channel, same pair-verify ecdh ikm, different labels. The receiver
+ * pushes events to us over it (read = receiver->sender). */
+#define AP_EVENTS_SALT "Events-Salt"
+#define AP_EVENTS_ENC_INFO "Events-Write-Encryption-Key"
+#define AP_EVENTS_DEC_INFO "Events-Read-Encryption-Key"
+
 #define AP_NONCE_LENGTH 12
 #define AP_AUTHTAG_LENGTH 16
 #define AP_ENCRYPTED_BLOCK_LENGTH_MAX 1024

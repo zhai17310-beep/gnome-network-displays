@@ -58,9 +58,10 @@ struct _NdApSink
   guint   display_height;
   gdouble display_fps;
 
-  /* Raised once the receiver reports its volume or accepts a volume
-   * SET_PARAMETER; until then the gain stays with PipeWire, so the slider still
-   * works. */
+  /* SET|MUTE raised once the receiver reports its volume or accepts a volume
+   * SET_PARAMETER; NOTIFY|MUTE_NOTIFY added if it pushes its own volume over the
+   * (decrypted) event channel. Until either, the gain stays with PipeWire and the
+   * slider still works. */
   NdSinkVolumeCaps volume_caps;
 
   /* Verify -> pair-setup fallback state. When a reconnect with a stored identity
@@ -113,6 +114,9 @@ static void nd_ap_sink_sink_stop_stream_int (NdApSink *self);
 
 static void ap_session_volume_caps_cb (gpointer user_data,
                                        gboolean supported);
+static void ap_session_volume_cb (gpointer user_data,
+                                  gdouble  level,
+                                  gboolean muted);
 static gboolean nd_ap_sink_set_volume (NdSink  *sink,
                                        gdouble  level,
                                        gboolean muted);
@@ -967,6 +971,7 @@ ap_pairing_retry_cb (gpointer user_data)
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
   ap_session_set_display_cb (self->session, ap_session_display_cb, self);
   ap_session_set_volume_caps_cb (self->session, ap_session_volume_caps_cb, self);
+  ap_session_set_volume_cb (self->session, ap_session_volume_cb, self);
   apply_resolution (self);
 
   ap_session_start (self->session);
@@ -1032,6 +1037,7 @@ nd_ap_sink_sink_start_stream (NdSink *sink)
   ap_session_set_keyframe_cb (self->session, ap_session_keyframe_cb, self);
   ap_session_set_display_cb (self->session, ap_session_display_cb, self);
   ap_session_set_volume_caps_cb (self->session, ap_session_volume_caps_cb, self);
+  ap_session_set_volume_cb (self->session, ap_session_volume_cb, self);
   apply_resolution (self);
 
   self->used_stored_identity = FALSE;
@@ -1058,19 +1064,39 @@ error:
 
 /* ---- volume ---- */
 
+/* The SET_PARAMETER probe answered: (un)set the send/mute bits, but keep any
+ * notify bits the event channel already established. */
 static void
 ap_session_volume_caps_cb (gpointer user_data, gboolean supported)
 {
   NdApSink *self = ND_AP_SINK (user_data);
+  NdSinkVolumeCaps notify = self->volume_caps &
+                            (ND_SINK_VOLUME_NOTIFY | ND_SINK_VOLUME_MUTE_NOTIFY);
 
-  /* AirPlay protocol tells us nothing about volume until we try it, and it has no way to
-   * tell us the receiver's own volume changed — so SET|MUTE only, never NOTIFY. */
-  self->volume_caps = supported ?
-                      (ND_SINK_VOLUME_SET | ND_SINK_VOLUME_MUTE) :
-                      ND_SINK_VOLUME_NONE;
+  self->volume_caps = notify |
+                      (supported ? (ND_SINK_VOLUME_SET | ND_SINK_VOLUME_MUTE) : 0);
 
   g_debug ("NdApSink: volume caps now 0x%x", self->volume_caps);
   g_signal_emit_by_name (self, "volume-caps-changed", (guint) self->volume_caps);
+}
+
+/* The receiver reported its own volume: the probe reply at the start, or a push
+ * off the decrypted event channel. Only a push proves the notify capability;
+ * every report moves GNOME's slider. */
+static void
+ap_session_volume_cb (gpointer user_data, gdouble level, gboolean muted)
+{
+  NdApSink *self = ND_AP_SINK (user_data);
+
+  if (!(self->volume_caps & ND_SINK_VOLUME_NOTIFY) && self->session &&
+      ap_session_receiver_pushes_volume (self->session))
+    {
+      self->volume_caps |= ND_SINK_VOLUME_NOTIFY | ND_SINK_VOLUME_MUTE_NOTIFY;
+      g_debug ("NdApSink: volume caps now 0x%x (receiver notifies)", self->volume_caps);
+      g_signal_emit_by_name (self, "volume-caps-changed", (guint) self->volume_caps);
+    }
+
+  g_signal_emit_by_name (self, "volume-changed", level, muted);
 }
 
 static gboolean

@@ -102,6 +102,21 @@ void ap_session_set_volume_caps_cb (ApSession              *self,
                                     ApSessionVolumeCapsFunc caps,
                                     gpointer                user_data);
 
+/* The receiver's own volume: its reply to the start-of-session probe, and every
+ * change it pushes over the decrypted event channel (e.g. from its remote).
+ * @level is the slider fraction 0..1. */
+typedef void (*ApSessionVolumeFunc) (gpointer user_data,
+                                     gdouble  level,
+                                     gboolean muted);
+
+void ap_session_set_volume_cb (ApSession          *self,
+                               ApSessionVolumeFunc cb,
+                               gpointer            user_data);
+
+/* TRUE once the receiver has pushed its volume over the event channel: the
+ * notify half of AirPlay protocol volume. The probe reply does not count. */
+gboolean ap_session_receiver_pushes_volume (ApSession *self);
+
 /* Set the receiver's volume. @level is the slider fraction 0..1. Held until the
  * session is streaming (RTSP SET_PARAMETER is only meaningful after RECORD) and
  * flushed once on entering it, so a slider moved while connecting is not lost. */
