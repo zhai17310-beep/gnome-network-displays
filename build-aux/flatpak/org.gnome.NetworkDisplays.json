@@ -24,6 +24,7 @@
         "files/libprotobuf-c/libprotobuf-c.json",
         "files/NetworkManager/NetworkManager.json",
         "files/libportal/libportal.json",
+        "files/libplist/libplist.json",
         {
             "name": "gnome-network-displays",
             "buildsystem": "meson",
