@@ -26,9 +26,13 @@ build-native:
   before_script:
     - dnf -y install git meson ninja-build
     - dnf -y builddep gnome-network-displays
-    # Native PipeWire virtual audio sink (replaces the PulseAudio null-sink path);
-    # not yet in the distro spec's build deps, so install it explicitly.
-    - dnf -y install pipewire-devel
+    # Build deps not yet in the distro spec, so install them explicitly:
+    #  - pipewire-devel: native PipeWire virtual audio sink (replaces the old
+    #    PulseAudio null-sink path)
+    #  - the AirPlay/Cast crypto + property-list stack (nettle, hogweed, GMP,
+    #    libplist) and libsecret (keyring-backed AirPlay pairing identity),
+    #    requested by pkg-config name so dnf resolves the -devel package
+    - dnf -y install pipewire-devel gmp-devel "pkgconfig(nettle)" "pkgconfig(hogweed)" "pkgconfig(libplist-2.0)" "pkgconfig(libsecret-1)"
   script:
     - meson setup "${MESON_BUILD_DIR}"
     # Fails if POTFILES.in lists a file that no longer exists.
