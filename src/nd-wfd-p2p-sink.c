@@ -621,8 +621,10 @@ firewall_ready (GObject      *source_object,
 
   options = g_variant_builder_end (builder);
 
-  /* Static WFD IEs describing a source with the RTSP server on port 7236. */
-  wfd_ies = g_bytes_new_static ("\x00\x00\x06\x00\x90\x1c\x44\x00\xc8", 9);
+  /* Static WFD IEs describing a source with the RTSP server on port 7236:
+   * device-info 0x0010 (WFD source, session available, P2P preferred; TDLS
+   * preferred confuses some sinks), max throughput 50 Mbit/s. */
+  wfd_ies = g_bytes_new_static ("\x00\x00\x06\x00\x10\x1c\x44\x00\x32", 9);
 
   connection = nm_simple_connection_new ();
 
