@@ -61,6 +61,7 @@ struct _NdStream
   gchar                 *uuid;         /* shortid, e.g. "3a2f5b9c" */
   gchar                 *object_path;  /* /org/gnome/NetworkDisplays/stream_<shortid> */
   guint                  state;        /* NdSinkState as unsigned int */
+  gboolean               had_error;    /* sink hit ERROR; exit non-zero so the unit fails */
 };
 
 enum {
@@ -663,6 +664,21 @@ sink_notify_state_cb (NdStream   *self,
 
     case ND_SINK_STATE_ERROR:
       g_warning ("NdStream: Sink error");
+      self->had_error = TRUE;
+
+      /* We are about to quit, and the codegen skeleton only emits
+       * PropertiesChanged from an idle that will never run (cleanup unexports
+       * the skeleton first). Flush the ERROR state onto the bus NOW, or the
+       * daemon never learns the stream failed and the user gets no error. */
+      if (self->stream_proxy)
+        {
+          GDBusConnection *conn =
+            g_dbus_interface_skeleton_get_connection (G_DBUS_INTERFACE_SKELETON (self->stream_proxy));
+
+          g_dbus_interface_skeleton_flush (G_DBUS_INTERFACE_SKELETON (self->stream_proxy));
+          if (conn)
+            g_dbus_connection_flush_sync (conn, NULL, NULL);
+        }
     /* fallthrough */
 
     case ND_SINK_STATE_DISCONNECTED:
@@ -1064,6 +1080,14 @@ nd_stream_register_unix_signals (NdStream *self)
   self->sigint_source = g_unix_signal_source_new (SIGINT);
   g_source_set_callback (self->sigint_source, on_sigint, self, NULL);
   g_source_attach (self->sigint_source, NULL);
+}
+
+gboolean
+nd_stream_had_error (NdStream *self)
+{
+  g_return_val_if_fail (ND_IS_STREAM (self), FALSE);
+
+  return self->had_error;
 }
 
 NdStream *

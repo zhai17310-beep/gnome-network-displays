@@ -50,6 +50,12 @@ struct _NdLiveSink
   /* TRUE while the stream is holding for an on-screen pairing code. Mirrored
    * from the stream proxy so a client that connects mid-pairing can re-prompt. */
   gboolean awaiting_pin;
+
+  /* Pending deferred 'closed' emission after an ERROR death. The Displays
+   * table is a coalescing D-Bus property: publishing ERROR and removing the
+   * sink in the same dispatch would emit only the final (removed) value, so
+   * the error state must stay visible for a moment before the removal. */
+  guint closed_timeout_id;
 };
 
 enum {
@@ -186,6 +192,9 @@ nd_live_sink_finalize (GObject *object)
 {
   NdLiveSink *self = ND_LIVE_SINK (object);
 
+  /* Cannot normally be pending here (the timeout holds a ref), but be safe. */
+  g_clear_handle_id (&self->closed_timeout_id, g_source_remove);
+
   if (self->unit_proxy)
     {
       g_signal_handlers_disconnect_by_data (self->unit_proxy, self);
@@ -310,6 +319,30 @@ start_unit_context_free (StartUnitContext *ctx)
   g_free (ctx);
 }
 
+/* The ERROR state has been visible in the Displays table for a moment; now
+ * emit 'closed' so the provider removes the sink. The timeout owns a ref on
+ * @user_data (released by its GDestroyNotify). */
+static gboolean
+emit_closed_after_error_cb (gpointer user_data)
+{
+  NdLiveSink *self = ND_LIVE_SINK (user_data);
+
+  self->closed_timeout_id = 0;
+  g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+  return G_SOURCE_REMOVE;
+}
+
+void
+nd_live_sink_force_close (NdLiveSink *self)
+{
+  g_return_if_fail (ND_IS_LIVE_SINK (self));
+
+  /* Removing the pending source drops its ref via the GDestroyNotify; the
+   * caller (the provider) still holds one. */
+  g_clear_handle_id (&self->closed_timeout_id, g_source_remove);
+  g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+}
+
 static void
 on_unit_properties_changed (GDBusProxy *proxy,
                             GVariant   *changed,
@@ -328,6 +361,37 @@ on_unit_properties_changed (GDBusProxy *proxy,
   if (g_strcmp0 (active_state, "inactive") == 0 ||
       g_strcmp0 (active_state, "failed") == 0)
     {
+      gboolean errored;
+
+      if (self->closed_timeout_id)
+        return; /* error death already being surfaced */
+
+      /* A stream that hit a sink error exits non-zero (unit "failed") and
+       * flushes State=ERROR before quitting; either signal means this was a
+       * failure, not a user-initiated stop or portal cancel. */
+      errored = g_strcmp0 (active_state, "failed") == 0 ||
+                (self->stream_proxy &&
+                 (nd_dbus_stream_get_state (self->stream_proxy) & ND_SINK_STATE_ERROR));
+
+      if (errored)
+        {
+          g_debug ("NdLiveSink: Unit %s died with an error; surfacing it before removal",
+                   self->unit_name);
+
+          self->state = ND_SINK_STATE_ERROR;
+          g_object_notify (G_OBJECT (self), "state");
+
+          /* Let the manager publish the ERROR state (its own idle flush) and
+           * give the client a moment to show it before the sink disappears.
+           * The timeout holds a reference; 'closed' triggers removal. */
+          self->closed_timeout_id =
+            g_timeout_add_seconds_full (G_PRIORITY_DEFAULT, 3,
+                                        emit_closed_after_error_cb,
+                                        g_object_ref (self),
+                                        g_object_unref);
+          return;
+        }
+
       g_debug ("NdLiveSink: Unit %s is dead, emitting 'closed' signal", self->unit_name);
 
       self->state = ND_SINK_STATE_DISCONNECTED;

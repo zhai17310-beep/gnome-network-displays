@@ -40,4 +40,11 @@ const gchar * nd_live_sink_get_stream_path (NdLiveSink *self);
 void nd_live_sink_provide_pin (NdLiveSink  *self,
                                const gchar *pin);
 
+/* Emit 'closed' NOW, cancelling any deferred emission (the grace period that
+ * keeps an errored sink visible). Used when something needs the sink gone
+ * immediately — e.g. a StartStream retry for the same display during the
+ * grace period. Safe to call at most once; the sink is removed by the
+ * provider's 'closed' handler. */
+void nd_live_sink_force_close (NdLiveSink *self);
+
 G_END_DECLS

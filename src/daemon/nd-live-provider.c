@@ -514,10 +514,26 @@ nd_live_provider_add_sink (NdLiveProvider *self,
 
   for (guint i = 0; i < self->sinks->len; i++)
     {
+      NdLiveSink *existing = g_ptr_array_index (self->sinks, i);
+
       g_autofree gchar *existing_uuid = NULL;
-      g_object_get (g_ptr_array_index (self->sinks, i), "uuid", &existing_uuid, NULL);
+      g_object_get (existing, "uuid", &existing_uuid, NULL);
       if (g_strcmp0 (existing_uuid, uuid) == 0)
         {
+          NdSinkState state = ND_SINK_STATE_DISCONNECTED;
+
+          /* A failed sink lingers for a moment so its ERROR stays visible.
+           * A StartStream retry inside that window must not be swallowed by
+           * this dedup: close the failed sink now (removing it synchronously
+           * via our 'closed' handler) and accept the replacement. */
+          g_object_get (existing, "state", &state, NULL);
+          if (state & ND_SINK_STATE_ERROR)
+            {
+              g_debug ("NdLiveProvider: replacing errored sink %s with a retry", uuid);
+              nd_live_sink_force_close (existing);
+              break;
+            }
+
           g_debug ("NdLiveProvider: sink %s already exists, not adding", uuid);
           return FALSE;
         }

@@ -84,5 +84,12 @@ main (int   argc,
                     NULL);
 
   ret = g_application_run (G_APPLICATION (stream), argc, argv);
+
+  /* A sink error must fail the systemd unit: the daemon watches ActiveState
+   * and "failed" is the one error signal that survives even if the D-Bus
+   * state flush lost a race (or the process crashed outright). */
+  if (ret == 0 && nd_stream_had_error (stream))
+    ret = 1;
+
   return ret;
 }

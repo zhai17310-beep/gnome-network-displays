@@ -221,6 +221,12 @@ build_properties (const gchar *uuid,
                          "Environment",
                          environment);
 
+  /* A stream that failed exits non-zero; do not keep its unit around. */
+  g_variant_builder_add (&properties_builder,
+                         "(sv)",
+                         "CollectMode",
+                         g_variant_new_string ("inactive-or-failed"));
+
 
   properties = g_variant_builder_end (&properties_builder);
 
