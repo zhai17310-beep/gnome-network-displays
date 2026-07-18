@@ -611,7 +611,7 @@ wfd_video_codec_get_descriptor_for_resolution (WfdVideoCodec *self, const WfdRes
                           /* static: native, resolution and preferred display mode */
                           self->profile, self->level,
                           cae_sup, vesa_sup, hh_sup,
-                          self->latency, self->min_slice_size,
+                          self->latency, (guint16) 0,
                           slice_enc_params, frame_rate_ctrl_sup
                           /* static: maximum width and height */
                          );
