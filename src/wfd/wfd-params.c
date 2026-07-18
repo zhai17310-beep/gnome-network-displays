@@ -232,15 +232,12 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
 
           if (self->secondary_rtp_port == 0)
             {
-              g_warning ("WfdParams: Missing RTCP port (secondary_rtp_port=0, primary_rtp_port=%u). "
-                         "Auto-correcting to primary_rtp_port + 1.",
-                         self->primary_rtp_port);
-              self->rtcp_port_invalid = TRUE;
-              self->secondary_rtp_port = self->primary_rtp_port + 1;
+              g_debug ("WfdParams: secondary_rtp_port=0 (no secondary sink).");
+              self->rtcp_port_invalid = FALSE;
             }
           else if (self->secondary_rtp_port == self->primary_rtp_port)
             {
-              g_warning ("WfdParams: Invalid RTCP port (secondary_rtp_port=%u equals primary_rtp_port=%u). "
+              g_warning ("WfdParams: Invalid secondary RTP port (secondary_rtp_port=%u equals primary_rtp_port=%u). "
                          "Auto-correcting to primary_rtp_port + 1.",
                          self->secondary_rtp_port, self->primary_rtp_port);
               self->rtcp_port_invalid = TRUE;
