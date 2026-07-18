@@ -545,6 +545,7 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   success &= gst_bin_add (bin, mpegmux);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
+                "latency", 200 * GST_MSECOND, /* Wait for all pads to have caps/data before outputting */
                 NULL);
 
 
