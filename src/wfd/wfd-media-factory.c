@@ -680,9 +680,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   if (encoder_impl == ELEMENT_VAAPIH264)
     quirks = WFD_QUIRK_NO_IDR;
 
-  if (params->rtcp_port_invalid && !params->ms_rtcp_capability)
+  if (params->secondary_rtp_port_invalid && !params->ms_rtcp_capability)
     {
-      g_debug ("WfdMediaFactory: Detected potential RTCP port issue, disabling keep-alive");
+      g_debug ("WfdMediaFactory: Sink sent a nonsensical secondary RTP port; disabling keep-alive");
       quirks |= WFD_QUIRK_NO_KEEPALIVE;
     }
   else if (params->ms_rtcp_capability)

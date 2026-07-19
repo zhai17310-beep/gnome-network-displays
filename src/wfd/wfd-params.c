@@ -74,7 +74,7 @@ wfd_params_copy (WfdParams *self)
 
   copy->primary_rtp_port = self->primary_rtp_port;
   copy->secondary_rtp_port = self->secondary_rtp_port;
-  copy->rtcp_port_invalid = self->rtcp_port_invalid;
+  copy->secondary_rtp_port_invalid = self->secondary_rtp_port_invalid;
   if (self->edid)
     {
       copy->edid = g_byte_array_new ();
@@ -233,18 +233,18 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
           if (self->secondary_rtp_port == 0)
             {
               g_debug ("WfdParams: secondary_rtp_port=0 (no secondary sink).");
-              self->rtcp_port_invalid = FALSE;
+              self->secondary_rtp_port_invalid = FALSE;
             }
           else if (self->secondary_rtp_port == self->primary_rtp_port)
             {
               g_warning ("WfdParams: Invalid secondary RTP port (secondary_rtp_port=%u equals primary_rtp_port=%u). "
                          "Auto-correcting to primary_rtp_port + 1.",
                          self->secondary_rtp_port, self->primary_rtp_port);
-              self->rtcp_port_invalid = TRUE;
+              self->secondary_rtp_port_invalid = TRUE;
               self->secondary_rtp_port = self->primary_rtp_port + 1;
             }
 
-          g_debug ("WfdParams: RTP ports - primary=%u, secondary (RTCP)=%u",
+          g_debug ("WfdParams: RTP ports - primary=%u, secondary=%u",
                    self->primary_rtp_port, self->secondary_rtp_port);
         }
       else if (g_str_equal (option, "wfd_video_formats"))
