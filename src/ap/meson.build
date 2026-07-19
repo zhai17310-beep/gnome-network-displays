@@ -23,8 +23,8 @@ cc = meson.get_compiler('c')
 ap_deps = [
   dependency('glib-2.0'),
   dependency('gio-2.0'),
-  dependency('gstreamer-1.0', version: '>= 1.14'),
-  dependency('gstreamer-app-1.0', version: '>= 1.14'),
+  dependency('gstreamer-1.0', version: '>= 1.18'),
+  dependency('gstreamer-app-1.0', version: '>= 1.18'),
   dependency('nettle', version: '>= 3.6'),
   dependency('hogweed', version: '>= 3.6'),
   cc.find_library('gmp', required: true),

@@ -41,7 +41,7 @@ systemctl --user enable --now network-displays-daemon.service
 
 ## Requirements
 
-- **GStreamer 1.14+** with RTSP server support
+- **GStreamer 1.18+** with RTSP server support (mpegtsmux with aggregator latency)
 - **NetworkManager 1.15.2+** with `wpa_supplicant` (for P2P/Miracast)
 - **GTK4 4.13+** and **libadwaita 1.6+**
 - **PipeWire 0.3.40+** for desktop audio capture

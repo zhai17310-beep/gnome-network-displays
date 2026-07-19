@@ -29,9 +29,9 @@ cc_deps = [
   # Cast mirroring media sender (cc-mirror-factory.c) taps the encoded frames
   # with appsinks, like the AirPlay mirror factory. gstreamer-video provides
   # the upstream force-key-unit event used for RTCP PLI handling.
-  dependency('gstreamer-1.0', version: '>= 1.14'),
-  dependency('gstreamer-app-1.0', version: '>= 1.14'),
-  dependency('gstreamer-video-1.0', version: '>= 1.14'),
+  dependency('gstreamer-1.0', version: '>= 1.18'),
+  dependency('gstreamer-app-1.0', version: '>= 1.18'),
+  dependency('gstreamer-video-1.0', version: '>= 1.18'),
   # AES-128-CTR frame crypto (cc-cast-crypto.c). nettle is already a linked dep
   # of the AirPlay static lib; reused here to avoid pulling in OpenSSL.
   dependency('nettle', version: '>= 3.6'),
