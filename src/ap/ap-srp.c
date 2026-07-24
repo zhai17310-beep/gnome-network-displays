@@ -27,6 +27,7 @@
 #include <nettle/sha1.h>
 #include <nettle/sha2.h>
 #include <nettle/memops.h>
+#include "ap-nettle-compat.h"
 
 #include <glib.h>
 
@@ -81,9 +82,9 @@ static void
 md_finish (md_ctx *m, uint8_t *out)
 {
   if (m->alg == SRP_SHA1)
-    sha1_digest (&m->state.sha1, SHA1_DIGEST_SIZE, out);
+    ap_sha1_digest (&m->state.sha1, out);
   else
-    sha512_digest (&m->state.sha512, SHA512_DIGEST_SIZE, out);
+    ap_sha512_digest (&m->state.sha512, out);
 }
 
 /* -------------------------------------------------------------------------

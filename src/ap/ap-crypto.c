@@ -20,6 +20,7 @@
 #include <nettle/sha2.h>
 
 #include "ap-crypto.h"
+#include "ap-nettle-compat.h"
 
 /* Draw exactly len bytes of kernel randomness, retrying on short reads and
  * EINTR. Returns 0 on success, -1 if the buffer could not be filled. */
@@ -68,11 +69,11 @@ ap_hkdf_extract_expand (uint8_t *okm, size_t okm_len,
 
   /* Extract stage keys the HMAC with the salt and folds in the IKM. */
   hmac_sha512_set_key (&mac, strlen (salt), (const uint8_t *) salt);
-  hkdf_extract (&mac,
-                (nettle_hash_update_func *) hmac_sha512_update,
-                (nettle_hash_digest_func *) hmac_sha512_digest,
-                SHA512_DIGEST_SIZE,
-                ikm_len, ikm, prk);
+  ap_hkdf_extract (&mac,
+                   (nettle_hash_update_func *) hmac_sha512_update,
+                   (nettle_hash_digest_func *) hmac_sha512_digest,
+                   SHA512_DIGEST_SIZE,
+                   ikm_len, ikm, prk);
 
   /* Expand stage re-keys with the PRK and stretches info into the OKM. */
   hmac_sha512_set_key (&mac, SHA512_DIGEST_SIZE, prk);
@@ -186,7 +187,7 @@ ap_chacha20_poly1305_encrypt (uint8_t *cipher, const uint8_t *plain, size_t plai
   if (ad_len > 0)
     chacha_poly1305_update (&ctx, ad_len, ad);
   chacha_poly1305_encrypt (&ctx, plain_len, cipher, plain);
-  chacha_poly1305_digest (&ctx, tag_len, tag);
+  ap_chacha_poly1305_digest (&ctx, tag);
   explicit_bzero (&ctx, sizeof ctx);
   return 0;
 }
@@ -211,7 +212,7 @@ ap_chacha20_poly1305_decrypt (uint8_t *plain, const uint8_t *cipher, size_t ciph
   if (ad_len > 0)
     chacha_poly1305_update (&ctx, ad_len, ad);
   chacha_poly1305_decrypt (&ctx, cipher_len, plain, cipher);
-  chacha_poly1305_digest (&ctx, tag_len, expected_tag);
+  ap_chacha_poly1305_digest (&ctx, expected_tag);
 
   /* nettle recovers the plaintext unconditionally, so authentication is our
    * responsibility. Compare in constant time and, on any mismatch, wipe the
