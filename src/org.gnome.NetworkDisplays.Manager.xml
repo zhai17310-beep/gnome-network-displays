@@ -65,6 +65,28 @@
         * stream-unit-name (s): The systemd unit name of the active stream.
                                 Only present for sinks that are currently streaming.
                                 Used with StopStream to stop the stream.
+
+        Derived from state, so that a client can label and drive a display
+        without reimplementing the state machine above:
+
+        * state-name       (s): Human-readable label for state, translated in
+                                the daemon's locale. For display only — never
+                                match on it; match on state.
+        * protocol-name    (s): Human-readable label for protocol, translated
+                                in the daemon's locale. For display only.
+        * streaming        (b): The sink is streaming.
+        * connecting       (b): The sink is on its way to streaming (any of the
+                                wait-* or ensure-firewall states).
+        * awaiting-pin     (b): The stream is blocked on a pairing code; answer
+                                it with ProvidePin. Only present while true.
+        * ip               (s): The display's address, when one is known.
+
+        Present only when the sink reports what a failed stream was missing:
+
+        * missing-video-codecs (as)
+        * missing-audio-codecs (as)
+        * missing-muxer-codecs (as)
+        * missing-firewall-zone (s)
     -->
     <property name="Displays" type="aa{sv}" access="read">
       <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
