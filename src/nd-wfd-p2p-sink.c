@@ -312,6 +312,7 @@ static gchar *
 nd_wfd_p2p_sink_sink_to_uri (NdSink *sink)
 {
   NdWFDP2PSink *self = ND_WFD_P2P_SINK (sink);
+
   g_autoptr(GHashTable) params = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, g_free);
 
   /* protocol */

@@ -231,8 +231,8 @@ cc_ctrl_send_load (CcCtrl *ctrl, gchar *sessionId)
   g_array_append_val (tracks, track_node);
 
   g_autofree gchar *content_url = g_strdup_printf ("http://%s:%d/",
-                                                    ctrl->comm.local_address,
-                                                    port);
+                                                   ctrl->comm.local_address,
+                                                   port);
   gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "LOAD",
     "media", CC_JSON_TYPE_OBJECT, cc_json_helper_build_node (

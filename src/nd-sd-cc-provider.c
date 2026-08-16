@@ -231,7 +231,8 @@ compare_sinks (NdCCSink    *sink,
          g_strcmp0 (sink_ip, ip) == 0;
 }
 
-typedef struct {
+typedef struct
+{
   gchar *name;
   gchar *domain;
   int    ifindex;
@@ -328,17 +329,16 @@ out:
     sd_varlink_unref (vl);
 }
 
-static void
-resolve_sink_cb (GObject      *source,
-                 GAsyncResult *res,
-                 gpointer      user_data);
+static void resolve_sink_cb (GObject      *source,
+                             GAsyncResult *res,
+                             gpointer      user_data);
 
 static gboolean
-nd_sd_cc_provider_resolve_sink_async (NdSdCCProvider      *provider,
-                                      ResolveCtx          *ctx,
-                                      GCancellable        *cancellable,
-                                      GAsyncReadyCallback  callback,
-                                      gpointer             user_data)
+nd_sd_cc_provider_resolve_sink_async (NdSdCCProvider     *provider,
+                                      ResolveCtx         *ctx,
+                                      GCancellable       *cancellable,
+                                      GAsyncReadyCallback callback,
+                                      gpointer            user_data)
 {
   g_debug ("NdSdCCProvider: resolve async start for name=\"%s\" ifindex=%d (ctx=%p)",
            ctx->name, ctx->ifindex, (void *) ctx);
@@ -351,11 +351,11 @@ nd_sd_cc_provider_resolve_sink_async (NdSdCCProvider      *provider,
 }
 
 static gboolean
-nd_sd_cc_provider_resolve_sink_finish (NdSdCCProvider  *provider,
-                                       GAsyncResult    *result,
-                                       gchar          **out_ip,
-                                       gchar          **out_display_name,
-                                       GError         **error)
+nd_sd_cc_provider_resolve_sink_finish (NdSdCCProvider *provider,
+                                       GAsyncResult   *result,
+                                       gchar         **out_ip,
+                                       gchar         **out_display_name,
+                                       GError        **error)
 {
   g_return_val_if_fail (g_task_is_valid (result, provider), FALSE);
   g_return_val_if_fail (out_ip != NULL, FALSE);
@@ -412,7 +412,8 @@ resolve_sink_cb (GObject      *source,
 
   g_autofree gchar *ip = NULL;
   g_autofree gchar *display_name = NULL;
-  g_autoptr (GError) error = NULL;
+
+  g_autoptr(GError) error = NULL;
 
   if (!nd_sd_cc_provider_resolve_sink_finish (self, res, &ip, &display_name, &error))
     {
@@ -458,7 +459,8 @@ resolve_sink_cb (GObject      *source,
   g_signal_emit_by_name (self, "sink-added", sink);
 }
 
-typedef struct {
+typedef struct
+{
   NdSdCCProvider *provider;
   NdCCSink       *sink;
 } DeferredRemovalData;
@@ -505,7 +507,7 @@ sink_notify_state_cb (NdCCSink       *sink,
 }
 
 static void
-handle_service_added (NdSdCCProvider *self,
+handle_service_added (NdSdCCProvider  *self,
                       sd_json_variant *service)
 {
   sd_json_variant *name_v, *domain_v, *ifindex_v;
@@ -547,7 +549,7 @@ handle_service_added (NdSdCCProvider *self,
 }
 
 static void
-handle_service_removed (NdSdCCProvider *self,
+handle_service_removed (NdSdCCProvider  *self,
                         sd_json_variant *service)
 {
   sd_json_variant *name_v;
@@ -604,6 +606,7 @@ static gboolean
 reconnect_browse_idle_cb (gpointer user_data)
 {
   NdSdCCProvider *self = ND_SD_CC_PROVIDER (user_data);
+
   g_autoptr(GError) error = NULL;
 
   g_debug ("NdSdCCProvider: reconnect_browse_idle_cb: reconnecting to systemd-resolved");
@@ -613,24 +616,20 @@ reconnect_browse_idle_cb (gpointer user_data)
 
   /* Reconnect and re-subscribe */
   if (!nd_sd_cc_provider_browse (self, &error))
-    {
-      g_warning ("NdSdCCProvider: Failed to reconnect to systemd-resolved: %s",
-                 error ? error->message : "unknown error");
-    }
+    g_warning ("NdSdCCProvider: Failed to reconnect to systemd-resolved: %s",
+               error ? error->message : "unknown error");
   else
-    {
-      g_debug ("NdSdCCProvider: Successfully reconnected to BrowseServices");
-    }
+    g_debug ("NdSdCCProvider: Successfully reconnected to BrowseServices");
 
   return G_SOURCE_REMOVE;
 }
 
 static int
-varlink_notify_cb (sd_varlink           *link,
-                   sd_json_variant      *params,
-                   const char           *error_id,
+varlink_notify_cb (sd_varlink              *link,
+                   sd_json_variant         *params,
+                   const char              *error_id,
                    sd_varlink_reply_flags_t flags,
-                   void                 *userdata)
+                   void                    *userdata)
 {
   NdSdCCProvider *self = ND_SD_CC_PROVIDER (userdata);
   sd_json_variant *array;
@@ -683,16 +682,16 @@ varlink_notify_cb (sd_varlink           *link,
       sd_json_variant *domain_v      = sd_json_variant_by_key (entry, "domain");
       sd_json_variant *ifindex_v     = sd_json_variant_by_key (entry, "ifindex");
 
-      const char *update_flag = update_flag_v && sd_json_variant_is_string (update_flag_v)
-                              ? sd_json_variant_string (update_flag_v) : NULL;
-      const char *name = name_v && sd_json_variant_is_string (name_v)
-                       ? sd_json_variant_string (name_v) : NULL;
-      const char *type = type_v && sd_json_variant_is_string (type_v)
-                       ? sd_json_variant_string (type_v) : NULL;
-      const char *domain = domain_v && sd_json_variant_is_string (domain_v)
-                         ? sd_json_variant_string (domain_v) : NULL;
-      int64_t ifindex = ifindex_v && sd_json_variant_is_integer (ifindex_v)
-                      ? sd_json_variant_integer (ifindex_v) : 0;
+      const char *update_flag = update_flag_v && sd_json_variant_is_string (update_flag_v) ?
+                                sd_json_variant_string (update_flag_v) : NULL;
+      const char *name = name_v && sd_json_variant_is_string (name_v) ?
+                         sd_json_variant_string (name_v) : NULL;
+      const char *type = type_v && sd_json_variant_is_string (type_v) ?
+                         sd_json_variant_string (type_v) : NULL;
+      const char *domain = domain_v && sd_json_variant_is_string (domain_v) ?
+                           sd_json_variant_string (domain_v) : NULL;
+      int64_t ifindex = ifindex_v && sd_json_variant_is_integer (ifindex_v) ?
+                        sd_json_variant_integer (ifindex_v) : 0;
 
       g_debug ("NdSdCCProvider: varlink_notify_cb: entry[%zu] update=%s name=%s type=%s domain=%s ifindex=%" G_GINT64_FORMAT,
                i,
@@ -714,9 +713,9 @@ varlink_notify_cb (sd_varlink           *link,
 /* ---------------- Varlink → GLib main loop integration ---------------- */
 
 static gboolean
-varlink_io_cb (GIOChannel   *source,
-               GIOCondition  condition,
-               gpointer      user_data)
+varlink_io_cb (GIOChannel  *source,
+               GIOCondition condition,
+               gpointer     user_data)
 {
   NdSdCCProvider *self = ND_SD_CC_PROVIDER (user_data);
   int r;

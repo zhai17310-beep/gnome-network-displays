@@ -267,12 +267,13 @@ remove_sd_cc_provider (NdNMDeviceRegistry *registry, NMDevice *device)
 
 static void
 mdns_device_state_changed_cb (NdNMDeviceRegistry *registry,
-                               NMDeviceState       new_state,
-                               NMDeviceState       old_state,
-                               NMDeviceStateReason reason,
-                               NMDevice           *device)
+                              NMDeviceState       new_state,
+                              NMDeviceState       old_state,
+                              NMDeviceStateReason reason,
+                              NMDevice           *device)
 {
   const char *device_type = NM_IS_DEVICE_WIFI (device) ? "Wi-Fi" : "Ethernet";
+
   g_debug ("NdNMDeviceRegistry: %s device state changed: %s (%d -> %d, reason: %d)",
            device_type, nm_device_get_iface (device), old_state, new_state, reason);
 

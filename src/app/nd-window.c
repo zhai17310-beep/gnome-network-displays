@@ -39,7 +39,7 @@
 
 struct _NdWindow
 {
-  AdwApplicationWindow   parent_instance;
+  AdwApplicationWindow parent_instance;
 
 #ifdef HAVE_AVAHI
   GaClient              *avahi_client;
@@ -515,7 +515,7 @@ gnome_nd_window_constructed (GObject *obj)
     g_debug ("NdWindow: Got avahi browser");
     nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (mice_provider));
     nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (cc_provider));
-    
+
     g_debug ("NdWindow: Added avahi providers");
   }
 #endif

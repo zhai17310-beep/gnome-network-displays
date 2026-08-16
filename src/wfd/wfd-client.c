@@ -385,9 +385,7 @@ wfd_client_timeout_session_filter_func (GstRTSPClient  *client,
 
   res = gst_rtsp_client_send_message (client, sess, &msg);
   if (res != GST_RTSP_OK)
-    {
-      g_debug ("WfdClient: Keep-alive send failed: %d (continuing anyway)", res);
-    }
+    g_debug ("WfdClient: Keep-alive send failed: %d (continuing anyway)", res);
 
   gst_rtsp_message_unset (&msg);
 
@@ -426,7 +424,7 @@ wfd_client_new_session (GstRTSPClient *client, GstRTSPSession *session)
   gst_rtsp_session_set_timeout (session, 30);
   g_object_set (session, "timeout-always-visible", FALSE, NULL);
 
-  if (self->connection_type == CONNECTION_TYPE_WFD && 
+  if (self->connection_type == CONNECTION_TYPE_WFD &&
       self->keep_alive_source_id == 0)
     {
       g_debug ("WfdClient: Enabling keep-alive timer");

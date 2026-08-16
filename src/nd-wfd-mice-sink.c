@@ -321,6 +321,7 @@ static gchar *
 nd_wfd_mice_sink_sink_to_uri (NdSink *sink)
 {
   NdWFDMiceSink *self = ND_WFD_MICE_SINK (sink);
+
   g_autoptr(GHashTable) params = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, g_free);
 
   /* protocol */

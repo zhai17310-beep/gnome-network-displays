@@ -341,6 +341,7 @@ static gchar *
 nd_cc_sink_sink_to_uri (NdSink *sink)
 {
   NdCCSink *self = ND_CC_SINK (sink);
+
   g_autoptr(GHashTable) params = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, g_free);
 
   /* protocol */

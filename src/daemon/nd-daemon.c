@@ -35,7 +35,7 @@
 
 struct _NdDaemon
 {
-  GApplication        parent_instance;
+  GApplication parent_instance;
 
 #ifdef HAVE_AVAHI
   GaClient           *avahi_client;
@@ -51,6 +51,7 @@ static void
 nd_daemon_constructed (GObject *obj)
 {
   NdDaemon *self = ND_DAEMON (obj);
+
   g_autoptr(NdDummyProvider) dummy_provider = NULL;
 
   if (g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0)
