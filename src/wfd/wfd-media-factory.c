@@ -638,6 +638,8 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_object_set (encoder,
                     "key-int-max", (guint) gop_size,
                     "bitrate",  bitrate_kbit,
+                    "cabac", profile == WFD_H264_PROFILE_HIGH,
+                    "dct8x8", profile == WFD_H264_PROFILE_HIGH,
                     NULL);
       break;
 
