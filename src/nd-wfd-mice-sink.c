@@ -43,6 +43,7 @@ struct _NdWFDMiceSink
 
   GSocketClient     *signalling_client;
   GSocketConnection *signalling_client_conn;
+  GBytes            *friendly_name;
 
   WfdServer         *server;
   WfdClient         *wfd_client;
@@ -75,7 +76,8 @@ static NdSink * nd_wfd_mice_sink_sink_start_stream (NdSink *sink);
 static void nd_wfd_mice_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_wfd_mice_sink_sink_to_uri (NdSink *sink);
 
-static void nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self);
+static void nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self,
+                                                   gboolean       notify_receiver);
 
 G_DEFINE_TYPE_EXTENDED (NdWFDMiceSink, nd_wfd_mice_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
@@ -242,11 +244,12 @@ nd_wfd_mice_sink_finalize (GObject *object)
 
   g_debug ("NdWFDMiceSink: Finalizing");
 
-  nd_wfd_mice_sink_sink_stop_stream_int (sink);
+  nd_wfd_mice_sink_sink_stop_stream_int (sink, TRUE);
 
   g_cancellable_cancel (sink->cancellable);
   g_clear_object (&sink->cancellable);
   g_clear_object (&sink->signalling_client);
+  g_clear_pointer (&sink->friendly_name, g_bytes_unref);
 
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
@@ -427,7 +430,7 @@ closed_cb (NdWFDMiceSink *sink, WfdClient *client)
   if (sink->wfd_client == NULL)
     return;
 
-  nd_wfd_mice_sink_sink_stop_stream_int (sink);
+  nd_wfd_mice_sink_sink_stop_stream_int (sink, FALSE);
 
   sink->state = ND_SINK_STATE_DISCONNECTED;
   g_object_notify (G_OBJECT (sink), "state");
@@ -596,6 +599,10 @@ nd_wfd_mice_sink_sink_start_stream (NdSink *sink)
   rendered_msg_source_ready[0] = rendered_msg_source_ready_len >> 8;
   rendered_msg_source_ready[1] = rendered_msg_source_ready_len & 0xff;
 
+  /* Remembered for the STOP_PROJECTION message */
+  g_clear_pointer (&self->friendly_name, g_bytes_unref);
+  self->friendly_name = g_bytes_new (hostname_utf16, hostname_bytelen);
+
   send_ok = signalling_client_send (self,
                                     rendered_msg_source_ready,
                                     rendered_msg_source_ready_len,
@@ -621,8 +628,56 @@ error:
   return g_object_ref (sink);
 }
 
+/* MS-MICE STOP_PROJECTION: tells the receiver that this source ends its
+ * session, otherwise it keeps the session (and refuses new ones from the
+ * same Source ID) until its own timeout expires. */
 static void
-nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self)
+signalling_client_send_stop_projection (NdWFDMiceSink *self)
+{
+  g_autoptr(GByteArray) msg = NULL;
+  g_autoptr(GError) error = NULL;
+  GOutputStream *ostream;
+  const guint8 *name = NULL;
+  gsize name_len = 0;
+  const guint8 header[] = {
+    0x00, 0x00, /* Length of the message, populated below */
+    0x01, /* MICE Protocol Version */
+    0x02, /* Command STOP_PROJECTION */
+  };
+  guint8 tlv_header[3];
+
+  if (self->friendly_name)
+    name = g_bytes_get_data (self->friendly_name, &name_len);
+
+  msg = g_byte_array_new ();
+  g_byte_array_append (msg, header, sizeof (header));
+
+  /* Friendly Name TLV */
+  tlv_header[0] = 0x00;
+  tlv_header[1] = name_len >> 8;
+  tlv_header[2] = name_len & 0xff;
+  g_byte_array_append (msg, tlv_header, sizeof (tlv_header));
+  if (name_len > 0)
+    g_byte_array_append (msg, name, name_len);
+
+  /* Source ID TLV, same as in SOURCE_READY */
+  g_byte_array_append (msg,
+                       (const guint8 *) msg_source_ready + sizeof (msg_source_ready) - 19,
+                       19);
+
+  msg->data[0] = msg->len >> 8;
+  msg->data[1] = msg->len & 0xff;
+
+  ostream = g_io_stream_get_output_stream (G_IO_STREAM (self->signalling_client_conn));
+  if (!g_output_stream_write_all (ostream, msg->data, msg->len, NULL, NULL, &error))
+    g_warning ("NdWFDMiceSink: Failed to send STOP_PROJECTION: %s", error->message);
+  else
+    g_debug ("NdWFDMiceSink: Sent STOP_PROJECTION");
+}
+
+static void
+nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self,
+                                       gboolean       notify_receiver)
 {
   GError *error = NULL;
   gboolean close_ok;
@@ -632,9 +687,20 @@ nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self)
 
   self->cancellable = g_cancellable_new ();
 
+  /* Ask the receiver to tear down the RTSP session (WFD M5 TEARDOWN trigger),
+   * this has to happen before the RTSP server purges its clients. */
+  if (notify_receiver && self->wfd_client)
+    {
+      g_debug ("NdWFDMiceSink: Triggering TEARDOWN");
+      wfd_client_trigger_method (self->wfd_client, "TEARDOWN");
+    }
+
   /* Close the client connection */
   if (self->signalling_client_conn != NULL)
     {
+      if (notify_receiver)
+        signalling_client_send_stop_projection (self);
+
       close_ok = g_io_stream_close (G_IO_STREAM (self->signalling_client_conn), NULL, &error);
       if (error != NULL)
         g_warning ("NdWFDMiceSink: Error closing signalling client connection: %s", error->message);
@@ -677,7 +743,7 @@ nd_wfd_mice_sink_sink_stop_stream (NdSink *sink)
   if (self->state == ND_SINK_STATE_DISCONNECTED)
     return;
 
-  nd_wfd_mice_sink_sink_stop_stream_int (self);
+  nd_wfd_mice_sink_sink_stop_stream_int (self, TRUE);
 
   self->state = ND_SINK_STATE_DISCONNECTED;
   g_object_notify (G_OBJECT (self), "state");
