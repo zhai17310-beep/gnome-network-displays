@@ -191,6 +191,12 @@ device_restart_find_timeout (gpointer user_data)
 {
   NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (user_data);
 
+  if (!provider->discover)
+    {
+      provider->p2p_find_source_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+
   g_debug ("WFDP2PProvider: Restarting P2P discovery");
   nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, log_start_find_error, NULL);
 
@@ -214,14 +220,10 @@ discovery_start_stop (NdWFDP2PProvider *provider, NMDeviceState state)
           g_debug ("WFDP2PProvider: Stopping P2P discovery.");
           g_source_remove (provider->p2p_find_source_id);
           provider->p2p_find_source_id = 0;
-
-          /* FIXME (upstream): Calling stop find for every state changes causes
-           * the connection to fail. While this was never a good idea,
-           * it does mean that something is going wrong elsewhere (likely
-           * in wpa_supplicant).
-           */
-          nm_device_wifi_p2p_stop_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, NULL);
         }
+
+      if (!provider->discover)
+        nm_device_wifi_p2p_stop_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, NULL);
     }
 }
 
