@@ -39,7 +39,26 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 nd_sink_row_sync (NdSinkRow *self)
 {
-  g_object_bind_property (self->sink, "display-name", self, "title", G_BINDING_SYNC_CREATE);
+  NdSinkProtocol protocol = ND_SINK_PROTOCOL_META;
+  const gchar *subtitle = NULL;
+
+  g_object_get (self->sink, "protocol", &protocol, NULL);
+  switch (protocol)
+    {
+    case ND_SINK_PROTOCOL_WFD_MICE:
+      subtitle = "Miracast over LAN (MICE)";
+      break;
+    case ND_SINK_PROTOCOL_WFD_P2P:
+      subtitle = "Wi-Fi Direct (P2P)";
+      break;
+    case ND_SINK_PROTOCOL_CC:
+      subtitle = "Chromecast";
+      break;
+    default:
+      break;
+    }
+
+  adw_action_row_set_subtitle (ADW_ACTION_ROW (self), subtitle);
 }
 
 static void
@@ -78,8 +97,9 @@ nd_sink_row_set_property (GObject      *object,
 
       g_assert (sink_row->sink != NULL);
 
+      g_object_bind_property (sink_row->sink, "display-name", sink_row, "title", G_BINDING_SYNC_CREATE);
       g_signal_connect_object (sink_row->sink,
-                               "notify",
+                               "notify::protocol",
                                (GCallback) nd_sink_row_sync,
                                object,
                                G_CONNECT_SWAPPED);

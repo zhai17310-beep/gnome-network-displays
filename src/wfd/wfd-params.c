@@ -2,6 +2,22 @@
 
 G_DEFINE_BOXED_TYPE (WfdParams, wfd_params, wfd_params_copy, wfd_params_free)
 
+static gboolean wfd_safe_mode_enabled = FALSE;
+
+void
+wfd_set_safe_mode (gboolean enabled)
+{
+  wfd_safe_mode_enabled = !!enabled;
+  g_message ("WfdParams: Safe mode set to %s",
+             wfd_safe_mode_enabled ? "ON (1920x1080@30, 4 Mbps, Baseline)" : "OFF (Native/Max Resolution, High Bitrate, High Profile)");
+}
+
+gboolean
+wfd_get_safe_mode (void)
+{
+  return wfd_safe_mode_enabled;
+}
+
 static const gchar * params_m3_mandatory[] = {
   "wfd_client_rtp_ports",
   "wfd_audio_codecs",
@@ -191,6 +207,8 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
       if (**line == '\0')
         continue;
 
+      g_message ("WfdParams: Sink parameter: %s", *line);
+
       split_line = g_strsplit (*line, ":", 2);
       if (g_strv_length (split_line) != 2)
         continue;
@@ -253,6 +271,8 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
           g_auto(GStrv) codec_descriptors = NULL;
           char **codec_descriptor;
           guint16 native;
+
+          g_message ("WfdParams: Sink advertised wfd_video_formats: %s", value);
 
           /* Clear video codecs to fill them up again. */
           g_clear_pointer (&self->selected_codec, wfd_video_codec_unref);

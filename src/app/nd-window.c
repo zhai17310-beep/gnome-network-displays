@@ -29,6 +29,7 @@
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
 #include "nd-window.h"
+#include "wfd/wfd-params.h"
 
 #ifdef HAVE_AVAHI
 #include <avahi-gobject/ga-client.h>
@@ -66,6 +67,7 @@ struct _NdWindow
 
   GtkListBox      *find_sink_list;
   NdSinkListModel *find_sink_list_model;
+  GtkCheckButton  *safe_mode_check;
 
   GtkListBox      *connect_sink_list;
   GListStore      *connect_sink_list_model;
@@ -175,8 +177,9 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
   if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL)
     {
       /* Initial caps for virtual display */
+      gint init_fps = wfd_get_safe_mode () ? 30 : 60;
       caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, 30, 1,
+                                  "max-framerate", GST_TYPE_FRACTION, init_fps, 1,
                                   "width", G_TYPE_INT, 1920,
                                   "height", G_TYPE_INT, 1080,
                                   NULL);
@@ -521,18 +524,41 @@ gnome_nd_window_constructed (GObject *obj)
 #endif
 }
 
+static gboolean
+gnome_nd_window_close_request_cb (GtkWindow *window)
+{
+  NdWindow *self = ND_WINDOW (window);
+
+  g_debug ("NdWindow: close-request received; stopping stream and portal session");
+
+  if (self->stream_sink)
+    nd_sink_stop_stream (self->stream_sink);
+
+  if (self->session)
+    xdp_session_close (self->session);
+
+  return FALSE;
+}
+
 static void
 gnome_nd_window_finalize (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
 
-  g_cancellable_cancel (self->cancellable);
-  g_clear_object (&self->cancellable);
+  if (self->cancellable)
+    {
+      g_cancellable_cancel (self->cancellable);
+      g_clear_object (&self->cancellable);
+    }
   nd_pulseaudio_unload (self->pulse);
   g_clear_object (&self->portal);
   g_clear_object (&self->pulse);
 
-  g_clear_object (&self->stream_sink);
+  if (self->stream_sink)
+    {
+      nd_sink_stop_stream (self->stream_sink);
+      g_clear_object (&self->stream_sink);
+    }
 
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
@@ -540,13 +566,14 @@ gnome_nd_window_finalize (GObject *obj)
   g_clear_object (&self->avahi_client);
 #endif
 
-  g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
+  if (self->sink_property_bindings)
+    g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
 
   if (self->session)
-    xdp_session_close (self->session);
-
-  if (self->session)
-    g_clear_object (&self->session);
+    {
+      xdp_session_close (self->session);
+      g_clear_object (&self->session);
+    }
 
   G_OBJECT_CLASS (gnome_nd_window_parent_class)->finalize (obj);
 }
@@ -555,6 +582,24 @@ static void
 gnome_nd_window_dispose (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
+
+  if (self->cancellable)
+    g_cancellable_cancel (self->cancellable);
+
+  if (self->stream_sink)
+    {
+      nd_sink_stop_stream (self->stream_sink);
+      g_clear_object (&self->stream_sink);
+    }
+
+  if (self->session)
+    {
+      xdp_session_close (self->session);
+      g_clear_object (&self->session);
+    }
+
+  if (self->sink_property_bindings)
+    g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
 
 #ifdef HAVE_AVAHI
   g_object_run_dispose (G_OBJECT (self->avahi_client));
@@ -579,6 +624,7 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, has_providers_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, step_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, find_sink_list);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, safe_mode_check);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_cancel);
@@ -590,6 +636,12 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_firewall_zone);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_return);
+}
+
+static void
+safe_mode_toggled_cb (NdWindow *self, GtkCheckButton *btn)
+{
+  wfd_set_safe_mode (gtk_check_button_get_active (btn));
 }
 
 static void
@@ -644,6 +696,21 @@ gnome_nd_window_init (NdWindow *self)
   g_debug ("GNOME Network Displays v%s started", PACKAGE_VERSION);
 
   gtk_widget_init_template (GTK_WIDGET (self));
+
+  g_signal_connect (self,
+                    "close-request",
+                    G_CALLBACK (gnome_nd_window_close_request_cb),
+                    NULL);
+
+  if (self->safe_mode_check)
+    {
+      wfd_set_safe_mode (gtk_check_button_get_active (self->safe_mode_check));
+      g_signal_connect_object (self->safe_mode_check,
+                               "toggled",
+                               (GCallback) safe_mode_toggled_cb,
+                               self,
+                               G_CONNECT_SWAPPED);
+    }
 
   self->meta_provider = nd_meta_provider_new ();
   g_signal_connect_object (self->meta_provider,
