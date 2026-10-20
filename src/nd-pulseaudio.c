@@ -444,6 +444,10 @@ nd_pulseaudio_get_source (NdPulseaudio *self)
                 "client-name", client_name,
                 "do-timestamp", TRUE,
                 "server", pa_context_get_server (self->context),
+                "provide-clock", FALSE,
+                "buffer-time", (gint64) 60000,
+                "latency-time", (gint64) 20000,
+                "slave-method", 2, /* GST_AUDIO_BASE_SRC_SLAVE_SKEW */
                 NULL);
 
   return g_steal_pointer (&src);

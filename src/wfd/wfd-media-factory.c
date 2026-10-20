@@ -1,4 +1,6 @@
 #include "gnome-network-displays-config.h"
+#include <stdio.h>
+#include <string.h>
 #include "wfd-media-factory.h"
 #include "wfd-media.h"
 
@@ -117,6 +119,312 @@ free_qos_data (QOSData *qos_data)
   g_free (qos_data);
 }
 
+typedef struct {
+  GWeakRef pipeline_ref;
+  GWeakRef queue_video_ref;
+  GWeakRef queue_audio_ref;
+
+  GstSegment video_seg;
+  gboolean has_video_seg;
+  GstSegment audio_seg;
+  gboolean has_audio_seg;
+
+  GstClockTime last_video_pts;
+  GstClockTime last_audio_pts;
+
+  guint video_frames_sec;
+  guint64 video_bytes_sec;
+  guint audio_bufs_sec;
+  guint64 audio_bytes_sec;
+
+  guint64 last_udp_sndbuf_errors;
+  guint64 last_wifi_drops;
+  guint audio_dropped_bufs;
+  guint last_audio_dropped_bufs;
+  guint video_dropped_frames;
+  guint last_video_dropped_frames;
+
+  guint timer_id;
+} WfdTelemetry;
+
+static guint64
+get_udp_sndbuf_errors (void)
+{
+  FILE *f = fopen ("/proc/net/snmp", "r");
+  char line[512];
+  guint64 errors = 0;
+  if (!f)
+    return 0;
+  while (fgets (line, sizeof (line), f))
+    {
+      if (strncmp (line, "Udp: ", 5) == 0)
+        {
+          guint64 in_d, no_p, in_err, out_d, rcv_err, snd_err;
+          if (sscanf (line + 5, "%" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT,
+                      &in_d, &no_p, &in_err, &out_d, &rcv_err, &snd_err) == 6)
+            {
+              errors = snd_err;
+            }
+        }
+    }
+  fclose (f);
+  return errors;
+}
+
+static guint64
+get_wifi_drops (void)
+{
+  FILE *f = fopen ("/proc/net/wireless", "r");
+  char line[512];
+  guint64 drops = 0;
+  if (!f)
+    return 0;
+  /* Skip the two header lines */
+  if (fgets (line, sizeof (line), f) && fgets (line, sizeof (line), f))
+    {
+      while (fgets (line, sizeof (line), f))
+        {
+          char ifname[32];
+          int status, qual, lvl, noise, nwid, crypt, frag, retry, misc;
+          if (sscanf (line, " %31[^:]: %d %d. %d. %d %d %d %d %d %d",
+                      ifname, &status, &qual, &lvl, &noise, &nwid, &crypt, &frag, &retry, &misc) >= 10)
+            {
+              drops += (guint64) misc;
+            }
+        }
+    }
+  fclose (f);
+  return drops;
+}
+
+static GstPadProbeReturn
+telemetry_video_sink_probe (GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+  WfdTelemetry *telem = user_data;
+  if (info->type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM)
+    {
+      GstEvent *event = gst_pad_probe_info_get_event (info);
+      if (GST_EVENT_TYPE (event) == GST_EVENT_SEGMENT)
+        {
+          const GstSegment *segment;
+          gst_event_parse_segment (event, &segment);
+          telem->video_seg = *segment;
+          telem->has_video_seg = TRUE;
+        }
+    }
+  else if (info->type & GST_PAD_PROBE_TYPE_BUFFER)
+    {
+      GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER (info);
+      GstClockTime pts = GST_BUFFER_PTS (buf);
+      if (pts != GST_CLOCK_TIME_NONE)
+        {
+          if (telem->last_video_pts != GST_CLOCK_TIME_NONE && pts > telem->last_video_pts)
+            {
+              GstClockTime delta = pts - telem->last_video_pts;
+              if (delta > 70 * GST_MSECOND)
+                g_warning ("[MEASURE] Video frame delay: %.1f ms between frames (pts: %" G_GUINT64_FORMAT " -> %" G_GUINT64_FORMAT ")",
+                           delta / 1e6, telem->last_video_pts, pts);
+            }
+          telem->last_video_pts = pts;
+        }
+      telem->video_frames_sec++;
+      telem->video_bytes_sec += gst_buffer_get_size (buf);
+    }
+  return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn
+telemetry_audio_sink_probe (GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+  WfdTelemetry *telem = user_data;
+  if (info->type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM)
+    {
+      GstEvent *event = gst_pad_probe_info_get_event (info);
+      if (GST_EVENT_TYPE (event) == GST_EVENT_SEGMENT)
+        {
+          const GstSegment *segment;
+          gst_event_parse_segment (event, &segment);
+          telem->audio_seg = *segment;
+          telem->has_audio_seg = TRUE;
+        }
+    }
+  else if (info->type & GST_PAD_PROBE_TYPE_BUFFER)
+    {
+      GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER (info);
+      GstClockTime pts = GST_BUFFER_PTS (buf);
+      if (pts != GST_CLOCK_TIME_NONE)
+        {
+          if (telem->last_audio_pts != GST_CLOCK_TIME_NONE && pts > telem->last_audio_pts)
+            {
+              GstClockTime delta = pts - telem->last_audio_pts;
+              if (delta > 30 * GST_MSECOND)
+                g_warning ("[MEASURE] Audio packet gap: %.1f ms without audio (pts: %" G_GUINT64_FORMAT " -> %" G_GUINT64_FORMAT ")",
+                           delta / 1e6, telem->last_audio_pts, pts);
+            }
+          telem->last_audio_pts = pts;
+        }
+      telem->audio_bufs_sec++;
+      telem->audio_bytes_sec += gst_buffer_get_size (buf);
+    }
+  return GST_PAD_PROBE_OK;
+}
+
+static void
+on_queue_audio_overrun (GstElement *queue, gpointer user_data)
+{
+  WfdTelemetry *telem = user_data;
+  g_atomic_int_inc ((gint *) &telem->audio_dropped_bufs);
+}
+
+static void
+on_queue_video_overrun (GstElement *queue, gpointer user_data)
+{
+  WfdTelemetry *telem = user_data;
+  g_atomic_int_inc ((gint *) &telem->video_dropped_frames);
+}
+
+static gboolean
+telemetry_timer_cb (gpointer user_data)
+{
+  WfdTelemetry *telem = user_data;
+  g_autoptr(GstElement) pipeline = g_weak_ref_get (&telem->pipeline_ref);
+  if (!pipeline)
+    return G_SOURCE_REMOVE;
+
+  g_autoptr(GstElement) q_video = g_weak_ref_get (&telem->queue_video_ref);
+  g_autoptr(GstElement) q_audio = g_weak_ref_get (&telem->queue_audio_ref);
+
+  guint64 v_q_time = 0, a_q_time = 0;
+  guint v_q_bufs = 0, a_q_bufs = 0;
+
+  if (q_video)
+    g_object_get (q_video, "current-level-time", &v_q_time, "current-level-buffers", &v_q_bufs, NULL);
+  if (q_audio)
+    g_object_get (q_audio, "current-level-time", &a_q_time, "current-level-buffers", &a_q_bufs, NULL);
+
+  guint64 udp_errors = get_udp_sndbuf_errors ();
+  guint64 udp_delta = (udp_errors >= telem->last_udp_sndbuf_errors) ? (udp_errors - telem->last_udp_sndbuf_errors) : 0;
+  telem->last_udp_sndbuf_errors = udp_errors;
+
+  guint64 wifi_drops = get_wifi_drops ();
+  guint64 wifi_delta = (wifi_drops >= telem->last_wifi_drops) ? (wifi_drops - telem->last_wifi_drops) : 0;
+  telem->last_wifi_drops = wifi_drops;
+
+  guint audio_drops = g_atomic_int_get ((gint *) &telem->audio_dropped_bufs);
+  guint audio_drop_delta = (audio_drops >= telem->last_audio_dropped_bufs) ? (audio_drops - telem->last_audio_dropped_bufs) : 0;
+  telem->last_audio_dropped_bufs = audio_drops;
+
+  guint video_drops = g_atomic_int_get ((gint *) &telem->video_dropped_frames);
+  guint video_drop_delta = (video_drops >= telem->last_video_dropped_frames) ? (video_drops - telem->last_video_dropped_frames) : 0;
+  telem->last_video_dropped_frames = video_drops;
+
+  gdouble skew_ms = 0.0;
+  if (telem->last_video_pts != GST_CLOCK_TIME_NONE && telem->last_audio_pts != GST_CLOCK_TIME_NONE)
+    {
+      GstClockTime v_run = telem->last_video_pts;
+      GstClockTime a_run = telem->last_audio_pts;
+      if (telem->has_video_seg)
+        v_run = gst_segment_to_running_time (&telem->video_seg, GST_FORMAT_TIME, telem->last_video_pts);
+      if (telem->has_audio_seg)
+        a_run = gst_segment_to_running_time (&telem->audio_seg, GST_FORMAT_TIME, telem->last_audio_pts);
+      skew_ms = ((gint64) v_run - (gint64) a_run) / 1000000.0;
+    }
+
+  gdouble v_kbps = (telem->video_bytes_sec * 8.0) / 1000.0;
+  gdouble a_kbps = (telem->audio_bytes_sec * 8.0) / 1000.0;
+
+  if (g_getenv ("GND_TELEMETRY"))
+    {
+      g_message ("[MEASURE] Video: %2u fps (%5.0f kbps, q:%4.1f ms / %u bufs, drop=+%u) | "
+                 "Audio: %2u pkts/s (%4.0f kbps, q:%4.1f ms / %u bufs, drop=+%u) | "
+                 "Skew(V-A): %+6.1f ms | "
+                 "Drops: UDP_sndbuf=+%" G_GUINT64_FORMAT " (tot %" G_GUINT64_FORMAT "), "
+                 "WiFi_misc=+%" G_GUINT64_FORMAT,
+                 telem->video_frames_sec, v_kbps, v_q_time / 1e6, v_q_bufs, video_drop_delta,
+                 telem->audio_bufs_sec, a_kbps, a_q_time / 1e6, a_q_bufs, audio_drop_delta,
+                 skew_ms,
+                 udp_delta, udp_errors,
+                 wifi_delta);
+    }
+  else
+    {
+      g_debug ("[MEASURE] Video: %2u fps (%5.0f kbps, q:%4.1f ms / %u bufs, drop=+%u) | "
+               "Audio: %2u pkts/s (%4.0f kbps, q:%4.1f ms / %u bufs, drop=+%u) | "
+               "Skew(V-A): %+6.1f ms | "
+               "Drops: UDP_sndbuf=+%" G_GUINT64_FORMAT " (tot %" G_GUINT64_FORMAT "), "
+               "WiFi_misc=+%" G_GUINT64_FORMAT,
+               telem->video_frames_sec, v_kbps, v_q_time / 1e6, v_q_bufs, video_drop_delta,
+               telem->audio_bufs_sec, a_kbps, a_q_time / 1e6, a_q_bufs, audio_drop_delta,
+               skew_ms,
+               udp_delta, udp_errors,
+               wifi_delta);
+    }
+
+  telem->video_frames_sec = 0;
+  telem->video_bytes_sec = 0;
+  telem->audio_bufs_sec = 0;
+  telem->audio_bytes_sec = 0;
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+free_telemetry (gpointer data)
+{
+  WfdTelemetry *telem = data;
+  if (telem->timer_id)
+    g_source_remove (telem->timer_id);
+  g_weak_ref_clear (&telem->pipeline_ref);
+  g_weak_ref_clear (&telem->queue_video_ref);
+  g_weak_ref_clear (&telem->queue_audio_ref);
+  g_free (telem);
+}
+
+static void
+wfd_telemetry_setup (GstElement *pipeline)
+{
+  GstElement *q_video = gst_bin_get_by_name (GST_BIN (pipeline), "wfd-mpegmux-video-queue");
+  GstElement *q_audio = gst_bin_get_by_name (GST_BIN (pipeline), "wfd-mpegmux-audio-queue");
+  GstElement *q_pre_encoder = gst_bin_get_by_name (GST_BIN (pipeline), "wfd-pre-encoder-queue");
+
+  WfdTelemetry *telem = g_new0 (WfdTelemetry, 1);
+  g_weak_ref_init (&telem->pipeline_ref, pipeline);
+  g_weak_ref_init (&telem->queue_video_ref, q_video);
+  g_weak_ref_init (&telem->queue_audio_ref, q_audio);
+
+  telem->last_video_pts = GST_CLOCK_TIME_NONE;
+  telem->last_audio_pts = GST_CLOCK_TIME_NONE;
+  telem->last_udp_sndbuf_errors = get_udp_sndbuf_errors ();
+  telem->last_wifi_drops = get_wifi_drops ();
+
+  if (q_video)
+    {
+      g_autoptr(GstPad) pad = gst_element_get_static_pad (q_video, "sink");
+      if (pad)
+        gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, telemetry_video_sink_probe, telem, NULL);
+      g_clear_object (&q_video);
+    }
+
+  if (q_audio)
+    {
+      g_autoptr(GstPad) pad = gst_element_get_static_pad (q_audio, "sink");
+      if (pad)
+        gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, telemetry_audio_sink_probe, telem, NULL);
+      g_signal_connect (q_audio, "overrun", G_CALLBACK (on_queue_audio_overrun), telem);
+      g_clear_object (&q_audio);
+    }
+
+  if (q_pre_encoder)
+    {
+      g_signal_connect (q_pre_encoder, "overrun", G_CALLBACK (on_queue_video_overrun), telem);
+      g_clear_object (&q_pre_encoder);
+    }
+
+  telem->timer_id = g_timeout_add_seconds (1, telemetry_timer_cb, telem);
+
+  g_object_set_data_full (G_OBJECT (pipeline), "wfd-telemetry", telem, free_telemetry);
+}
+
 GstElement *
 wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 {
@@ -171,7 +479,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   queue_pre_encoder = gst_element_factory_make ("queue", "wfd-pre-encoder-queue");
   g_object_set (queue_pre_encoder,
                 "max-size-buffers", (guint) 1,
-                "leaky", 0,
+                "leaky", 2, /* GST_QUEUE_LEAK_DOWNSTREAM: drop stale unencoded raw frames under load */
                 NULL);
   success &= gst_bin_add (bin, queue_pre_encoder);
 
@@ -222,6 +530,9 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                     "num-slices", 1,
                     "cabac", FALSE,
                     "dct8x8", FALSE,
+                    "b-frames", (guint) 0,
+                    "ref-frames", (guint) 1,
+                    "target-usage", (guint) 7, /* 7 = fastest encoding / lowest latency */
                     NULL);
 
       break;
@@ -308,6 +619,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   g_object_set (queue_mpegmux_video,
                 "max-size-buffers", (guint) 1000,
                 "max-size-time", 500 * GST_MSECOND,
+                "leaky", 0,
                 NULL);
 
   success &= gst_element_link_many (source,
@@ -353,6 +665,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   GstElement *audioencoder;
   GstElement *audioresample;
   GstElement *audioconvert;
+  GstElement *aacparse;
   GstElement *queue_mpegmux_audio;
 
   audio_pipeline = GST_BIN (gst_bin_new ("wfd-audio"));
@@ -380,12 +693,19 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
 
     case ELEMENT_AAC_AVENC:
       audioencoder = gst_element_factory_make ("avenc_aac", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", 192000,
+                    "threads", 1,
+                    NULL);
       break;
 
     default:
       g_assert_not_reached ();
     }
   success &= gst_bin_add (audio_pipeline, audioencoder);
+
+  aacparse = gst_element_factory_make ("aacparse", "wfd-audio-aac-parse");
+  success &= gst_bin_add (audio_pipeline, aacparse);
 
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
   g_object_set (queue_mpegmux_audio,
@@ -400,9 +720,8 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
                               "rate", G_TYPE_INT, 48000,
                               NULL);
 
-  success &= gst_element_link_many (audio_source, audioresample, audioconvert, NULL);
-  success &= gst_element_link (audioconvert, audioencoder);
-  success &= gst_element_link_filtered (audioencoder, queue_mpegmux_audio, caps);
+  success &= gst_element_link_many (audio_source, audioresample, audioconvert, audioencoder, aacparse, NULL);
+  success &= gst_element_link_filtered (aacparse, queue_mpegmux_audio, caps);
   g_clear_pointer (&caps, gst_caps_unref);
 
   gst_element_add_pad (GST_ELEMENT (audio_pipeline),
@@ -501,12 +820,59 @@ wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *m
 
   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
 
-  /* We need a high latency for the openh264 encoder at least when the
-   * usage-type is set to "screen". After e.g. scene changes the latency will
-   * be very high for short periods of time, and this prevents further issues. */
-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 500 * GST_MSECOND);
+  /* 30ms pipeline latency allows the lowest possible glass-to-glass delay
+   * for interactive mouse and screen responsiveness. */
+  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 30 * GST_MSECOND);
+
+  wfd_telemetry_setup (pipeline);
 
   return pipeline;
+}
+
+guint
+wfd_calculate_bitrate_kbit (WfdParams *params)
+{
+  WfdVideoCodec *codec = params->selected_codec;
+  WfdResolution *resolution = params->selected_resolution;
+  guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
+  gboolean safe_mode = wfd_get_safe_mode ();
+
+  if (safe_mode)
+    {
+      /* Shipped behavior: limit initial video bitrate to 512kByte/s (4096 kbit/s) */
+      bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
+    }
+  else
+    {
+      guint pixels = resolution ? (resolution->width * resolution->height) : (1920 * 1080);
+      if (pixels > 1920 * 1080)
+        {
+          /* Scale bitrate with resolution for 1440p / 4K UHD up to 35 Mbps or codec limit */
+          guint scaled_kbit = (guint) (((guint64) 9216 * pixels) / (1920 * 1080));
+          scaled_kbit = MIN (scaled_kbit, 35000);
+          bitrate_kbit = MIN (bitrate_kbit, scaled_kbit);
+        }
+      else
+        {
+          /* 9 Mbps (9216 kbit/s): visually crisp on 1080p desktop text */
+          bitrate_kbit = MIN (bitrate_kbit, 1152 * 8);
+        }
+    }
+
+  return bitrate_kbit;
+}
+
+guint
+wfd_calculate_socket_buffer_size (guint bitrate_kbit)
+{
+  if (bitrate_kbit <= 9216)
+    return 327680; /* 320 KB baseline: eliminates the 2 drops/sec keyframe truncation */
+
+  /* For higher bitrates (e.g. 4K at 25-35 Mbps), scale proportionately */
+  guint64 buf_bytes = (((guint64) bitrate_kbit * 327680) / 9216);
+  buf_bytes = MIN (buf_bytes, 2097152); /* Cap at 2 MB max */
+  /* Round up to nearest 64 KB block boundary */
+  return (guint) (((buf_bytes + 65535) / 65536) * 65536);
 }
 
 WfdMediaQuirks
@@ -525,18 +891,20 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   WfdGstElement encoder_impl;
   WfdH264ProfileFlags profile;
   guint gop_size = resolution->refresh_rate;
-  guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
+  guint bitrate_kbit = wfd_calculate_bitrate_kbit (params);
 
-  /* Limit initial video bitrate to 512kBit/s to ensure we don't
-   * saturate the wifi link.
-   * This is a rather bad method, but it kind of works. */
-  bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
-
-  if (resolution->interlaced)
-    g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");
+  gboolean safe_mode = wfd_get_safe_mode ();
+  gboolean use_high_profile = (!safe_mode && (codec->profile & WFD_H264_PROFILE_HIGH));
 
   encoder = gst_bin_get_by_name (bin, "wfd-encoder");
   encoder_impl = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (encoder), "wfd-encoder-impl"));
+
+  g_message ("WfdMediaFactory: Configuring encoder impl=%d resolution=%dx%d@%d bitrate=%u kbit/s high_profile=%d safe_mode=%d",
+             encoder_impl, resolution->width, resolution->height, resolution->refresh_rate,
+             bitrate_kbit, use_high_profile, safe_mode);
+
+  if (resolution->interlaced)
+    g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");
 
   if (encoder_impl == ELEMENT_VAAPIH264)
     quirks = WFD_QUIRK_NO_IDR;
@@ -595,9 +963,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       break;
 
     case ELEMENT_X264:
-      if (codec->profile == WFD_H264_PROFILE_HIGH)
+      if (use_high_profile)
         {
-          profile = codec->profile;
+          profile = WFD_H264_PROFILE_HIGH;
           gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
         }
       else
@@ -614,9 +982,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                     "rc-lookahead", 1,
                     "threads", 1,
                     "vbv-buf-capacity", 50,
-                    "dct8x8", FALSE,
+                    "dct8x8", use_high_profile,
                     "ref", 1,
-                    "cabac", FALSE,
+                    "cabac", use_high_profile,
                     "sync-lookahead", 0,
                     "b-adapt", FALSE,
                     "bframes", (guint) 0,
@@ -630,7 +998,7 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       break;
 
     case ELEMENT_VAH264:
-      if (codec->profile == WFD_H264_PROFILE_HIGH)
+      if (use_high_profile)
         profile = WFD_H264_PROFILE_HIGH;
       else
         profile = WFD_H264_PROFILE_BASE;
@@ -638,11 +1006,17 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_object_set (encoder,
                     "key-int-max", (guint) gop_size,
                     "bitrate",  bitrate_kbit,
+                    "cabac", use_high_profile,
+                    "dct8x8", use_high_profile,
+                    "b-frames", (guint) 0,
+                    "ref-frames", (guint) 1,
+                    "target-usage", (guint) 7, /* 7 = fastest encoding / lowest latency */
+                    "cpb-size", (guint) (bitrate_kbit / 4), /* 250ms CPB buffer cap */
                     NULL);
       break;
 
     case ELEMENT_VAAPIH264:
-      if (codec->profile == WFD_H264_PROFILE_HIGH)
+      if (use_high_profile)
         profile = WFD_H264_PROFILE_HIGH;
       else
         profile = WFD_H264_PROFILE_BASE;
@@ -650,6 +1024,8 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_object_set (encoder,
                     "keyframe-period", (guint) gop_size,
                     "bitrate",  bitrate_kbit,
+                    "cabac", use_high_profile,
+                    "dct8x8", use_high_profile,
                     NULL);
       break;
 
@@ -673,7 +1049,8 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                 NULL);
   g_clear_pointer (&caps, gst_caps_unref);
 
-  g_debug ("An audiocodec has been selected: %s", params->selected_audio_codec ? "yes" : "no");
+  g_message ("WfdMediaFactory: Configuring audio: audio_pipeline=%p, selected_audio_codec=%p",
+             audio_pipeline, params->selected_audio_codec);
   audio_pipeline = gst_bin_get_by_name (bin, "wfd-audio");
   mpegmux = gst_bin_get_by_name (bin, "wfd-mpegtsmux");
   if (audio_pipeline)
@@ -689,10 +1066,14 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
           gst_element_set_locked_state (GST_ELEMENT (audio_pipeline), FALSE);
 
           /* Hook up the audio channel */
-          gst_element_link_pads (audio_pipeline, "src", mpegmux, "sink_4352");
+          if (gst_element_link_pads (audio_pipeline, "src", mpegmux, "sink_4352"))
+            g_message ("WfdMediaFactory: Successfully linked audio pipeline to mpegtsmux sink_4352");
+          else
+            g_warning ("WfdMediaFactory: Failed to link audio pipeline to mpegtsmux sink_4352!");
         }
       else
         {
+          g_message ("WfdMediaFactory: No audio codec selected, keeping audio pipeline disabled.");
           gst_element_set_locked_state (GST_ELEMENT (audio_pipeline), TRUE);
           gst_element_set_state (GST_ELEMENT (audio_pipeline), GST_STATE_NULL);
         }
@@ -923,5 +1304,5 @@ wfd_media_factory_init (WfdMediaFactory *self)
 
   gst_rtsp_media_factory_set_media_gtype (media_factory, WFD_TYPE_MEDIA);
   gst_rtsp_media_factory_set_suspend_mode (media_factory, GST_RTSP_SUSPEND_MODE_RESET);
-  gst_rtsp_media_factory_set_buffer_size (media_factory, 65536);
+  gst_rtsp_media_factory_set_buffer_size (media_factory, 327680);
 }
