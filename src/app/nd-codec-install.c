@@ -276,12 +276,14 @@ nd_codec_install_init (NdCodecInstall *self)
   box_layout = GTK_BOX_LAYOUT (gtk_box_layout_new (GTK_ORIENTATION_VERTICAL));
   gtk_box_layout_set_spacing (box_layout, 6);
   gtk_widget_set_layout_manager (GTK_WIDGET (self), GTK_LAYOUT_MANAGER (box_layout));
-  gtk_widget_set_visible (GTK_WIDGET (self), TRUE);
+  gtk_widget_set_visible (GTK_WIDGET (self), FALSE);
 
   self->header = GTK_LABEL (gtk_label_new (g_value_get_string (g_param_spec_get_default_value (properties[PROP_TITLE]))));
   g_object_set (self->header,
                 "wrap", TRUE,
                 "wrap-mode", GTK_WRAP_WORD,
+                "natural-wrap-mode", GTK_NATURAL_WRAP_NONE,
+                "max-width-chars", 50,
                 "xalign", 0.0,
                 NULL);
   gtk_widget_set_parent (GTK_WIDGET (self->header), GTK_WIDGET (self));
