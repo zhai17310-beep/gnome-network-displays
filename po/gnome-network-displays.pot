@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2025-12-14 23:06+0000\n"
+"POT-Creation-Date: 2026-10-20 19:59-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -115,19 +115,19 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:238
+#: src/app/nd-window.c:242
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:245
+#: src/app/nd-window.c:249
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:252
+#: src/app/nd-window.c:256
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:259
+#: src/app/nd-window.c:263
 msgid "Starting to stream"
 msgstr ""
 
@@ -150,39 +150,43 @@ msgstr ""
 msgid "Available Video Sinks"
 msgstr ""
 
-#: src/nd-window.ui:137
+#: src/nd-window.ui:89
+msgid "Safe mode (cap to 1920×1080 @ 30 Hz, 4 Mbps Baseline)"
+msgstr ""
+
+#: src/nd-window.ui:143
 msgid "Connecting"
 msgstr ""
 
-#: src/nd-window.ui:160 src/nd-window.ui:231
+#: src/nd-window.ui:166 src/nd-window.ui:237
 msgid "Cancel"
 msgstr ""
 
-#: src/nd-window.ui:205
+#: src/nd-window.ui:211
 msgid "Streaming"
 msgstr ""
 
-#: src/nd-window.ui:276
+#: src/nd-window.ui:282
 msgid "Error"
 msgstr ""
 
-#: src/nd-window.ui:299
+#: src/nd-window.ui:305
 msgid "Return"
 msgstr ""
 
-#: src/nd-window.ui:308
+#: src/nd-window.ui:314
 msgid ""
 "One of the following codec plugins is required for audio support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:314
+#: src/nd-window.ui:320
 msgid ""
 "One of the following codec plugins is required for video support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:327
+#: src/nd-window.ui:336
 msgid ""
 "A required firewall zone is not available and could not be installed. Please "
 "try again and enter the password when prompted or contact a system "
