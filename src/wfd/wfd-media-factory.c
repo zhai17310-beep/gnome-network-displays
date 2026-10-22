@@ -391,6 +391,8 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
       g_object_set (audioencoder,
                     "bitrate", 192000,
                     "threads", 1,
+                    "perfect-timestamp", TRUE,
+                    "hard-resync", TRUE,
                     NULL);
       break;
 
@@ -405,7 +407,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
   g_object_set (queue_mpegmux_audio,
                 "max-size-buffers", (guint) 100000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", 1000 * GST_MSECOND,
                 "leaky", 0,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
@@ -413,6 +415,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   caps = gst_caps_new_simple ("audio/mpeg",
                               "channels", G_TYPE_INT, 2,
                               "rate", G_TYPE_INT, 48000,
+                              "stream-format", G_TYPE_STRING, "adts",
                               NULL);
 
   success &= gst_element_link_many (audio_source, audioresample, audioconvert, audioencoder, aacparse, NULL);
@@ -462,6 +465,7 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   success &= gst_bin_add (bin, mpegmux);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
+                "latency", (guint64) 80 * GST_MSECOND,
                 NULL);
 
 
