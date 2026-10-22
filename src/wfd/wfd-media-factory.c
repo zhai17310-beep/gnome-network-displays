@@ -70,15 +70,16 @@ encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
       late = MAX (0, now - pts);
 
       /* Ignore the first few frames. */
-      if (pts > 100 * GST_MSECOND && (late - 80 * GST_MSECOND >= 0 || -(late - 80 * GST_MSECOND) <= pts))
+      if (pts > 100 * GST_MSECOND && (late - 50 * GST_MSECOND >= 0 || -(late - 50 * GST_MSECOND) <= pts))
         {
-          /* Align QoS underflow threshold to the 80ms pipeline latency */
-          proportion = late / (gdouble) (80 * GST_MSECOND);
+          /* We stop accepting things at more than 50ms delay;
+           * Just use late / 50ms for the long term proportion. */
+          proportion = late / (gdouble) (50 * GST_MSECOND);
 
           /* g_debug ("Sending QOS event with proportion %.2f", proportion); */
           qos_event = gst_event_new_qos (GST_QOS_TYPE_UNDERFLOW,
                                          proportion,
-                                         late - 80 * GST_MSECOND,
+                                         late - 50 * GST_MSECOND,
                                          pts);
 
           gst_element_send_event (elem, qos_event);
@@ -319,8 +320,8 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   success &= gst_element_link_many (source,
                                     scale,
                                     sinkfilter,
-                                    queue_pre_encoder,
                                     convert,
+                                    queue_pre_encoder,
                                     encoder,
                                     encoding_perf,
                                     parse,
