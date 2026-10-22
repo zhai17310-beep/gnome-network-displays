@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-20 19:59-0500\n"
+"POT-Creation-Date: 2026-10-22 17:42-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -17,7 +17,7 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: data/org.gnome.NetworkDisplays.desktop.in:2
+#: data/org.gnome.NetworkDisplays.desktop.in:3
 #: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
 msgid "GNOME Network Displays"
 msgstr ""
@@ -115,19 +115,19 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:242
+#: src/app/nd-window.c:243
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:249
+#: src/app/nd-window.c:250
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:256
+#: src/app/nd-window.c:257
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:263
+#: src/app/nd-window.c:264
 msgid "Starting to stream"
 msgstr ""
 
@@ -158,7 +158,7 @@ msgstr ""
 msgid "Connecting"
 msgstr ""
 
-#: src/nd-window.ui:166 src/nd-window.ui:237
+#: src/nd-window.ui:166 src/nd-window.ui:244
 msgid "Cancel"
 msgstr ""
 
@@ -166,27 +166,31 @@ msgstr ""
 msgid "Streaming"
 msgstr ""
 
-#: src/nd-window.ui:282
+#: src/nd-window.ui:223
+msgid "Stream Audio"
+msgstr ""
+
+#: src/nd-window.ui:289
 msgid "Error"
 msgstr ""
 
-#: src/nd-window.ui:305
+#: src/nd-window.ui:312
 msgid "Return"
 msgstr ""
 
-#: src/nd-window.ui:314
+#: src/nd-window.ui:321
 msgid ""
 "One of the following codec plugins is required for audio support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:320
+#: src/nd-window.ui:327
 msgid ""
 "One of the following codec plugins is required for video support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:336
+#: src/nd-window.ui:343
 msgid ""
 "A required firewall zone is not available and could not be installed. Please "
 "try again and enter the password when prompted or contact a system "

@@ -218,6 +218,13 @@
                                     <child>
                                       <object class="GtkLabel" id="stream_state_label"/>
                                     </child>
+                                    <child>
+                                      <object class="GtkCheckButton" id="stream_audio_check">
+                                        <property name="label" translatable="yes">Stream Audio</property>
+                                        <property name="active">True</property>
+                                        <property name="margin-start">12</property>
+                                      </object>
+                                    </child>
                                   </object>
                                 </child>
                                 <child>

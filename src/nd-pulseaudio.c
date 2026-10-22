@@ -20,6 +20,11 @@ struct _NdPulseaudio
   gchar                *uuid;
 
   pa_operation         *operation;
+
+  gchar                *sink_name;
+  gchar                *prev_default_sink;
+  gchar                *fallback_sink;
+  gboolean              stream_audio;
 };
 
 static void      nd_pulseaudio_async_initable_iface_init (GAsyncInitableIface *iface);
@@ -218,6 +223,55 @@ on_pa_nd_sink_got_info (pa_context         *c,
 }
 
 static void
+server_info_cb (pa_context *c, const pa_server_info *i, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  if (!i || !i->default_sink_name)
+    return;
+
+  /* Do not overwrite prev_default_sink with our own sink name */
+  if (!g_str_has_prefix (i->default_sink_name, ND_PA_SINK))
+    {
+      g_free (self->prev_default_sink);
+      self->prev_default_sink = g_strdup (i->default_sink_name);
+      g_debug ("NdPulseaudio: Recorded previous default sink: %s", self->prev_default_sink);
+    }
+}
+
+static void
+sink_info_list_cb (pa_context *c, const pa_sink_info *i, int eol, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  if (eol != 0 || !i || !i->name)
+    return;
+
+  if (!g_str_has_prefix (i->name, ND_PA_SINK) && !self->fallback_sink)
+    {
+      self->fallback_sink = g_strdup (i->name);
+      g_debug ("NdPulseaudio: Recorded fallback sink: %s", self->fallback_sink);
+    }
+}
+
+static void
+context_subscribe_cb (pa_context *c, pa_subscription_event_type_t t, uint32_t idx, void *userdata)
+{
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+
+  if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SERVER)
+    {
+      /* If we are NOT currently routing audio to the TV, keep prev_default_sink current */
+      if (!self->stream_audio)
+        {
+          pa_operation *op = pa_context_get_server_info (c, server_info_cb, self);
+          if (op)
+            pa_operation_unref (op);
+        }
+    }
+}
+
+static void
 nd_pulseaudio_unload_module_cb (pa_context *c, int success, void *userdata)
 {
   if (success)
@@ -227,26 +281,132 @@ nd_pulseaudio_unload_module_cb (pa_context *c, int success, void *userdata)
 }
 
 void
+nd_pulseaudio_set_stream_audio (NdPulseaudio *self, gboolean stream_audio)
+{
+  g_return_if_fail (ND_IS_PULSEAUDIO (self));
+
+  if (!self->mainloop || !self->context)
+    return;
+
+  pa_threaded_mainloop_lock (self->mainloop);
+
+  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
+    {
+      pa_threaded_mainloop_unlock (self->mainloop);
+      return;
+    }
+
+  self->stream_audio = stream_audio;
+
+  if (stream_audio)
+    {
+      if (self->sink_name)
+        {
+          g_debug ("NdPulseaudio: Enabling stream audio -> default sink: %s", self->sink_name);
+          pa_operation *op_mute = pa_context_set_sink_mute_by_name (self->context,
+                                                                    self->sink_name,
+                                                                    0,
+                                                                    NULL,
+                                                                    NULL);
+          if (op_mute)
+            pa_operation_unref (op_mute);
+
+          pa_operation *op_def = pa_context_set_default_sink (self->context,
+                                                              self->sink_name,
+                                                              NULL,
+                                                              NULL);
+          if (op_def)
+            pa_operation_unref (op_def);
+        }
+    }
+  else
+    {
+      const gchar *target = self->prev_default_sink ? self->prev_default_sink : self->fallback_sink;
+      if (target)
+        {
+          g_debug ("NdPulseaudio: Disabling stream audio -> default sink: %s", target);
+          pa_operation *op_def = pa_context_set_default_sink (self->context,
+                                                              target,
+                                                              NULL,
+                                                              NULL);
+          if (op_def)
+            pa_operation_unref (op_def);
+        }
+
+      if (self->sink_name)
+        {
+          pa_operation *op_mute = pa_context_set_sink_mute_by_name (self->context,
+                                                                    self->sink_name,
+                                                                    1,
+                                                                    NULL,
+                                                                    NULL);
+          if (op_mute)
+            pa_operation_unref (op_mute);
+        }
+    }
+
+  pa_threaded_mainloop_unlock (self->mainloop);
+}
+
+gboolean
+nd_pulseaudio_get_stream_audio (NdPulseaudio *self)
+{
+  g_return_val_if_fail (ND_IS_PULSEAUDIO (self), FALSE);
+  return self->stream_audio;
+}
+
+void
 nd_pulseaudio_unload (NdPulseaudio *self)
 {
   g_debug ("NdPulseaudio: Unloading module");
 
-  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
+  if (!self || !self->mainloop || !self->context)
     return;
-  while (pa_context_get_state (self->context) != PA_CONTEXT_READY)
-    pa_threaded_mainloop_wait (self->mainloop);
-  pa_operation *operation = pa_context_unload_module (self->context,
-                                                      self->null_module_idx,
-                                                      nd_pulseaudio_unload_module_cb,
-                                                      NULL);
-  if (!operation)
+
+  pa_threaded_mainloop_lock (self->mainloop);
+
+  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
     {
-      g_warning ("NdPulseaudio: Error unloading module operation");
+      pa_threaded_mainloop_unlock (self->mainloop);
       return;
     }
-  while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
+
+  while (pa_context_get_state (self->context) != PA_CONTEXT_READY)
     pa_threaded_mainloop_wait (self->mainloop);
-  pa_operation_unref (operation);
+
+  /* Restore previous default sink if needed before unloading */
+  const gchar *target = self->prev_default_sink ? self->prev_default_sink : self->fallback_sink;
+  if (target)
+    {
+      g_debug ("NdPulseaudio: Restoring default sink to %s before unload", target);
+      pa_operation *op_restore = pa_context_set_default_sink (self->context, target, NULL, NULL);
+      if (op_restore)
+        {
+          while (pa_operation_get_state (op_restore) == PA_OPERATION_RUNNING)
+            pa_threaded_mainloop_wait (self->mainloop);
+          pa_operation_unref (op_restore);
+        }
+    }
+
+  if (self->null_module_idx != PA_INVALID_INDEX)
+    {
+      pa_operation *operation = pa_context_unload_module (self->context,
+                                                          self->null_module_idx,
+                                                          nd_pulseaudio_unload_module_cb,
+                                                          NULL);
+      if (!operation)
+        {
+          g_warning ("NdPulseaudio: Error unloading module operation");
+          pa_threaded_mainloop_unlock (self->mainloop);
+          return;
+        }
+      while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
+        pa_threaded_mainloop_wait (self->mainloop);
+      pa_operation_unref (operation);
+      self->null_module_idx = PA_INVALID_INDEX;
+    }
+
+  pa_threaded_mainloop_unlock (self->mainloop);
 }
 
 static void
@@ -268,10 +428,32 @@ nd_pulseaudio_state_cb (pa_context *context,
         if (!self->init_task)
           return;
 
+        if (!self->sink_name)
+          self->sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
+
+        pa_context_set_subscribe_callback (self->context, context_subscribe_cb, self);
+        pa_operation *op_sub = pa_context_subscribe (self->context,
+                                                     PA_SUBSCRIPTION_MASK_SERVER,
+                                                     NULL,
+                                                     NULL);
+        if (op_sub)
+          pa_operation_unref (op_sub);
+
+        pa_operation *op_info = pa_context_get_server_info (self->context,
+                                                            server_info_cb,
+                                                            self);
+        if (op_info)
+          pa_operation_unref (op_info);
+
+        pa_operation *op_list = pa_context_get_sink_info_list (self->context,
+                                                               sink_info_list_cb,
+                                                               self);
+        if (op_list)
+          pa_operation_unref (op_list);
+
         g_debug ("NdPulseaudio: Querying sink info by name");
-        g_autofree gchar *sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
         self->operation = pa_context_get_sink_info_by_name (self->context,
-                                                            sink_name,
+                                                            self->sink_name,
                                                             on_pa_nd_sink_got_info,
                                                             self);
         break;
@@ -390,6 +572,9 @@ nd_pulseaudio_finalize (GObject *object)
   g_clear_pointer (&self->mainloop, pa_threaded_mainloop_free);
   g_clear_pointer (&self->name, g_free);
   g_clear_pointer (&self->uuid, g_free);
+  g_clear_pointer (&self->sink_name, g_free);
+  g_clear_pointer (&self->prev_default_sink, g_free);
+  g_clear_pointer (&self->fallback_sink, g_free);
 
   G_OBJECT_CLASS (nd_pulseaudio_parent_class)->finalize (object);
 }
