@@ -374,7 +374,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   g_object_set (queue_audio_capture,
                 "max-size-buffers", (guint) 0,
                 "max-size-bytes", (guint) 0,
-                "max-size-time", (guint64) 200 * GST_MSECOND,
+                "max-size-time", (guint64) 1000 * GST_MSECOND,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_audio_capture);
 

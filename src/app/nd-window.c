@@ -139,6 +139,7 @@ nd_window_screencast_get_source (NdWindow * self)
                 "fd", xdp_session_open_pipewire_remote (self->session),
                 "path", path_str,
                 "do-timestamp", TRUE,
+                "keepalive-time", 33, /* Periodically send last buffer every 33ms on idle/static screen to prevent mpegtsmux PCR stalls and audio starvation */
                 NULL);
 
   gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
