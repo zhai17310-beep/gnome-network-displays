@@ -145,31 +145,10 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   g_assert (source);
   success &= gst_bin_add (bin, source);
 
-  convert = gst_element_factory_make ("videoconvert", "wfd-videoconvert");
-  g_object_set (convert,
+  scale = gst_element_factory_make ("videoscale", "wfd-scale");
+  g_object_set (scale,
                 "qos", TRUE,
                 NULL);
-  success &= gst_bin_add (bin, convert);
-
-  if (wfd_media_factory_profiles[self->factory_profile].video_encoder == ELEMENT_VAH264 &&
-      gst_element_factory_find ("vapostproc"))
-    {
-      scale = gst_element_factory_make ("vapostproc", "wfd-scale");
-    }
-
-  if (scale)
-    {
-      g_object_set (scale,
-                    "qos", TRUE,
-                    NULL);
-    }
-  else
-    {
-      scale = gst_element_factory_make ("videoscale", "wfd-scale");
-      g_object_set (scale,
-                    "qos", TRUE,
-                    NULL);
-    }
   success &= gst_bin_add (bin, scale);
 
   caps = gst_caps_new_simple ("video/x-raw",
@@ -177,9 +156,6 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                               "width", G_TYPE_INT, 1920,
                               "height", G_TYPE_INT, 1080,
                               NULL);
-  GstCaps *caps_any = gst_caps_copy (caps);
-  gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
-  gst_caps_append (caps, caps_any);
 
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
@@ -187,6 +163,12 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 "caps", caps,
                 NULL);
   g_clear_pointer (&caps, gst_caps_unref);
+
+  convert = gst_element_factory_make ("videoconvert", "wfd-videoconvert");
+  g_object_set (convert,
+                "qos", TRUE,
+                NULL);
+  success &= gst_bin_add (bin, convert);
 
   queue_pre_encoder = gst_element_factory_make ("queue", "wfd-pre-encoder-queue");
   g_object_set (queue_pre_encoder,
@@ -335,9 +317,9 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
 
   success &= gst_element_link_many (source,
-                                    convert,
                                     scale,
                                     sinkfilter,
+                                    convert,
                                     queue_pre_encoder,
                                     encoder,
                                     encoding_perf,
@@ -667,9 +649,6 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                               "width", G_TYPE_INT, resolution->width,
                               "height", G_TYPE_INT, resolution->height,
                               NULL);
-  GstCaps *caps_any = gst_caps_copy (caps);
-  gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
-  gst_caps_append (caps, caps_any);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
   g_object_set (sinkfilter,
@@ -736,6 +715,12 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
         g_object_set (encoder, "rate-control", 4, NULL); /* VBR: allows decoder buffers to drain */
       if (g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "target-percentage"))
         g_object_set (encoder, "target-percentage", 66, NULL);
+      if (g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "cpb-size"))
+        {
+          /* Clamp CPB buffer to max_bitrate / 2 (~500ms), preventing the default 23,500 Kb (7.8s) buffer */
+          guint cpb_size_kb = MAX (100, bitrate_kbit / 2);
+          g_object_set (encoder, "cpb-size", cpb_size_kb, NULL);
+        }
 
       g_object_set (encoder,
                     "key-int-max", (guint) gop_size,
@@ -756,6 +741,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
 
       if (g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "rate-control"))
         g_object_set (encoder, "rate-control", 4, NULL);
+
+      if (g_object_class_find_property (G_OBJECT_GET_CLASS (encoder), "cpb-length"))
+        g_object_set (encoder, "cpb-length", 80, NULL);
 
       g_object_set (encoder,
                     "keyframe-period", (guint) gop_size,
