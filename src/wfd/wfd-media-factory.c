@@ -69,16 +69,15 @@ encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
 
       late = MAX (0, now - pts);
 
-      /* Ignore the first few frames. */
-      if (pts > 100 * GST_MSECOND && (late - 150 * GST_MSECOND >= 0 || -(late - 150 * GST_MSECOND) <= pts))
+      /* Only signal underflow when delay genuinely exceeds 200ms to prevent false drop cascades under normal video playback */
+      if (pts > 100 * GST_MSECOND && late > 200 * GST_MSECOND)
         {
-          /* Only signal underflow when delay exceeds 150ms to prevent false drop cascades under normal video playback */
-          proportion = late / (gdouble) (150 * GST_MSECOND);
+          proportion = late / (gdouble) (200 * GST_MSECOND);
 
           /* g_debug ("Sending QOS event with proportion %.2f", proportion); */
           qos_event = gst_event_new_qos (GST_QOS_TYPE_UNDERFLOW,
                                          proportion,
-                                         late - 150 * GST_MSECOND,
+                                         late - 200 * GST_MSECOND,
                                          pts);
 
           gst_element_send_event (elem, qos_event);
@@ -527,9 +526,9 @@ wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *m
 
   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
 
-  /* 80ms pipeline latency allows the lowest possible glass-to-glass delay
-   * while giving ample headroom for audio capture and 30fps video frames. */
-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 80 * GST_MSECOND);
+  /* 250ms pipeline latency allows audio and video packets to interleave without
+   * dropping buffers when 1080p video playback or keyframe encoding spikes. */
+  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 250 * GST_MSECOND);
 
 
   return pipeline;
