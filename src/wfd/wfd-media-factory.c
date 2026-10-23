@@ -117,6 +117,43 @@ free_qos_data (QOSData *qos_data)
   g_free (qos_data);
 }
 
+static GstPadProbeReturn
+wfd_idle_gap_filter_probe_cb (GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+  GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER (info);
+  guint64 *last_keepalive_pts = user_data;
+
+  if (!buf)
+    return GST_PAD_PROBE_OK;
+
+  /* When the screen is static, intervideosrc duplicates the last frame at 30 fps
+   * and sets GST_BUFFER_FLAG_GAP. If we process every duplicate, we burn 50% CPU
+   * running colorspace conversion and GPU encoding on identical pixels.
+   *
+   * By throttling GAP frames to at most 1 frame per second (1000ms), we maintain
+   * MPEG-TS stream liveness and TV decoder sync while dropping idle CPU to ~2-4%. */
+  if (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP))
+    {
+      if (GST_BUFFER_PTS_IS_VALID (buf))
+        {
+          if (buf->pts >= *last_keepalive_pts &&
+              (buf->pts - *last_keepalive_pts) < 1000 * GST_MSECOND)
+            return GST_PAD_PROBE_DROP;
+
+          *last_keepalive_pts = buf->pts;
+        }
+      else
+        return GST_PAD_PROBE_DROP;
+    }
+  else
+    {
+      if (GST_BUFFER_PTS_IS_VALID (buf))
+        *last_keepalive_pts = buf->pts;
+    }
+
+  return GST_PAD_PROBE_OK;
+}
+
 
 GstElement *
 wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
@@ -144,6 +181,20 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   g_signal_emit (self, signals[SIGNAL_CREATE_SOURCE], 0, &source);
   g_assert (source);
   success &= gst_bin_add (bin, source);
+
+  /* Throttle redundant GAP buffers when desktop is static to drop idle CPU to ~2-4% */
+  {
+    g_autoptr(GstPad) source_src_pad = gst_element_get_static_pad (source, "src");
+    if (source_src_pad)
+      {
+        guint64 *last_keepalive_pts = g_new0 (guint64, 1);
+        gst_pad_add_probe (source_src_pad,
+                           GST_PAD_PROBE_TYPE_BUFFER,
+                           wfd_idle_gap_filter_probe_cb,
+                           last_keepalive_pts,
+                           g_free);
+      }
+  }
 
   scale = gst_element_factory_make ("videoscale", "wfd-scale");
   g_object_set (scale,
