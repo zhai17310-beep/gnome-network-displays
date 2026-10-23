@@ -69,15 +69,15 @@ encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
 
       late = MAX (0, now - pts);
 
-      /* Only signal underflow when delay genuinely exceeds 200ms to prevent false drop cascades under normal video playback */
-      if (pts > 100 * GST_MSECOND && late > 200 * GST_MSECOND)
+      /* Only signal underflow when delay genuinely exceeds 500ms to avoid false drop cascades during normal video playback */
+      if (pts > 100 * GST_MSECOND && late > 500 * GST_MSECOND)
         {
-          proportion = late / (gdouble) (200 * GST_MSECOND);
+          proportion = late / (gdouble) (500 * GST_MSECOND);
 
           /* g_debug ("Sending QOS event with proportion %.2f", proportion); */
           qos_event = gst_event_new_qos (GST_QOS_TYPE_UNDERFLOW,
                                          proportion,
-                                         late - 200 * GST_MSECOND,
+                                         late - 500 * GST_MSECOND,
                                          pts);
 
           gst_element_send_event (elem, qos_event);
@@ -398,7 +398,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
       g_object_set (audioencoder,
                     "bitrate", 192000,
                     "threads", 1,
-                    "perfect-timestamp", TRUE,
+                    "perfect-timestamp", FALSE,
                     "aac-coder", 2, /* 2 = fast search */
                     NULL);
       break;
@@ -526,9 +526,9 @@ wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *m
 
   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
 
-  /* 250ms pipeline latency allows audio and video packets to interleave without
-   * dropping buffers when 1080p video playback or keyframe encoding spikes. */
-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 250 * GST_MSECOND);
+  /* 80ms pipeline latency allows the lowest possible glass-to-glass delay
+   * while giving ample headroom for audio capture and 30fps video frames. */
+  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 80 * GST_MSECOND);
 
 
   return pipeline;
@@ -544,24 +544,26 @@ wfd_calculate_bitrate_kbit (WfdParams *params)
 
   if (safe_mode)
     {
-      /* Shipped behavior: limit initial video bitrate to 512kByte/s (4096 kbit/s) */
-      bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
+      bitrate_kbit = MIN (bitrate_kbit, 3072);
     }
   else
     {
       guint pixels = resolution ? (resolution->width * resolution->height) : (1920 * 1080);
-      if (pixels > 1920 * 1080)
+      guint target_kbit;
+
+      if (pixels <= 1920 * 1080)
         {
-          /* Scale bitrate with resolution for 1440p / 4K UHD up to 20 Mbps or codec limit */
-          guint scaled_kbit = (guint) (((guint64) 4608 * pixels) / (1920 * 1080));
-          scaled_kbit = MIN (scaled_kbit, 20000);
-          bitrate_kbit = MIN (bitrate_kbit, scaled_kbit);
+          /* ~3 Mbps (3072 kbit/s) at 1080p (2K) */
+          target_kbit = 3072;
         }
       else
         {
-          /* 4.5 Mbps (4608 kbit/s): High Profile CABAC delivers crisp 1080p desktop text within TV decoder limits */
-          bitrate_kbit = MIN (bitrate_kbit, 4608);
+          /* Scale linearly to ~6 Mbps (6144 kbit/s) at 4K UHD (3840x2160) */
+          target_kbit = (guint) (3072 + ((guint64) (6144 - 3072) * (pixels - 1920 * 1080)) / (3840 * 2160 - 1920 * 1080));
+          target_kbit = MIN (target_kbit, 6144);
         }
+
+      bitrate_kbit = MIN (bitrate_kbit, target_kbit);
     }
 
   return bitrate_kbit;
