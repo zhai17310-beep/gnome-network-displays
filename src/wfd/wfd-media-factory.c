@@ -127,7 +127,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
   QOSData *qos_data;
 
-  GstElement *scale = NULL;
+  GstElement *scale;
   GstElement *sinkfilter;
   GstElement *convert;
   GstElement *queue_pre_encoder;
@@ -149,10 +149,6 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
       gst_element_factory_find ("vapostproc"))
     {
       scale = gst_element_factory_make ("vapostproc", "wfd-scale");
-    }
-
-  if (scale)
-    {
       g_object_set (scale,
                     "qos", TRUE,
                     NULL);
