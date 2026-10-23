@@ -178,7 +178,7 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
 {
   g_autoptr(GstCaps) caps = NULL;
   GstBin *bin;
-  GstElement *src, *filter, *dst, *res;
+  GstElement *src, *filter;
 
   g_debug ("NdStream: Sink create source cb");
 
@@ -190,16 +190,6 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
 
   gst_bin_add (bin, src);
 
-  dst = gst_element_factory_make ("intervideosink", "inter video sink");
-  if (!dst)
-    g_error ("NdStream: Error creating intervideosink, missing dependency!");
-  g_object_set (dst,
-                "channel", "nd-inter-video",
-                "max-lateness", (gint64) - 1,
-                "sync", FALSE,
-                NULL);
-  gst_bin_add (bin, dst);
-
   if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL)
     {
       /* Initial caps for virtual display */
@@ -208,6 +198,10 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
                                   "width", G_TYPE_INT, 1920,
                                   "height", G_TYPE_INT, 1080,
                                   NULL);
+      GstCaps *caps_any = gst_caps_copy (caps);
+      gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
+      gst_caps_append (caps, caps_any);
+
       filter = gst_element_factory_make ("capsfilter", "srcfilter");
       gst_bin_add (bin, filter);
       g_object_set (filter,
@@ -215,24 +209,17 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
                     NULL);
       g_clear_pointer (&caps, gst_caps_unref);
 
-      gst_element_link_many (src, filter, dst, NULL);
+      gst_element_link (src, filter);
+      g_autoptr(GstPad) pad = gst_element_get_static_pad (filter, "src");
+      gst_element_add_pad (GST_ELEMENT (bin),
+                           gst_ghost_pad_new ("src", pad));
     }
   else
-    gst_element_link_many (src, dst, NULL);
-
-  res = gst_element_factory_make ("intervideosrc", "screencastsrc");
-  g_object_set (res,
-                "do-timestamp", FALSE,
-                "timeout", (guint64) G_MAXUINT64,
-                "channel", "nd-inter-video",
-                NULL);
-
-  gst_bin_add (bin, res);
-
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (res,
-                                                                      "src")));
+    {
+      g_autoptr(GstPad) pad = gst_element_get_static_pad (src, "src");
+      gst_element_add_pad (GST_ELEMENT (bin),
+                           gst_ghost_pad_new ("src", pad));
+    }
 
   g_object_ref_sink (bin);
   return GST_ELEMENT (bin);
