@@ -70,16 +70,15 @@ encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
       late = MAX (0, now - pts);
 
       /* Ignore the first few frames. */
-      if (pts > 100 * GST_MSECOND && (late - 50 * GST_MSECOND >= 0 || -(late - 50 * GST_MSECOND) <= pts))
+      if (pts > 100 * GST_MSECOND && (late - 150 * GST_MSECOND >= 0 || -(late - 150 * GST_MSECOND) <= pts))
         {
-          /* We stop accepting things at more than 50ms delay;
-           * Just use late / 50ms for the long term proportion. */
-          proportion = late / (gdouble) (50 * GST_MSECOND);
+          /* Only signal underflow when delay exceeds 150ms to prevent false drop cascades under normal video playback */
+          proportion = late / (gdouble) (150 * GST_MSECOND);
 
           /* g_debug ("Sending QOS event with proportion %.2f", proportion); */
           qos_event = gst_event_new_qos (GST_QOS_TYPE_UNDERFLOW,
                                          proportion,
-                                         late - 50 * GST_MSECOND,
+                                         late - 150 * GST_MSECOND,
                                          pts);
 
           gst_element_send_event (elem, qos_event);
@@ -357,6 +356,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   g_autoptr(GstCaps) caps = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
 
+  GstElement *queue_audio_capture;
   GstElement *audioencoder;
   GstElement *audioresample;
   GstElement *audioconvert;
@@ -369,6 +369,14 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   gst_element_set_locked_state (GST_ELEMENT (audio_pipeline), TRUE);
 
   success &= gst_bin_add (audio_pipeline, audio_source);
+
+  queue_audio_capture = gst_element_factory_make ("queue", "wfd-audio-capture-queue");
+  g_object_set (queue_audio_capture,
+                "max-size-buffers", (guint) 0,
+                "max-size-bytes", (guint) 0,
+                "max-size-time", (guint64) 200 * GST_MSECOND,
+                NULL);
+  success &= gst_bin_add (audio_pipeline, queue_audio_capture);
 
   audioresample = gst_element_factory_make ("audioresample", "wfd-audio-resample");
   success &= gst_bin_add (audio_pipeline, audioresample);
@@ -392,7 +400,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
                     "bitrate", 192000,
                     "threads", 1,
                     "perfect-timestamp", TRUE,
-                    "hard-resync", TRUE,
+                    "aac-coder", 2, /* 2 = fast search */
                     NULL);
       break;
 
@@ -418,7 +426,7 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
                               "stream-format", G_TYPE_STRING, "adts",
                               NULL);
 
-  success &= gst_element_link_many (audio_source, audioresample, audioconvert, audioencoder, aacparse, NULL);
+  success &= gst_element_link_many (audio_source, queue_audio_capture, audioresample, audioconvert, audioencoder, aacparse, NULL);
   success &= gst_element_link_filtered (aacparse, queue_mpegmux_audio, caps);
   g_clear_pointer (&caps, gst_caps_unref);
 
