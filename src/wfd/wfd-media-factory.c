@@ -655,9 +655,6 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                                   "width", G_TYPE_INT, resolution->width,
                                   "height", G_TYPE_INT, resolution->height,
                                   NULL);
-      GstCaps *caps_any = gst_caps_copy (caps);
-      gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
-      gst_caps_append (caps, caps_any);
 
       g_object_set (srcfilter,
                     "caps", caps,
