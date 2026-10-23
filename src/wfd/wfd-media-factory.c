@@ -145,10 +145,26 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   g_assert (source);
   success &= gst_bin_add (bin, source);
 
-  scale = gst_element_factory_make ("videoscale", "wfd-scale");
-  g_object_set (scale,
-                "qos", TRUE,
-                NULL);
+  if (wfd_media_factory_profiles[self->factory_profile].video_encoder == ELEMENT_VAH264 &&
+      gst_element_factory_find ("vapostproc"))
+    {
+      scale = gst_element_factory_make ("vapostproc", "wfd-scale");
+      g_object_set (scale,
+                    "qos", TRUE,
+                    NULL);
+      convert = gst_element_factory_make ("identity", "wfd-videoconvert");
+    }
+  else
+    {
+      scale = gst_element_factory_make ("videoscale", "wfd-scale");
+      g_object_set (scale,
+                    "qos", TRUE,
+                    NULL);
+      convert = gst_element_factory_make ("videoconvert", "wfd-videoconvert");
+      g_object_set (convert,
+                    "qos", TRUE,
+                    NULL);
+    }
   success &= gst_bin_add (bin, scale);
 
   caps = gst_caps_new_simple ("video/x-raw",
@@ -156,6 +172,10 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                               "width", G_TYPE_INT, 1920,
                               "height", G_TYPE_INT, 1080,
                               NULL);
+  GstCaps *caps_any = gst_caps_copy (caps);
+  gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
+  gst_caps_append (caps, caps_any);
+
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -163,10 +183,6 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
   g_clear_pointer (&caps, gst_caps_unref);
 
-  convert = gst_element_factory_make ("videoconvert", "wfd-videoconvert");
-  g_object_set (convert,
-                "qos", TRUE,
-                NULL);
   success &= gst_bin_add (bin, convert);
 
   queue_pre_encoder = gst_element_factory_make ("queue", "wfd-pre-encoder-queue");
@@ -636,6 +652,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                                   "width", G_TYPE_INT, resolution->width,
                                   "height", G_TYPE_INT, resolution->height,
                                   NULL);
+      GstCaps *caps_any = gst_caps_copy (caps);
+      gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
+      gst_caps_append (caps, caps_any);
 
       g_object_set (srcfilter,
                     "caps", caps,
@@ -648,6 +667,9 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
                               "width", G_TYPE_INT, resolution->width,
                               "height", G_TYPE_INT, resolution->height,
                               NULL);
+  GstCaps *caps_any = gst_caps_copy (caps);
+  gst_caps_set_features_simple (caps_any, gst_caps_features_new_any ());
+  gst_caps_append (caps, caps_any);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
   g_object_set (sinkfilter,
