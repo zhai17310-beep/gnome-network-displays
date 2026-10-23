@@ -272,12 +272,11 @@ context_subscribe_cb (pa_context *c, pa_subscription_event_type_t t, uint32_t id
 }
 
 static void
-nd_pulseaudio_unload_module_cb (pa_context *c, int success, void *userdata)
+nd_pulseaudio_op_signal_cb (pa_context *c, int success, void *userdata)
 {
-  if (success)
-    g_info ("NdPulseaudio: Module unloaded");
-  else
-    g_warning ("NdPulseaudio: Error unloading module");
+  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
+  if (self && self->mainloop)
+    pa_threaded_mainloop_signal (self->mainloop, 0);
 }
 
 void
@@ -379,7 +378,10 @@ nd_pulseaudio_unload (NdPulseaudio *self)
   if (target)
     {
       g_debug ("NdPulseaudio: Restoring default sink to %s before unload", target);
-      pa_operation *op_restore = pa_context_set_default_sink (self->context, target, NULL, NULL);
+      pa_operation *op_restore = pa_context_set_default_sink (self->context,
+                                                             target,
+                                                             nd_pulseaudio_op_signal_cb,
+                                                             self);
       if (op_restore)
         {
           while (pa_operation_get_state (op_restore) == PA_OPERATION_RUNNING)
@@ -392,17 +394,14 @@ nd_pulseaudio_unload (NdPulseaudio *self)
     {
       pa_operation *operation = pa_context_unload_module (self->context,
                                                           self->null_module_idx,
-                                                          nd_pulseaudio_unload_module_cb,
-                                                          NULL);
-      if (!operation)
+                                                          nd_pulseaudio_op_signal_cb,
+                                                          self);
+      if (operation)
         {
-          g_warning ("NdPulseaudio: Error unloading module operation");
-          pa_threaded_mainloop_unlock (self->mainloop);
-          return;
+          while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
+            pa_threaded_mainloop_wait (self->mainloop);
+          pa_operation_unref (operation);
         }
-      while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
-        pa_threaded_mainloop_wait (self->mainloop);
-      pa_operation_unref (operation);
       self->null_module_idx = PA_INVALID_INDEX;
     }
 
