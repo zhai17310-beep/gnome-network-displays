@@ -496,6 +496,79 @@ p2p_connected (GObject      *source_object,
 }
 
 static void
+ensure_wpa_supplicant_p2p_join (NdWFDP2PSink *self)
+{
+  const gchar *peer_hw_addr = NULL;
+  g_autofree gchar *peer_hex = NULL;
+  g_autofree gchar *cmd = NULL;
+  g_autoptr(GError) error = NULL;
+
+  peer_hw_addr = nm_wifi_p2p_peer_get_hw_address (self->nm_peer);
+  if (!peer_hw_addr)
+    return;
+
+  /* Convert "BE:5C:17:D3:37:9F" -> "be5c17d3379f" */
+  {
+    GString *s = g_string_new (NULL);
+    for (const gchar *p = peer_hw_addr; *p; p++)
+      {
+        if (*p != ':')
+          g_string_append_c (s, g_ascii_tolower (*p));
+      }
+    peer_hex = g_string_free (s, FALSE);
+  }
+
+  /* Check if the helper script is installed before running */
+  g_autofree gchar *helper_path = g_build_filename (g_get_home_dir (), ".local", "libexec", "nd-p2p-join-helper", NULL);
+  if (!g_file_test (helper_path, G_FILE_TEST_IS_EXECUTABLE))
+    {
+      g_clear_pointer (&helper_path, g_free);
+      helper_path = g_strdup ("/usr/local/libexec/nd-p2p-join-helper");
+      if (!g_file_test (helper_path, G_FILE_TEST_IS_EXECUTABLE))
+        return;
+    }
+
+  /* Run the wpa_supplicant D-Bus helper script asynchronously under `sg netdev`
+   * so the main GUI process keeps its normal primary GID (allowing xdg-desktop-portal
+   * to read /proc/pid/root) and never blocks the GLib main loop while scanning/joining. */
+  cmd = g_strdup_printf ("sg netdev -c \"%s '%s' '%s'\"",
+                         helper_path,
+                         g_get_host_name (),
+                         peer_hex);
+
+  g_message ("NdWfdP2PSink: Spawning async P2P join helper for peer %s (%s)", peer_hw_addr, peer_hex);
+
+  if (!g_spawn_command_line_async (cmd, &error))
+    {
+      g_warning ("NdWfdP2PSink: Failed to spawn P2P join helper: %s", error->message);
+      return;
+    }
+}
+
+static gboolean
+trigger_p2p_join_timeout_cb (gpointer user_data)
+{
+  NdWFDP2PSink *self = ND_WFD_P2P_SINK (user_data);
+
+  if ((self->state == ND_SINK_STATE_WAIT_P2P || self->state == ND_SINK_STATE_WAIT_SOCKET) && self->nm_device)
+    {
+      NMDeviceState dev_state = nm_device_get_state (self->nm_device);
+      g_message ("NdWfdP2PSink: Checking P2P device state=%d (sink state=0x%x)", dev_state, self->state);
+      if (dev_state == NM_DEVICE_STATE_CONFIG)
+        {
+          ensure_wpa_supplicant_p2p_join (self);
+          return G_SOURCE_REMOVE;
+        }
+      else if (dev_state < NM_DEVICE_STATE_CONFIG)
+        {
+          return G_SOURCE_CONTINUE;
+        }
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
 firewall_ready (GObject      *source_object,
                 GAsyncResult *res,
                 gpointer      user_data)
@@ -582,6 +655,12 @@ firewall_ready (GObject      *source_object,
                                           self->cancellable,
                                           p2p_connected,
                                           self);
+
+  g_timeout_add_full (G_PRIORITY_DEFAULT,
+                      200,
+                      trigger_p2p_join_timeout_cb,
+                      g_object_ref (self),
+                      g_object_unref);
 }
 
 static NdSink *

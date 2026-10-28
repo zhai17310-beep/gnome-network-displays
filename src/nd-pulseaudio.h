@@ -14,6 +14,9 @@ NdPulseaudio *nd_pulseaudio_new (gchar * name, gchar * uuid);
 
 GstElement           *nd_pulseaudio_get_source (NdPulseaudio *self);
 
+void  nd_pulseaudio_set_stream_audio (NdPulseaudio *self, gboolean stream_audio);
+gboolean nd_pulseaudio_get_stream_audio (NdPulseaudio *self);
+
 void  nd_pulseaudio_unload (NdPulseaudio *self);
 
 G_END_DECLS

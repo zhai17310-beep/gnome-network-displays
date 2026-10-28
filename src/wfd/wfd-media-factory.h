@@ -93,6 +93,8 @@ GstElement * wfd_media_factory_create_video_element (WfdMediaFactory *self,
 GstBin * wfd_media_factory_create_audio_element (WfdMediaFactory *self);
 WfdMediaQuirks wfd_configure_media_element (GstBin    *bin,
                                             WfdParams *params);
+guint wfd_calculate_bitrate_kbit (WfdParams *params);
+guint wfd_calculate_socket_buffer_size (guint bitrate_kbit);
 void wfd_media_factory_finalize (GObject *object);
 
 G_END_DECLS

@@ -43,6 +43,9 @@ void           wfd_params_from_sink (WfdParams    *self,
                                      const guint8 *body,
                                      gsize         body_size);
 
+void           wfd_set_safe_mode (gboolean enabled);
+gboolean       wfd_get_safe_mode (void);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (WfdParams, wfd_params_free)
 
 G_END_DECLS

@@ -229,10 +229,9 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
 
   gst_bin_add (bin, res);
 
+  g_autoptr(GstPad) pad = gst_element_get_static_pad (res, "src");
   gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (res,
-                                                                      "src")));
+                       gst_ghost_pad_new ("src", pad));
 
   g_object_ref_sink (bin);
   return GST_ELEMENT (bin);

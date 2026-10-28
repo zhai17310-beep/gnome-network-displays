@@ -29,6 +29,7 @@
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
 #include "nd-window.h"
+#include "wfd/wfd-params.h"
 
 #ifdef HAVE_AVAHI
 #include <avahi-gobject/ga-client.h>
@@ -66,6 +67,7 @@ struct _NdWindow
 
   GtkListBox      *find_sink_list;
   NdSinkListModel *find_sink_list_model;
+  GtkCheckButton  *safe_mode_check;
 
   GtkListBox      *connect_sink_list;
   GListStore      *connect_sink_list_model;
@@ -78,6 +80,7 @@ struct _NdWindow
 
   GtkLabel        *stream_state_label;
   GtkButton       *stream_cancel;
+  GtkCheckButton  *stream_audio_check;
 
   NdCodecInstall  *codec_install_video;
   NdCodecInstall  *codec_install_audio;
@@ -175,8 +178,9 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
   if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL)
     {
       /* Initial caps for virtual display */
+      gint init_fps = wfd_get_safe_mode () ? 30 : 60;
       caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, 30, 1,
+                                  "max-framerate", GST_TYPE_FRACTION, init_fps, 1,
                                   "width", G_TYPE_INT, 1920,
                                   "height", G_TYPE_INT, 1080,
                                   NULL);
@@ -201,10 +205,9 @@ sink_create_source_cb (NdWindow * self, NdSink * sink)
 
   gst_bin_add (bin, res);
 
+  g_autoptr(GstPad) pad = gst_element_get_static_pad (res, "src");
   gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (res,
-                                                                      "src")));
+                       gst_ghost_pad_new ("src", pad));
 
   g_object_ref_sink (bin);
   return GST_ELEMENT (bin);
@@ -270,9 +273,16 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       g_list_store_append (self->stream_sink_list_model, self->stream_sink);
 
       gtk_stack_set_visible_child_name (self->step_stack, "stream");
+
+      if (self->pulse && self->stream_audio_check)
+        nd_pulseaudio_set_stream_audio (self->pulse,
+                                       gtk_check_button_get_active (self->stream_audio_check));
       break;
 
     case ND_SINK_STATE_ERROR:
+      if (self->pulse)
+        nd_pulseaudio_set_stream_audio (self->pulse, FALSE);
+
       g_list_store_remove_all (self->connect_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
@@ -283,6 +293,9 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       break;
 
     case ND_SINK_STATE_DISCONNECTED:
+      if (self->pulse)
+        nd_pulseaudio_set_stream_audio (self->pulse, FALSE);
+
       g_list_store_remove_all (self->connect_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
@@ -344,6 +357,9 @@ static void
 session_closed_cb (NdWindow *self)
 {
   g_debug ("Session closed");
+  if (self->pulse)
+    nd_pulseaudio_set_stream_audio (self->pulse, FALSE);
+
   if (self->stream_sink)
     nd_sink_stop_stream (self->stream_sink);
 
@@ -521,18 +537,44 @@ gnome_nd_window_constructed (GObject *obj)
 #endif
 }
 
+static gboolean
+gnome_nd_window_close_request_cb (GtkWindow *window)
+{
+  NdWindow *self = ND_WINDOW (window);
+
+  g_debug ("NdWindow: close-request received; stopping stream and portal session");
+
+  if (self->pulse)
+    nd_pulseaudio_set_stream_audio (self->pulse, FALSE);
+
+  if (self->stream_sink)
+    nd_sink_stop_stream (self->stream_sink);
+
+  if (self->session)
+    xdp_session_close (self->session);
+
+  return FALSE;
+}
+
 static void
 gnome_nd_window_finalize (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
 
-  g_cancellable_cancel (self->cancellable);
-  g_clear_object (&self->cancellable);
+  if (self->cancellable)
+    {
+      g_cancellable_cancel (self->cancellable);
+      g_clear_object (&self->cancellable);
+    }
   nd_pulseaudio_unload (self->pulse);
   g_clear_object (&self->portal);
   g_clear_object (&self->pulse);
 
-  g_clear_object (&self->stream_sink);
+  if (self->stream_sink)
+    {
+      nd_sink_stop_stream (self->stream_sink);
+      g_clear_object (&self->stream_sink);
+    }
 
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
@@ -540,13 +582,14 @@ gnome_nd_window_finalize (GObject *obj)
   g_clear_object (&self->avahi_client);
 #endif
 
-  g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
+  if (self->sink_property_bindings)
+    g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
 
   if (self->session)
-    xdp_session_close (self->session);
-
-  if (self->session)
-    g_clear_object (&self->session);
+    {
+      xdp_session_close (self->session);
+      g_clear_object (&self->session);
+    }
 
   G_OBJECT_CLASS (gnome_nd_window_parent_class)->finalize (obj);
 }
@@ -555,6 +598,24 @@ static void
 gnome_nd_window_dispose (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
+
+  if (self->cancellable)
+    g_cancellable_cancel (self->cancellable);
+
+  if (self->stream_sink)
+    {
+      nd_sink_stop_stream (self->stream_sink);
+      g_clear_object (&self->stream_sink);
+    }
+
+  if (self->session)
+    {
+      xdp_session_close (self->session);
+      g_clear_object (&self->session);
+    }
+
+  if (self->sink_property_bindings)
+    g_clear_pointer (&self->sink_property_bindings, g_ptr_array_unref);
 
 #ifdef HAVE_AVAHI
   g_object_run_dispose (G_OBJECT (self->avahi_client));
@@ -579,6 +640,7 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, has_providers_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, step_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, find_sink_list);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, safe_mode_check);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_cancel);
@@ -586,10 +648,72 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, codec_install_audio);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, codec_install_video);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_audio_check);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_cancel);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_firewall_zone);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_return);
+}
+
+static gchar *
+get_settings_path (void)
+{
+  return g_build_filename (g_get_user_config_dir (),
+                           "gnome-network-displays",
+                           "settings.ini",
+                           NULL);
+}
+
+static gboolean
+load_stream_audio_setting (void)
+{
+  g_autofree gchar *path = get_settings_path ();
+  g_autoptr(GKeyFile) key_file = g_key_file_new ();
+
+  if (g_key_file_load_from_file (key_file, path, G_KEY_FILE_NONE, NULL))
+    {
+      if (g_key_file_has_key (key_file, "Audio", "stream_audio", NULL))
+        return g_key_file_get_boolean (key_file, "Audio", "stream_audio", NULL);
+    }
+
+  return TRUE; /* Default to TRUE */
+}
+
+static void
+save_stream_audio_setting (gboolean stream_audio)
+{
+  g_autofree gchar *path = get_settings_path ();
+  g_autofree gchar *dir = g_path_get_dirname (path);
+  g_autoptr(GKeyFile) key_file = g_key_file_new ();
+  g_autoptr(GError) error = NULL;
+
+  g_mkdir_with_parents (dir, 0755);
+  g_key_file_load_from_file (key_file, path, G_KEY_FILE_NONE, NULL);
+  g_key_file_set_boolean (key_file, "Audio", "stream_audio", stream_audio);
+
+  if (!g_key_file_save_to_file (key_file, path, &error))
+    g_warning ("Failed to save settings to %s: %s", path, error->message);
+}
+
+static void
+stream_audio_toggled_cb (NdWindow *self, GtkCheckButton *btn)
+{
+  gboolean active = gtk_check_button_get_active (btn);
+  g_debug ("NdWindow: Stream audio toggled: %d", active);
+  save_stream_audio_setting (active);
+
+  NdSinkState state = ND_SINK_STATE_DISCONNECTED;
+  if (self->stream_sink)
+    g_object_get (self->stream_sink, "state", &state, NULL);
+
+  if (state == ND_SINK_STATE_STREAMING && self->pulse)
+    nd_pulseaudio_set_stream_audio (self->pulse, active);
+}
+
+static void
+safe_mode_toggled_cb (NdWindow *self, GtkCheckButton *btn)
+{
+  wfd_set_safe_mode (gtk_check_button_get_active (btn));
 }
 
 static void
@@ -612,6 +736,14 @@ nd_pulseaudio_init_async_cb (GObject      *source_object,
 
   window = ND_WINDOW (user_data);
   window->pulse = ND_PULSEAUDIO (source_object);
+
+  NdSinkState state = ND_SINK_STATE_DISCONNECTED;
+  if (window->stream_sink)
+    g_object_get (window->stream_sink, "state", &state, NULL);
+
+  if (state == ND_SINK_STATE_STREAMING && window->stream_audio_check)
+    nd_pulseaudio_set_stream_audio (window->pulse,
+                                   gtk_check_button_get_active (window->stream_audio_check));
 }
 
 static void
@@ -644,6 +776,32 @@ gnome_nd_window_init (NdWindow *self)
   g_debug ("GNOME Network Displays v%s started", PACKAGE_VERSION);
 
   gtk_widget_init_template (GTK_WIDGET (self));
+
+  g_signal_connect (self,
+                    "close-request",
+                    G_CALLBACK (gnome_nd_window_close_request_cb),
+                    NULL);
+
+  if (self->safe_mode_check)
+    {
+      wfd_set_safe_mode (gtk_check_button_get_active (self->safe_mode_check));
+      g_signal_connect_object (self->safe_mode_check,
+                               "toggled",
+                               (GCallback) safe_mode_toggled_cb,
+                               self,
+                               G_CONNECT_SWAPPED);
+    }
+
+  if (self->stream_audio_check)
+    {
+      gboolean stream_audio = load_stream_audio_setting ();
+      gtk_check_button_set_active (self->stream_audio_check, stream_audio);
+      g_signal_connect_object (self->stream_audio_check,
+                               "toggled",
+                               (GCallback) stream_audio_toggled_cb,
+                               self,
+                               G_CONNECT_SWAPPED);
+    }
 
   self->meta_provider = nd_meta_provider_new ();
   g_signal_connect_object (self->meta_provider,

@@ -138,41 +138,59 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
   else
     g_warning ("No codec/resolution could be found, falling back to defaults!");
 
-#if 0
-  /* The native resolution reported by some devices is just useless */
-  if (codec->native)
-    self->params->selected_resolution = wfd_resolution_copy (codec->native);
-  else
+  if (!wfd_get_safe_mode () && codec)
     {
-      /* Find a good resolution. */
       g_autoptr(GList) resolutions = NULL;
-      GList *last;
+      GList *iter;
+      WfdResolution *best_prog = NULL;
 
       resolutions = wfd_video_codec_get_resolutions (codec);
       resolutions = g_list_sort (resolutions, compare_resolutions);
-      last = g_list_last (resolutions);
-      if (last)
-        self->params->selected_resolution = wfd_resolution_copy ((WfdResolution *) last->data);
-      else
+
+      for (iter = resolutions; iter != NULL; iter = iter->next)
         {
-#endif
-  /* Create a standard full HD resolution if everything fails. */
-  g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
-  self->params->selected_resolution = wfd_resolution_new ();
-  self->params->selected_resolution->width = 1920;
-  self->params->selected_resolution->height = 1080;
-  self->params->selected_resolution->refresh_rate = 30;
-  self->params->selected_resolution->interlaced = FALSE;
-#if 0
-}
-}
-#endif
-  g_debug ("selected resolution %i, %i @%i", self->params->selected_resolution->width, self->params->selected_resolution->height, self->params->selected_resolution->refresh_rate);
+          WfdResolution *r = (WfdResolution *) iter->data;
+          if (!r->interlaced)
+            best_prog = r;
+        }
+
+      if (codec->native && !codec->native->interlaced &&
+          (!best_prog || compare_resolutions (codec->native, best_prog) > 0))
+        {
+          best_prog = codec->native;
+        }
+
+      if (best_prog)
+        self->params->selected_resolution = wfd_resolution_copy (best_prog);
+    }
+
+  if (!self->params->selected_resolution)
+    {
+      /* Create a standard full HD resolution if in Safe Mode or if everything fails. */
+      if (wfd_get_safe_mode ())
+        g_message ("WfdClient: Safe mode active — using shipped 1920x1080@30 resolution cap.");
+      else
+        g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
+
+      self->params->selected_resolution = wfd_resolution_new ();
+      self->params->selected_resolution->width = 1920;
+      self->params->selected_resolution->height = 1080;
+      self->params->selected_resolution->refresh_rate = 30;
+      self->params->selected_resolution->interlaced = FALSE;
+    }
+
+  g_message ("WfdClient: Selected resolution %dx%d @ %dHz (safe_mode=%d)",
+             self->params->selected_resolution->width,
+             self->params->selected_resolution->height,
+             self->params->selected_resolution->refresh_rate,
+             wfd_get_safe_mode ());
 
   /* We currently only support AAC with two channels  */
   for (i = 0; i < self->params->audio_codecs->len; i++)
     {
       WfdAudioCodec *codec = g_ptr_array_index (self->params->audio_codecs, i);
+      g_message ("WfdClient: Examining sink audio codec type=%d modes=0x%08x",
+                 codec->type, (guint) codec->modes);
 
       /* Accept AAC with 48KHz and 2 channels; this is currently hardcoded in the media factory */
       if (codec->type == WFD_AUDIO_AAC && codec->modes & 0x1)
@@ -180,7 +198,16 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
           self->params->selected_audio_codec = wfd_audio_codec_new ();
           self->params->selected_audio_codec->type = WFD_AUDIO_AAC;
           self->params->selected_audio_codec->modes = G_GUINT64_CONSTANT (0x00000001);
+          g_message ("WfdClient: Selected AAC audio codec (48kHz stereo)");
         }
+    }
+
+  if (!self->params->selected_audio_codec)
+    {
+      g_message ("WfdClient: Fallback to standard WFD AAC audio codec (48kHz stereo, modes=0x1)");
+      self->params->selected_audio_codec = wfd_audio_codec_new ();
+      self->params->selected_audio_codec->type = WFD_AUDIO_AAC;
+      self->params->selected_audio_codec->modes = G_GUINT64_CONSTANT (0x00000001);
     }
 }
 
@@ -201,6 +228,16 @@ wfd_client_configure_client_media (GstRTSPClient * client,
 
   element = gst_rtsp_media_get_element (media);
   self->media_quirks = wfd_configure_media_element (GST_BIN (element), self->params);
+
+  guint bitrate_kbit = wfd_calculate_bitrate_kbit (self->params);
+  guint socket_buf_size = wfd_calculate_socket_buffer_size (bitrate_kbit);
+  gst_rtsp_media_set_buffer_size (media, socket_buf_size);
+  g_message ("WfdClient: Configured dynamic RTSP socket buffer: %u bytes (%u KB) for %ux%u@%u at %u kbit/s",
+             socket_buf_size, socket_buf_size / 1024,
+             self->params->selected_resolution->width,
+             self->params->selected_resolution->height,
+             self->params->selected_resolution->refresh_rate,
+             bitrate_kbit);
 
   res = GST_RTSP_CLIENT_CLASS (wfd_client_parent_class)->configure_client_media (client, media, stream, ctx);
 
