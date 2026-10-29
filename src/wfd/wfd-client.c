@@ -503,10 +503,9 @@ wfd_client_params_set (GstRTSPClient *client, GstRTSPContext *ctx)
   return GST_RTSP_OK;
 }
 
-static gboolean
-wfd_client_idle_wfd_query_params (gpointer user_data)
+static void
+wfd_client_query_params (WfdClient *self)
 {
-  WfdClient *self = WFD_CLIENT (user_data);
   GstRTSPMessage msg = { 0 };
   g_autofree gchar * query_params = NULL;
 
@@ -522,9 +521,6 @@ wfd_client_idle_wfd_query_params (gpointer user_data)
   gst_rtsp_client_send_message (GST_RTSP_CLIENT (self), NULL, &msg);
 
   gst_rtsp_message_unset (&msg);
-  g_object_unref (user_data);
-
-  return G_SOURCE_REMOVE;
 }
 
 GstRTSPStatusCode
@@ -552,11 +548,21 @@ wfd_client_pre_options_request (GstRTSPClient *client, GstRTSPContext *ctx)
 
           self->init_state = INIT_STATE_DONE;
         }
-      else
-        g_idle_add (wfd_client_idle_wfd_query_params, g_object_ref (client));
     }
 
   return GST_RTSP_STS_OK;
+}
+
+static void
+wfd_client_options_request (GstRTSPClient *client, GstRTSPContext *ctx)
+{
+  WfdClient *self = WFD_CLIENT (client);
+
+  /* GstRTSPClient emits options-request after queueing the M2 response.
+   * Starting M3 from pre-options-request via a default-context idle can
+   * race the RTSP worker and put GET_PARAMETER ahead of that response. */
+  if (self->init_state == INIT_STATE_M2_SINK_QUERY_OPTIONS)
+    wfd_client_query_params (self);
 }
 
 
@@ -610,6 +616,7 @@ wfd_client_class_init (WfdClientClass *klass)
   client_class->new_session = wfd_client_new_session;
   client_class->params_set = wfd_client_params_set;
   client_class->pre_options_request = wfd_client_pre_options_request;
+  client_class->options_request = wfd_client_options_request;
   client_class->send_message = wfd_client_send_message;
 }
 

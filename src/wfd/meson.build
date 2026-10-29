@@ -29,3 +29,10 @@ wfd_server = static_library(
   wfd_server_sources,
   dependencies: wfd_server_deps,
 )
+rtsp_order_test = executable(
+  'test-wfd-rtsp-order',
+  'test-rtsp-order.c',
+  dependencies: wfd_server_deps,
+  link_with: wfd_server,
+)
+test('wfd-rtsp-order', rtsp_order_test, timeout: 15)
