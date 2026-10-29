@@ -26,9 +26,10 @@ G_BEGIN_DECLS
 #define ND_TYPE_WFD_P2P_SINK (nd_wfd_p2p_sink_get_type ())
 G_DECLARE_FINAL_TYPE (NdWFDP2PSink, nd_wfd_p2p_sink, ND, WFD_P2P_SINK, GObject)
 
-NdWFDP2PSink  *nd_wfd_p2p_sink_new (NMClient * client,
-                                    NMDevice * device,
-                                    NMWifiP2PPeer * peer);
+NdWFDP2PSink  *nd_wfd_p2p_sink_new (NMClient       *client,
+                                    NMDevice       *device,
+                                    NMWifiP2PPeer  *peer,
+                                    gboolean        join_autonomous_go);
 
 NMClient      *nd_wfd_p2p_sink_get_client (NdWFDP2PSink * sink);
 NMDevice      *nd_wfd_p2p_sink_get_device (NdWFDP2PSink * sink);

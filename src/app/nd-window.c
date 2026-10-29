@@ -51,6 +51,7 @@ struct _NdWindow
   XdpSession            *session;
   NdScreenCastSourceType screencast_type;
   gboolean               use_x11;
+  gboolean               join_autonomous_go;
 
   NdPulseaudio          *pulse;
 
@@ -88,7 +89,52 @@ struct _NdWindow
   GtkButton       *error_return;
 };
 
+enum {
+  PROP_JOIN_AUTONOMOUS_GO = 1,
+  PROP_LAST,
+};
+
 G_DEFINE_TYPE (NdWindow, gnome_nd_window, ADW_TYPE_APPLICATION_WINDOW)
+
+static GParamSpec *props[PROP_LAST] = { NULL, };
+
+static void
+nd_window_get_property (GObject    *object,
+                        guint       prop_id,
+                        GValue     *value,
+                        GParamSpec *pspec)
+{
+  NdWindow *self = ND_WINDOW (object);
+
+  switch (prop_id)
+    {
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, self->join_autonomous_go);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
+nd_window_set_property (GObject      *object,
+                        guint         prop_id,
+                        const GValue *value,
+                        GParamSpec   *pspec)
+{
+  NdWindow *self = ND_WINDOW (object);
+
+  switch (prop_id)
+    {
+    case PROP_JOIN_AUTONOMOUS_GO:
+      self->join_autonomous_go = g_value_get_boolean (value);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
 
 static GstElement *
 nd_window_screencast_get_source (NdWindow * self)
@@ -474,7 +520,8 @@ gnome_nd_window_constructed (GObject *obj)
 
   NdWindow *self = ND_WINDOW (obj);
 
-  self->cancellable = g_cancellable_new ();
+  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider,
+                                                        self->join_autonomous_go);
 
   if (g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0)
     {
@@ -572,6 +619,15 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   object_class->constructed = gnome_nd_window_constructed;
   object_class->finalize = gnome_nd_window_finalize;
   object_class->dispose = gnome_nd_window_dispose;
+  object_class->get_property = nd_window_get_property;
+  object_class->set_property = nd_window_set_property;
+
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join autonomous P2P Group Owners instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+  g_object_class_install_properties (object_class, PROP_LAST, props);
 
   ND_TYPE_CODEC_INSTALL;
 
@@ -651,8 +707,6 @@ gnome_nd_window_init (NdWindow *self)
                            (GCallback) on_meta_provider_has_provider_changed_cb,
                            self,
                            G_CONNECT_SWAPPED);
-
-  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
 
   self->connect_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->stream_sink_list_model = g_list_store_new (ND_TYPE_SINK);

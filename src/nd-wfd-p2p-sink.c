@@ -21,6 +21,7 @@
 #include "nd-firewalld.h"
 #include "nd-uri-helpers.h"
 #include "nd-wfd-p2p-sink.h"
+#include "nd-nm-p2p.h"
 #include "wfd/wfd-client.h"
 #include "wfd/wfd-server.h"
 
@@ -36,6 +37,7 @@ struct _NdWFDP2PSink
   NMDevice           *nm_device;
   NMWifiP2PPeer      *nm_peer;
   NMActiveConnection *nm_ac;
+  gboolean            join_autonomous_go;
 
   gchar              *uuid;
 
@@ -52,6 +54,7 @@ enum {
   PROP_CLIENT = 1,
   PROP_DEVICE,
   PROP_PEER,
+  PROP_JOIN_AUTONOMOUS_GO,
 
   PROP_UUID,
   PROP_DISPLAY_NAME,
@@ -131,6 +134,10 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
 
     case PROP_PEER:
       g_value_set_object (value, sink->nm_peer);
+      break;
+
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, sink->join_autonomous_go);
       break;
 
     case PROP_UUID:
@@ -229,6 +236,10 @@ nd_wfd_p2p_sink_set_property (GObject      *object,
                                G_CONNECT_SWAPPED);
       break;
 
+    case PROP_JOIN_AUTONOMOUS_GO:
+      sink->join_autonomous_go = g_value_get_boolean (value);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -282,6 +293,12 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
                          "The NMP2PPeer for this sink.",
                          NM_TYPE_WIFI_P2P_PEER,
                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join an autonomous P2P Group Owner instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
 
   g_object_class_install_properties (object_class, PROP_LAST, props);
 
@@ -511,6 +528,7 @@ firewall_ready (GObject      *source_object,
   NMSetting *ipv4_setting;
   NMSetting *ipv6_setting;
   gboolean firewall_ok;
+  gboolean join;
 
   g_debug ("NdWfdP2PSink: Got firewall information");
 
@@ -555,7 +573,27 @@ firewall_ready (GObject      *source_object,
 
   p2p_setting = nm_setting_wifi_p2p_new ();
   nm_connection_add_setting (connection, p2p_setting);
-  g_object_set (p2p_setting, NM_SETTING_WIFI_P2P_WFD_IES, wfd_ies, NULL);
+
+  join = self->join_autonomous_go
+         || nd_nm_p2p_peer_is_group_owner (self->nm_peer);
+  if (join)
+    g_message ("GND: joining Group Owner %s (%s)%s",
+               nm_wifi_p2p_peer_get_name (self->nm_peer),
+               nm_wifi_p2p_peer_get_hw_address (self->nm_peer),
+               self->join_autonomous_go ? " (forced by --join)" : "");
+  else
+    g_message ("GND: negotiating P2P group with %s (%s)",
+               nm_wifi_p2p_peer_get_name (self->nm_peer),
+               nm_wifi_p2p_peer_get_hw_address (self->nm_peer));
+
+  g_object_set (p2p_setting,
+                NM_SETTING_WIFI_P2P_WFD_IES, wfd_ies,
+                NULL);
+
+#ifdef HAVE_NM_P2P_JOIN
+  if (join)
+    g_object_set (p2p_setting, NM_SETTING_WIFI_P2P_JOIN, TRUE, NULL);
+#endif
 
   /* We never want to route on IPv4 */
   ipv4_setting = nm_setting_ip4_config_new ();
@@ -705,12 +743,16 @@ nd_wfd_p2p_sink_get_peer (NdWFDP2PSink * sink)
 }
 
 NdWFDP2PSink *
-nd_wfd_p2p_sink_new (NMClient *client, NMDevice *device, NMWifiP2PPeer * peer)
+nd_wfd_p2p_sink_new (NMClient      *client,
+                     NMDevice      *device,
+                     NMWifiP2PPeer *peer,
+                     gboolean       join_autonomous_go)
 {
   return g_object_new (ND_TYPE_WFD_P2P_SINK,
                        "client", client,
                        "device", device,
                        "peer", peer,
+                       "join-autonomous-go", join_autonomous_go,
                        NULL);
 }
 
@@ -777,5 +819,5 @@ nd_wfd_p2p_sink_from_uri (gchar *uri)
       return NULL;
     }
 
-  return nd_wfd_p2p_sink_new (client, device, peer);
+  return nd_wfd_p2p_sink_new (client, device, peer, FALSE);
 }

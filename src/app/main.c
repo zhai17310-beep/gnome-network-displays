@@ -22,6 +22,8 @@
 #include "gnome-network-displays-config.h"
 #include "nd-window.h"
 
+static gboolean opt_join_autonomous_go = FALSE;
+
 static void
 on_activate (AdwApplication *app)
 {
@@ -33,8 +35,11 @@ on_activate (AdwApplication *app)
    */
   g_assert (GTK_IS_APPLICATION (app));
 
+  g_message ("GND: autonomous GO join option is %d",
+             opt_join_autonomous_go);
   window = g_object_new (ND_TYPE_WINDOW,
                          "application", app,
+                         "join-autonomous-go", opt_join_autonomous_go,
                          NULL);
 
   /* Ask the window manager/compositor to present the window. */
@@ -46,13 +51,19 @@ main (int   argc,
       char *argv[])
 {
   g_autoptr(AdwApplication) app = NULL;
+  GOptionEntry options[] = {
+    { "join", 0, 0, G_OPTION_ARG_NONE, &opt_join_autonomous_go,
+      "Join an autonomous Wi-Fi P2P Group Owner instead of negotiating a group", NULL },
+    { NULL }
+  };
 
   /* Set up gettext translations */
   bindtextdomain (GETTEXT_PACKAGE, LOCALEDIR);
   bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
   textdomain (GETTEXT_PACKAGE);
 
-  gst_init (&argc, &argv);
+  /* Let GApplication parse --join rather than treating it as a GStreamer option. */
+  gst_init (NULL, NULL);
 
   /*
    * Create a new GtkApplication. The application manages our main loop,
@@ -76,6 +87,7 @@ main (int   argc,
    * Because we can't pass a pointer to any function type, we have to cast
    * our "on_activate" function to a GCallback.
    */
+  g_application_add_main_option_entries (G_APPLICATION (app), options);
   g_signal_connect (app, "activate", G_CALLBACK (on_activate), NULL);
 
   /*

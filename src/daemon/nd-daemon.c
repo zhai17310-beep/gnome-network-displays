@@ -60,7 +60,7 @@ nd_daemon_constructed (GObject *obj)
       nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (dummy_provider));
     }
 
-  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
+  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider, FALSE);
 
 #ifdef HAVE_AVAHI
   {

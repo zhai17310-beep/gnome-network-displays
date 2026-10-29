@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2025-12-14 23:06+0000\n"
+"POT-Creation-Date: 2026-10-29 08:37+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,7 +18,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 
 #: data/org.gnome.NetworkDisplays.desktop.in:2
-#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
+#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:79
 msgid "GNOME Network Displays"
 msgstr ""
 
@@ -115,19 +115,19 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:238
+#: src/app/nd-window.c:285
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:245
+#: src/app/nd-window.c:292
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:252
+#: src/app/nd-window.c:299
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:259
+#: src/app/nd-window.c:306
 msgid "Starting to stream"
 msgstr ""
 
