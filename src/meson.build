@@ -10,8 +10,6 @@ gnome_nd_common_sources = [
   'nd-meta-provider.c',
   'nd-wfd-mice-sink.c',
   'nd-cc-sink.c',
-  'nd-wfd-p2p-sink.c',
-  'nd-wfd-p2p-provider.c',
   'nd-nm-device-registry.c',
   'nd-nm-p2p.c',
   'nd-dummy-provider.c',
@@ -43,6 +41,9 @@ gnome_nd_common_sources += gnome.mkenums_simple(
   'nd-enum-types',
   sources: enum_headers,
 )
+
+peer_test_sources = gnome_nd_common_sources
+gnome_nd_common_sources += ['nd-wfd-p2p-sink.c', 'nd-wfd-p2p-provider.c']
 
 libnm_dep = dependency('libnm', version: '>= 1.15')
 # Probe features independently: distribution backports need not share a version.
@@ -180,3 +181,8 @@ if build_app
   )
 endif
 
+
+desktop_test = executable('test-wfd-desktop',
+  ['test-wfd-desktop.c', 'test-wfd-discovery.c'] + peer_test_sources,
+  dependencies: gnome_nd_common_deps, link_with: [wfd_server, cc_cast_channel])
+test('wfd-desktop', desktop_test)

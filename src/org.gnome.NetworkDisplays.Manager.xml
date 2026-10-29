@@ -29,6 +29,7 @@
         0x0    : disconnected,
         0x50   : ensure-firewall,
         0x100  : wait-p2p,
+        0x105  : wait-p2p-pin,
         0x110  : wait-socket,
         0x120  : wait-streaming,
         0x1000 : streaming,

@@ -36,6 +36,7 @@ typedef enum {
   ND_SINK_STATE_DISCONNECTED       =      0x0,
   ND_SINK_STATE_ENSURE_FIREWALL    =     0x50,
   ND_SINK_STATE_WAIT_P2P           =    0x100,
+  ND_SINK_STATE_WAIT_P2P_PIN       =    0x105,
   ND_SINK_STATE_WAIT_SOCKET        =    0x110,
   ND_SINK_STATE_WAIT_STREAMING     =    0x120,
   ND_SINK_STATE_STREAMING          =   0x1000,

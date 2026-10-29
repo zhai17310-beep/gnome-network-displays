@@ -31,9 +31,15 @@ NdWFDP2PSink  *nd_wfd_p2p_sink_new (NMClient       *client,
                                     NMWifiP2PPeer  *peer,
                                     gboolean        join_autonomous_go);
 
+NdSinkState    nd_wfd_p2p_sink_get_state (NdWFDP2PSink *sink);
+void           nd_wfd_p2p_sink_retry_with_pin (NdWFDP2PSink *sink,
+                                               const gchar  *pin);
+void           nd_wfd_p2p_sink_prepare_pin (NdWFDP2PSink *sink);
+void           nd_wfd_p2p_sink_request_pin_display (NdWFDP2PSink *sink);
 NMClient      *nd_wfd_p2p_sink_get_client (NdWFDP2PSink * sink);
 NMDevice      *nd_wfd_p2p_sink_get_device (NdWFDP2PSink * sink);
 NMWifiP2PPeer *nd_wfd_p2p_sink_get_peer (NdWFDP2PSink * sink);
+gboolean       nd_wfd_p2p_sink_requires_pin (NdWFDP2PSink *sink);
 NdWFDP2PSink  *nd_wfd_p2p_sink_from_uri (gchar *uri);
 
 G_END_DECLS
