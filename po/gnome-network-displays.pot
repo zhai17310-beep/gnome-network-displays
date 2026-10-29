@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2025-12-14 23:06+0000\n"
+"POT-Creation-Date: 2026-10-29 08:40+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,7 +18,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 
 #: data/org.gnome.NetworkDisplays.desktop.in:2
-#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
+#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:79
 msgid "GNOME Network Displays"
 msgstr ""
 
@@ -115,19 +115,19 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:238
+#: src/app/nd-window.c:294
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:245
+#: src/app/nd-window.c:301
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:252
+#: src/app/nd-window.c:308
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:259
+#: src/app/nd-window.c:315
 msgid "Starting to stream"
 msgstr ""
 
@@ -154,35 +154,57 @@ msgstr ""
 msgid "Connecting"
 msgstr ""
 
-#: src/nd-window.ui:160 src/nd-window.ui:231
+#: src/nd-window.ui:160 src/nd-window.ui:258 src/nd-window.ui:329
 msgid "Cancel"
 msgstr ""
 
 #: src/nd-window.ui:205
+msgid "PIN Required"
+msgstr ""
+
+#: src/nd-window.ui:225
+msgid ""
+"This receiver requires a Wi‑Fi Direct PIN. Enter the PIN shown on the "
+"receiver, or ask it to display one."
+msgstr ""
+
+#: src/nd-window.ui:232
+msgid "PIN"
+msgstr ""
+
+#: src/nd-window.ui:241
+msgid "Connect"
+msgstr ""
+
+#: src/nd-window.ui:251
+msgid "Ask Receiver to Show PIN"
+msgstr ""
+
+#: src/nd-window.ui:303
 msgid "Streaming"
 msgstr ""
 
-#: src/nd-window.ui:276
+#: src/nd-window.ui:374
 msgid "Error"
 msgstr ""
 
-#: src/nd-window.ui:299
+#: src/nd-window.ui:397
 msgid "Return"
 msgstr ""
 
-#: src/nd-window.ui:308
+#: src/nd-window.ui:406
 msgid ""
 "One of the following codec plugins is required for audio support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:314
+#: src/nd-window.ui:412
 msgid ""
 "One of the following codec plugins is required for video support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:327
+#: src/nd-window.ui:425
 msgid ""
 "A required firewall zone is not available and could not be installed. Please "
 "try again and enter the password when prompted or contact a system "

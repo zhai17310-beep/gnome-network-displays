@@ -42,6 +42,9 @@ nd_sink_default_init (NdSinkIface *iface)
                 NULL,
                 GST_TYPE_ELEMENT, 0);
 
+  g_signal_new ("configure-p2p-pin", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+
   g_object_interface_install_property (iface,
                                        g_param_spec_string ("uuid",
                                                             "UUID",

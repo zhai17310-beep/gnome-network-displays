@@ -36,10 +36,12 @@ struct _NdNMDeviceRegistry
 
   GCancellable   *cancellable;
   NMClient       *nm_client;
+  gboolean        join_autonomous_go;
 };
 
 enum {
   PROP_META_PROVIDER = 1,
+  PROP_JOIN_AUTONOMOUS_GO,
   PROP_LAST,
 };
 
@@ -67,7 +69,8 @@ add_p2p_provider (NdNMDeviceRegistry *registry, NMDevice *device)
            nm_device_get_driver (device),
            nm_device_get_udi (device));
 
-  NdWFDP2PProvider *wfd_p2p_provider = nd_wfd_p2p_provider_new (registry->nm_client, device);
+  NdWFDP2PProvider *wfd_p2p_provider = nd_wfd_p2p_provider_new (registry->nm_client, device,
+                                                            registry->join_autonomous_go);
 
   g_ptr_array_add (registry->providers, g_object_ref (wfd_p2p_provider));
   nd_meta_provider_add_provider (registry->meta_provider,
@@ -404,6 +407,10 @@ nd_nm_device_registry_get_property (GObject    *object,
       g_value_set_object (value, registry->meta_provider);
       break;
 
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, registry->join_autonomous_go);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -425,6 +432,10 @@ nd_nm_device_registry_set_property (GObject      *object,
 
       registry->meta_provider = g_value_dup_object (value);
 
+      break;
+
+    case PROP_JOIN_AUTONOMOUS_GO:
+      registry->join_autonomous_go = g_value_get_boolean (value);
       break;
 
     default:
@@ -449,14 +460,21 @@ client_init_async_finished (GObject *source, GAsyncResult *res, gpointer user_da
       registry = ND_NM_DEVICE_REGISTRY (user_data);
       g_clear_object (&registry->nm_client);
       g_warning ("NdNMDeviceRegistry: Error initialising NMClient: %s", error->message);
+      return;
     }
 
   g_debug ("NdNMDeviceRegistry: Got NMClient");
 
   registry = ND_NM_DEVICE_REGISTRY (user_data);
 
-  /* Everything good, we already connected and possibly received
-   * the device-added/device-removed signals. */
+  /* The client may already know about a P2P device before its initial
+   * device-added signal is connected. Add those devices explicitly. */
+  {
+    const GPtrArray *devices = nm_client_get_devices (registry->nm_client);
+
+    for (guint i = 0; devices && i < devices->len; i++)
+      device_added_cb (registry, g_ptr_array_index (devices, i), registry->nm_client);
+  }
 }
 
 static void
@@ -523,6 +541,12 @@ nd_nm_device_registry_class_init (NdNMDeviceRegistryClass *klass)
                          ND_TYPE_META_PROVIDER,
                          G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join autonomous P2P Group Owners instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (object_class, PROP_LAST, props);
 }
 
@@ -533,9 +557,11 @@ nd_nm_device_registry_init (NdNMDeviceRegistry *registry)
 }
 
 NdNMDeviceRegistry *
-nd_nm_device_registry_new (NdMetaProvider *meta_provider)
+nd_nm_device_registry_new (NdMetaProvider *meta_provider,
+                           gboolean        join_autonomous_go)
 {
   return g_object_new (ND_TYPE_NM_DEVICE_REGISTRY,
                        "meta-provider", meta_provider,
+                       "join-autonomous-go", join_autonomous_go,
                        NULL);
 }

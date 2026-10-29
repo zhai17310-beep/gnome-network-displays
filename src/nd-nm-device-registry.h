@@ -25,6 +25,7 @@ G_BEGIN_DECLS
 #define ND_TYPE_NM_DEVICE_REGISTRY (nd_nm_device_registry_get_type ())
 G_DECLARE_FINAL_TYPE (NdNMDeviceRegistry, nd_nm_device_registry, ND, NM_DEVICE_REGISTRY, GObject)
 
-NdNMDeviceRegistry * nd_nm_device_registry_new (NdMetaProvider * meta_provider);
+NdNMDeviceRegistry * nd_nm_device_registry_new (NdMetaProvider *meta_provider,
+                                                gboolean        join_autonomous_go);
 
 G_END_DECLS

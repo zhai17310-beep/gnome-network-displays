@@ -176,6 +176,104 @@
             </child>
             <child>
               <object class="GtkStackPage">
+                <property name="name">pin</property>
+                <property name="child">
+                  <object class="GtkScrolledWindow">
+                    <property name="focusable">True</property>
+                    <property name="hscrollbar-policy">never</property>
+                    <property name="child">
+                      <object class="GtkViewport">
+                        <property name="child">
+                          <object class="AdwClamp">
+                            <property name="child">
+                              <object class="GtkBox">
+                                <property name="valign">start</property>
+                                <property name="hexpand">True</property>
+                                <property name="orientation">vertical</property>
+                                <property name="margin-top">32</property>
+                                <property name="margin-bottom">32</property>
+                                <property name="margin-start">32</property>
+                                <property name="margin-end">32</property>
+                                <property name="spacing">16</property>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="halign">start</property>
+                                    <property name="hexpand">True</property>
+                                    <property name="spacing">6</property>
+                                    <child>
+                                      <object class="GtkLabel">
+                                        <property name="label" translatable="yes">PIN Required</property>
+                                        <property name="xalign">0</property>
+                                        <attributes>
+                                          <attribute name="weight" value="bold"></attribute>
+                                        </attributes>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkFrame">
+                                    <child>
+                                      <object class="GtkListBox" id="pin_sink_list"/>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel">
+                                    <property name="wrap">True</property>
+                                    <property name="xalign">0.0</property>
+                                    <property name="label" translatable="yes">This receiver requires a Wi‑Fi Direct PIN. Enter the PIN shown on the receiver, or ask it to display one.</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkEntry" id="pin_entry">
+                                    <property name="input-purpose">digits</property>
+                                    <property name="max-length">8</property>
+                                    <property name="placeholder-text" translatable="yes">PIN</property>
+                                    <property name="focusable">True</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="spacing">6</property>
+                                    <child>
+                                      <object class="GtkButton" id="pin_connect">
+                                        <property name="label" translatable="yes">Connect</property>
+                                        <property name="focusable">True</property>
+                                        <property name="receives-default">True</property>
+                                        <style>
+                                          <class name="suggested-action"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="pin_request">
+                                        <property name="label" translatable="yes">Ask Receiver to Show PIN</property>
+                                        <property name="focusable">True</property>
+                                        <property name="receives-default">True</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="pin_cancel">
+                                        <property name="label" translatable="yes">Cancel</property>
+                                        <property name="focusable">True</property>
+                                        <property name="receives-default">True</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
+                          </object>
+                        </property>
+                      </object>
+                    </property>
+                  </object>
+                </property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkStackPage">
                 <property name="name">stream</property>
                 <property name="child">
                   <object class="GtkScrolledWindow">

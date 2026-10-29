@@ -18,6 +18,8 @@
 
 #include "gnome-network-displays-config.h"
 #include "nd-enum-types.h"
+#include "nd-nm-p2p.h"
+#include "nd-nm-p2p-config.h"
 #include "nd-firewalld.h"
 #include "nd-uri-helpers.h"
 #include "nd-wfd-p2p-sink.h"
@@ -36,6 +38,7 @@ struct _NdWFDP2PSink
   NMDevice           *nm_device;
   NMWifiP2PPeer      *nm_peer;
   NMActiveConnection *nm_ac;
+  gboolean            join_autonomous_go;
 
   gchar              *uuid;
 
@@ -46,12 +49,15 @@ struct _NdWFDP2PSink
   WfdServer          *server;
   WfdClient          *wfd_client;
   guint               server_source_id;
+
+  gchar              *p2p_pin;
 };
 
 enum {
   PROP_CLIENT = 1,
   PROP_DEVICE,
   PROP_PEER,
+  PROP_JOIN_AUTONOMOUS_GO,
 
   PROP_UUID,
   PROP_DISPLAY_NAME,
@@ -74,6 +80,17 @@ static void nd_wfd_p2p_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_wfd_p2p_sink_sink_to_uri (NdSink *sink);
 
 static void nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self);
+static void start_p2p_connection (NdWFDP2PSink *self);
+
+
+
+static void
+configure_p2p_pin_cb (NdWFDP2PSink *sink,
+                      const gchar  *pin)
+{
+  g_free (sink->p2p_pin);
+  sink->p2p_pin = g_strdup (pin);
+}
 
 
 G_DEFINE_TYPE_EXTENDED (NdWFDP2PSink, nd_wfd_p2p_sink, G_TYPE_OBJECT, 0,
@@ -82,6 +99,13 @@ G_DEFINE_TYPE_EXTENDED (NdWFDP2PSink, nd_wfd_p2p_sink, G_TYPE_OBJECT, 0,
                        )
 
 static GParamSpec * props[PROP_LAST] = { NULL, };
+
+enum {
+  SIGNAL_PIN_REQUEST_READY,
+  SIGNAL_LAST,
+};
+
+static guint signals[SIGNAL_LAST] = { 0, };
 
 
 static void
@@ -107,7 +131,24 @@ notify_active_connection_cb (NdWFDP2PSink *self, GParamSpec *pspec, NMDevice *de
   g_clear_object (&self->nm_ac);
 
   nd_wfd_p2p_sink_sink_stop_stream_int (self);
-  self->state = ND_SINK_STATE_ERROR;
+
+  /*
+   * NetworkManager returns an active connection as soon as it has requested
+   * P2P group formation, well before the underlying P2P/WPS negotiation with
+   * the peer has actually completed. If that connection dies again before we
+   * ever got an RTSP client (i.e. no WFD session was ever established), the
+   * most common real-world cause is a receiver that requires a WPS PIN we
+   * did not supply, so offer PIN entry instead of a plain error.
+   */
+  if (self->state == ND_SINK_STATE_WAIT_P2P || self->state == ND_SINK_STATE_WAIT_SOCKET)
+    {
+      g_message ("GND: Wi-Fi P2P connection dropped before streaming started; "
+                "the receiver may require a WPS PIN");
+      self->state = ND_SINK_STATE_WAIT_P2P_PIN;
+    }
+  else
+    self->state = ND_SINK_STATE_ERROR;
+
   g_object_notify (G_OBJECT (self), "state");
 }
 
@@ -131,6 +172,10 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
 
     case PROP_PEER:
       g_value_set_object (value, sink->nm_peer);
+      break;
+
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, sink->join_autonomous_go);
       break;
 
     case PROP_UUID:
@@ -229,6 +274,10 @@ nd_wfd_p2p_sink_set_property (GObject      *object,
                                G_CONNECT_SWAPPED);
       break;
 
+    case PROP_JOIN_AUTONOMOUS_GO:
+      sink->join_autonomous_go = g_value_get_boolean (value);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -252,6 +301,7 @@ nd_wfd_p2p_sink_finalize (GObject *object)
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
   g_clear_pointer (&sink->missing_firewall_zone, g_free);
+  g_clear_pointer (&sink->p2p_pin, g_free);
 
   G_OBJECT_CLASS (nd_wfd_p2p_sink_parent_class)->finalize (object);
 }
@@ -264,6 +314,13 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
   object_class->get_property = nd_wfd_p2p_sink_get_property;
   object_class->set_property = nd_wfd_p2p_sink_set_property;
   object_class->finalize = nd_wfd_p2p_sink_finalize;
+
+  signals[SIGNAL_PIN_REQUEST_READY] =
+    g_signal_new ("pin-request-ready",
+                  G_TYPE_FROM_CLASS (klass),
+                  G_SIGNAL_RUN_LAST,
+                  0, NULL, NULL, NULL,
+                  G_TYPE_NONE, 0);
 
   props[PROP_CLIENT] =
     g_param_spec_object ("client", "Client",
@@ -283,6 +340,12 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
                          NM_TYPE_WIFI_P2P_PEER,
                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
 
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join an autonomous P2P Group Owner instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (object_class, PROP_LAST, props);
 
   g_object_class_override_property (object_class, PROP_UUID, "uuid");
@@ -294,6 +357,7 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
+
 }
 
 static void
@@ -302,6 +366,8 @@ nd_wfd_p2p_sink_init (NdWFDP2PSink *sink)
   sink->uuid = g_uuid_string_random ();
   sink->state = ND_SINK_STATE_DISCONNECTED;
   sink->cancellable = g_cancellable_new ();
+  g_signal_connect (sink, "configure-p2p-pin",
+                    G_CALLBACK (configure_p2p_pin_cb), NULL);
 }
 
 static gchar *
@@ -345,17 +411,16 @@ play_request_cb (NdWFDP2PSink *sink, GstRTSPContext *ctx, WfdClient *client)
   g_object_notify (G_OBJECT (sink), "state");
 }
 
+
+
 static void
 closed_cb (NdWFDP2PSink *sink, WfdClient *client)
 {
-  if (sink->state == ND_SINK_STATE_DISCONNECTED)
+  if (sink->state == ND_SINK_STATE_DISCONNECTED || sink->wfd_client == NULL)
     return;
 
-  if (sink->wfd_client == NULL)
-    return;
 
   nd_wfd_p2p_sink_sink_stop_stream_int (sink);
-
   sink->state = ND_SINK_STATE_DISCONNECTED;
   g_object_notify (G_OBJECT (sink), "state");
 }
@@ -364,6 +429,7 @@ static void
 client_connected_cb (NdWFDP2PSink *sink, WfdClient *client, WfdServer *server)
 {
   g_debug ("NdWfdP2PSink: Got client connection");
+
 
   g_signal_handlers_disconnect_by_func (sink->server, client_connected_cb, sink);
   sink->state = ND_SINK_STATE_WAIT_STREAMING;
@@ -376,6 +442,7 @@ client_connected_cb (NdWFDP2PSink *sink, WfdClient *client, WfdServer *server)
                            (GCallback) play_request_cb,
                            sink,
                            G_CONNECT_SWAPPED);
+
 
   g_signal_connect_object (client,
                            "closed",
@@ -426,7 +493,7 @@ p2p_connected (GObject      *source_object,
 
       g_warning ("Error activating connection: %s", error->message);
       nd_wfd_p2p_sink_sink_stop_stream_int (sink);
-      sink->state = ND_SINK_STATE_ERROR;
+      sink->state = ND_SINK_STATE_WAIT_P2P_PIN;
       g_object_notify (G_OBJECT (sink), "state");
       return;
     }
@@ -501,15 +568,7 @@ firewall_ready (GObject      *source_object,
                 gpointer      user_data)
 {
   g_autoptr(GError) error = NULL;
-  g_autoptr(NMConnection) connection = NULL;
-  g_autoptr(GVariantBuilder) builder = NULL;
-  g_autoptr(GBytes) wfd_ies = NULL;
   NdWFDP2PSink *self = NULL;
-  GVariant *options = NULL;
-  NMSetting *general_setting;
-  NMSetting *p2p_setting;
-  NMSetting *ipv4_setting;
-  NMSetting *ipv6_setting;
   gboolean firewall_ok;
 
   g_debug ("NdWfdP2PSink: Got firewall information");
@@ -537,6 +596,40 @@ firewall_ready (GObject      *source_object,
   g_object_notify (G_OBJECT (self), "state");
   g_object_notify (G_OBJECT (self), "missing-firewall-zone");
 
+  start_p2p_connection (self);
+}
+
+#ifdef HAVE_NM_P2P_PIN
+static void
+set_p2p_pin (NMSetting *setting, const gchar *pin)
+{
+  /* NetworkManager clears the applied connection's secrets before activation
+   * and reloads system-owned secrets. NOT_SAVED would require a secret agent,
+   * which headless GND does not provide. The connection is already volatile
+   * and bound to this D-Bus client, so the PIN is never persisted to disk. */
+  g_object_set (setting,
+                NM_SETTING_WIFI_P2P_WPS_PIN, pin,
+                NM_SETTING_WIFI_P2P_WPS_METHOD,
+                (guint) NM_SETTING_WIRELESS_SECURITY_WPS_METHOD_PIN,
+                NM_SETTING_WIFI_P2P_WPS_PIN_FLAGS,
+                (guint) NM_SETTING_SECRET_FLAG_NONE,
+                NULL);
+}
+#endif
+
+static void
+activate_p2p_connection (NdWFDP2PSink *self)
+{
+  g_autoptr(NMConnection) connection = NULL;
+  g_autoptr(GVariantBuilder) builder = NULL;
+  g_autoptr(GBytes) wfd_ies = NULL;
+  GVariant *options = NULL;
+  NMSetting *general_setting;
+  NMSetting *p2p_setting;
+  NMSetting *ipv4_setting;
+  NMSetting *ipv6_setting;
+  gboolean join;
+
   builder = g_variant_builder_new (G_VARIANT_TYPE_VARDICT);
   g_variant_builder_add (builder, "{sv}", "bind-activation", g_variant_new_string ("dbus-client"));
   g_variant_builder_add (builder, "{sv}", "persist", g_variant_new_string ("volatile"));
@@ -555,7 +648,32 @@ firewall_ready (GObject      *source_object,
 
   p2p_setting = nm_setting_wifi_p2p_new ();
   nm_connection_add_setting (connection, p2p_setting);
-  g_object_set (p2p_setting, NM_SETTING_WIFI_P2P_WFD_IES, wfd_ies, NULL);
+
+  join = self->join_autonomous_go
+         || nd_nm_p2p_peer_is_group_owner (self->nm_peer);
+  if (join)
+    g_message ("GND: joining Group Owner %s (%s)%s",
+               nm_wifi_p2p_peer_get_name (self->nm_peer),
+               nm_wifi_p2p_peer_get_hw_address (self->nm_peer),
+               self->join_autonomous_go ? " (forced by --join)" : "");
+  else
+    g_message ("GND: negotiating P2P group with %s (%s)",
+               nm_wifi_p2p_peer_get_name (self->nm_peer),
+               nm_wifi_p2p_peer_get_hw_address (self->nm_peer));
+
+  g_debug ("GND: Wi-Fi P2P PIN is %s",
+           self->p2p_pin ? "configured" : "not configured");
+  g_object_set (p2p_setting,
+                NM_SETTING_WIFI_P2P_WFD_IES, wfd_ies,
+                NULL);
+#ifdef HAVE_NM_P2P_JOIN
+  if (join)
+    g_object_set (p2p_setting, NM_SETTING_WIFI_P2P_JOIN, TRUE, NULL);
+#endif
+#ifdef HAVE_NM_P2P_PIN
+  if (self->p2p_pin)
+    set_p2p_pin (p2p_setting, self->p2p_pin);
+#endif
 
   /* We never want to route on IPv4 */
   ipv4_setting = nm_setting_ip4_config_new ();
@@ -584,6 +702,149 @@ firewall_ready (GObject      *source_object,
                                           self);
 }
 
+static gboolean
+features_ready (NdWFDP2PSink *self, GObject *source, GAsyncResult *result)
+{
+  g_autoptr(GError) error = NULL;
+  if (nd_nm_p2p_check_features_finish (NM_DEVICE (source), result, &error))
+    return TRUE;
+  if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+      g_warning ("GND: Wi-Fi P2P feature unavailable: %s", error->message);
+      self->state = ND_SINK_STATE_ERROR;
+      g_object_notify (G_OBJECT (self), "state");
+    }
+  return FALSE;
+}
+
+static void
+connection_features_ready_cb (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PSink) self = user_data;
+  if (features_ready (self, source, result))
+    activate_p2p_connection (self);
+}
+
+static void
+start_p2p_connection (NdWFDP2PSink *self)
+{
+  gboolean join = self->join_autonomous_go || nd_nm_p2p_peer_is_group_owner (self->nm_peer);
+  nd_nm_p2p_check_features (self->nm_device, self->nm_peer, join, self->p2p_pin != NULL,
+                           self->cancellable, connection_features_ready_cb, g_object_ref (self));
+}
+
+void
+nd_wfd_p2p_sink_retry_with_pin (NdWFDP2PSink *self,
+                                const gchar  *pin)
+{
+  NdSink *started_sink;
+  g_return_if_fail (ND_IS_WFD_P2P_SINK (self));
+  g_return_if_fail (self->state == ND_SINK_STATE_WAIT_P2P_PIN);
+
+  g_free (self->p2p_pin);
+  self->p2p_pin = g_strdup (pin);
+
+  /* Start through the normal path with the PIN already configured. This is
+   * important both for preflight and after a failed PBC attempt: a WPS PIN
+   * belongs to one provisioning session and must not be bolted onto the old
+   * activation after it has been disconnected. */
+  self->state = ND_SINK_STATE_DISCONNECTED;
+  started_sink = nd_sink_start_stream (ND_SINK (self));
+  if (!started_sink)
+    {
+      self->state = ND_SINK_STATE_WAIT_P2P_PIN;
+      g_object_notify (G_OBJECT (self), "state");
+      return;
+    }
+  g_object_unref (started_sink);
+}
+
+#ifdef HAVE_NM_P2P_PIN
+static void
+request_pin_display_ready_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PSink) self = user_data;
+  g_autoptr(GError) error = NULL;
+  if (!nm_device_wifi_p2p_provision_discovery_finish (NM_DEVICE_WIFI_P2P (source_object), res, &error))
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
+      g_warning ("GND: could not request Wi-Fi P2P PIN: %s", error->message);
+      self->state = ND_SINK_STATE_ERROR;
+      g_object_notify (G_OBJECT (self), "state");
+      return;
+    }
+  g_message ("GND: requested Wi-Fi P2P receiver PIN");
+  g_signal_emit (self, signals[SIGNAL_PIN_REQUEST_READY], 0);
+}
+
+static void
+request_pin_display_start_find_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PSink) self = user_data;
+  g_autoptr(GError) error = NULL;
+  if (!nm_device_wifi_p2p_start_find_finish (NM_DEVICE_WIFI_P2P (source_object), res, &error))
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
+      g_warning ("GND: could not restart Wi-Fi P2P find before requesting PIN: %s", error->message);
+      self->state = ND_SINK_STATE_ERROR;
+      g_object_notify (G_OBJECT (self), "state");
+      return;
+    }
+  nm_device_wifi_p2p_provision_discovery (NM_DEVICE_WIFI_P2P (self->nm_device),
+                                        self->nm_peer, self->cancellable,
+                                        request_pin_display_ready_cb, g_object_ref (self));
+}
+#endif
+
+static void
+request_pin_features_ready_cb (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PSink) self = user_data;
+  if (!features_ready (self, source, result))
+    return;
+#ifdef HAVE_NM_P2P_PIN
+  nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (self->nm_device), NULL,
+                               self->cancellable, request_pin_display_start_find_cb,
+                               g_object_ref (self));
+#endif
+}
+
+void
+nd_wfd_p2p_sink_request_pin_display (NdWFDP2PSink *self)
+{
+  g_return_if_fail (ND_IS_WFD_P2P_SINK (self));
+  nd_nm_p2p_check_features (self->nm_device, self->nm_peer, FALSE, TRUE,
+                           self->cancellable, request_pin_features_ready_cb, g_object_ref (self));
+}
+
+static void
+prepare_pin_features_ready_cb (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PSink) self = user_data;
+  if (!features_ready (self, source, result))
+    return;
+#ifdef HAVE_NM_P2P_PIN
+  /* Keep discovery active until PIN submission to retain this provisioning session. */
+  nm_device_wifi_p2p_provision_discovery (NM_DEVICE_WIFI_P2P (self->nm_device),
+                                        self->nm_peer, self->cancellable,
+                                        request_pin_display_ready_cb, g_object_ref (self));
+#endif
+}
+
+void
+nd_wfd_p2p_sink_prepare_pin (NdWFDP2PSink *self)
+{
+  g_return_if_fail (ND_IS_WFD_P2P_SINK (self));
+  g_return_if_fail (self->state == ND_SINK_STATE_DISCONNECTED);
+  self->state = ND_SINK_STATE_WAIT_P2P_PIN;
+  g_object_notify (G_OBJECT (self), "state");
+  nd_nm_p2p_check_features (self->nm_device, self->nm_peer,
+                           self->join_autonomous_go || nd_nm_p2p_peer_is_group_owner (self->nm_peer),
+                           TRUE, self->cancellable, prepare_pin_features_ready_cb, g_object_ref (self));
+}
+
 static NdSink *
 nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
 {
@@ -591,6 +852,7 @@ nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
   NdWFDP2PSink *self = ND_WFD_P2P_SINK (sink);
 
   g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
+
 
   self->state = ND_SINK_STATE_ENSURE_FIREWALL;
   g_object_notify (G_OBJECT (self), "state");
@@ -603,6 +865,8 @@ nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
 
   return g_object_ref (sink);
 }
+
+
 
 static void
 nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self)
@@ -704,14 +968,46 @@ nd_wfd_p2p_sink_get_peer (NdWFDP2PSink * sink)
   return sink->nm_peer;
 }
 
-NdWFDP2PSink *
-nd_wfd_p2p_sink_new (NMClient *client, NMDevice *device, NMWifiP2PPeer * peer)
+gboolean
+nd_wfd_p2p_sink_requires_pin (NdWFDP2PSink *sink)
 {
-  return g_object_new (ND_TYPE_WFD_P2P_SINK,
+  g_return_val_if_fail (ND_IS_WFD_P2P_SINK (sink), FALSE);
+  return nd_nm_p2p_peer_requires_pin (sink->nm_peer);
+}
+
+/**
+ * nd_wfd_p2p_sink_get_state
+ * @sink: a #NdWFDP2PSink
+ *
+ * Retrieve the #NdSinkState.
+ *
+ * Returns: (transfer none): The #NdSinkState
+ */
+NdSinkState
+nd_wfd_p2p_sink_get_state (NdWFDP2PSink *sink)
+{
+  return sink->state;
+}
+
+
+
+
+
+
+
+NdWFDP2PSink *
+nd_wfd_p2p_sink_new (NMClient      *client,
+                     NMDevice      *device,
+                     NMWifiP2PPeer *peer,
+                     gboolean       join_autonomous_go)
+{
+  NdWFDP2PSink *self = g_object_new (ND_TYPE_WFD_P2P_SINK,
                        "client", client,
                        "device", device,
                        "peer", peer,
+                       "join-autonomous-go", join_autonomous_go,
                        NULL);
+  return self;
 }
 
 /**
@@ -777,5 +1073,5 @@ nd_wfd_p2p_sink_from_uri (gchar *uri)
       return NULL;
     }
 
-  return nd_wfd_p2p_sink_new (client, device, peer);
+  return nd_wfd_p2p_sink_new (client, device, peer, FALSE);
 }

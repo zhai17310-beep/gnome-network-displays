@@ -19,6 +19,7 @@
 #include "gnome-network-displays-config.h"
 #include "nd-wfd-p2p-provider.h"
 #include "nd-wfd-p2p-sink.h"
+#include "nd-nm-p2p.h"
 
 struct _NdWFDP2PProvider
 {
@@ -30,12 +31,17 @@ struct _NdWFDP2PProvider
   NMDevice  *nm_device;
 
   gboolean   discover;
+  gboolean   join_autonomous_go;
   guint      p2p_find_source_id;
+  gboolean   refresh_peers;
+  gboolean   refresh_in_progress;
+  GHashTable *stale_peers;
 };
 
 enum {
   PROP_CLIENT = 1,
   PROP_DEVICE,
+  PROP_JOIN_AUTONOMOUS_GO,
 
   PROP_DISCOVER,
 
@@ -48,6 +54,7 @@ static GList * nd_wfd_p2p_provider_provider_get_sinks (NdProvider *provider);
 static void peer_added_cb (NdWFDP2PProvider *provider,
                            NMWifiP2PPeer    *peer,
                            NMDevice         *device);
+static void nd_wfd_p2p_provider_constructed (GObject *object);
 
 G_DEFINE_TYPE_EXTENDED (NdWFDP2PProvider, nd_wfd_p2p_provider, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_PROVIDER,
@@ -70,17 +77,30 @@ on_peer_wfd_ie_notify_cb (NdWFDP2PProvider *provider,
   peer_added_cb (provider, peer, provider->nm_device);
 }
 
-static gboolean
-compare_sinks (NdWFDP2PSink *a, NdWFDP2PSink *b)
-{
-  return nd_wfd_p2p_sink_get_peer (a) == nd_wfd_p2p_sink_get_peer (b);
-}
-
 static void
 peer_added_cb (NdWFDP2PProvider *provider, NMWifiP2PPeer *peer, NMDevice *device)
 {
   NdWFDP2PSink *sink = NULL;
   GBytes *wfd_ies;
+
+  /* libnm may still deliver cache notifications after StartFind queues Flush.
+   * These identities will disappear from NetworkManager before an activation
+   * or ProvisionDiscovery can use them. Wait for their removal and rediscovery. */
+  if (g_hash_table_contains (provider->stale_peers, peer))
+    return;
+
+  for (guint i = 0; i < provider->sinks->len; i++)
+    {
+      NdWFDP2PSink *existing = g_ptr_array_index (provider->sinks, i);
+
+      if (nd_wfd_p2p_sink_get_peer (existing) == peer)
+        {
+          g_debug ("WFDP2PProvider: Ignoring duplicate peer \"%s\" (%s)",
+                   nm_wifi_p2p_peer_get_name (peer),
+                   nm_wifi_p2p_peer_get_hw_address (peer));
+          return;
+        }
+    }
 
   wfd_ies = nm_wifi_p2p_peer_get_wfd_ies (peer);
 
@@ -97,16 +117,8 @@ peer_added_cb (NdWFDP2PProvider *provider, NMWifiP2PPeer *peer, NMDevice *device
                                G_CONNECT_SWAPPED);
       return;
     }
-  sink = nd_wfd_p2p_sink_new (provider->nm_client, provider->nm_device, peer);
-  if (g_ptr_array_find_with_equal_func (provider->sinks, sink,
-                                        (GEqualFunc) compare_sinks, NULL))
-    {
-      g_debug ("WFDP2PProvider: Repeat peer \"%s\" (%s)",
-               nm_wifi_p2p_peer_get_name (peer),
-               nm_wifi_p2p_peer_get_hw_address (peer));
-      g_object_unref (sink);
-      return;
-    }
+  sink = nd_wfd_p2p_sink_new (provider->nm_client, provider->nm_device, peer,
+                              provider->join_autonomous_go);
   g_debug ("WFDP2PProvider: Found a new sink with peer \"%s\" (%s) on device %p",
            nm_wifi_p2p_peer_get_name (peer),
            nm_wifi_p2p_peer_get_hw_address (peer),
@@ -121,6 +133,7 @@ peer_removed_cb (NdWFDP2PProvider *provider, NMWifiP2PPeer *peer, NMDevice *devi
   g_debug ("WFDP2PProvider: Peer removed \"%s\" (%s)",
            nm_wifi_p2p_peer_get_hw_address (peer),
            nm_wifi_p2p_peer_get_name (peer));
+  g_hash_table_remove (provider->stale_peers, peer);
 
   /* Otherwise we may see properties changing to NULL before the object is destroyed. */
   g_signal_handlers_disconnect_by_func (peer, on_peer_wfd_ie_notify_cb, provider);
@@ -129,7 +142,11 @@ peer_removed_cb (NdWFDP2PProvider *provider, NMWifiP2PPeer *peer, NMDevice *devi
     {
       g_autoptr(NdWFDP2PSink) sink = g_object_ref (g_ptr_array_index (provider->sinks, i));
 
-      if (nd_wfd_p2p_provider_get_device (provider) != device)
+      NdSinkState state = nd_wfd_p2p_sink_get_state (sink);
+      if (nd_wfd_p2p_sink_get_peer (sink) != peer ||
+          nd_wfd_p2p_provider_get_device (provider) != device ||
+          state == ND_SINK_STATE_WAIT_STREAMING ||
+          state == ND_SINK_STATE_STREAMING)
         continue;
 
       if (nd_wfd_p2p_sink_get_peer (sink) == peer)
@@ -164,6 +181,10 @@ nd_wfd_p2p_provider_get_property (GObject    *object,
       g_value_set_object (value, provider->nm_device);
       break;
 
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, provider->join_autonomous_go);
+      break;
+
     case PROP_DISCOVER:
       g_value_set_boolean (value, provider->discover);
       break;
@@ -186,6 +207,28 @@ log_start_find_error (GObject *source, GAsyncResult *res, gpointer user_data)
     g_debug ("WFDP2PProvider: Started P2P discovery");
 }
 
+static void
+refresh_find_ready_cb (GObject *source, GAsyncResult *result, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PProvider) provider = user_data;
+  g_autoptr(GError) error = NULL;
+  gboolean refresh_supported;
+  gboolean ok = nd_nm_p2p_start_find_finish (NM_DEVICE_WIFI_P2P (source), result,
+                                            &refresh_supported, &error);
+  provider->refresh_in_progress = FALSE;
+  if (!ok)
+    g_warning ("WFDP2PProvider: Could not start P2P find: %s", error->message);
+
+  if (!ok || !refresh_supported)
+    {
+      const GPtrArray *peers = nm_device_wifi_p2p_get_peers (NM_DEVICE_WIFI_P2P (source));
+      g_hash_table_remove_all (provider->stale_peers);
+      if (provider->discover)
+        for (guint i = 0; peers && i < peers->len; i++)
+          peer_added_cb (provider, g_ptr_array_index (peers, i), provider->nm_device);
+    }
+}
+
 static gboolean
 device_restart_find_timeout (gpointer user_data)
 {
@@ -203,7 +246,45 @@ discovery_start_stop (NdWFDP2PProvider *provider, NMDeviceState state)
   if (provider->discover && state > NM_DEVICE_STATE_UNAVAILABLE)
     {
       g_debug ("WFDP2PProvider: Starting P2P discovery.");
-      nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, log_start_find_error, NULL);
+      g_autoptr(GVariant) options = NULL;
+      if (provider->refresh_peers && !provider->refresh_in_progress &&
+          state == NM_DEVICE_STATE_DISCONNECTED &&
+          nd_nm_p2p_can_refresh (NM_DEVICE_WIFI_P2P (provider->nm_device)))
+        {
+          GVariantBuilder builder;
+          const GPtrArray *peers = nm_device_wifi_p2p_get_peers (NM_DEVICE_WIFI_P2P (provider->nm_device));
+
+          g_hash_table_remove_all (provider->stale_peers);
+          for (guint i = 0; peers && i < peers->len; i++)
+            g_hash_table_add (provider->stale_peers, g_object_ref (g_ptr_array_index (peers, i)));
+
+          /* Remove the old rows synchronously, before asynchronous Flush/Find.
+           * This also prevents an existing row from activating a stale peer. */
+          while (provider->sinks->len > 0)
+            {
+              g_autoptr(NdWFDP2PSink) sink = g_object_ref (g_ptr_array_index (provider->sinks, 0));
+              g_ptr_array_remove_index (provider->sinks, 0);
+              g_signal_emit_by_name (provider, "sink-removed", sink);
+            }
+
+          g_variant_builder_init (&builder, G_VARIANT_TYPE_VARDICT);
+          g_variant_builder_add (&builder, "{sv}", "refresh-peers", g_variant_new_boolean (TRUE));
+          options = g_variant_ref_sink (g_variant_builder_end (&builder));
+          provider->refresh_peers = FALSE;
+          provider->refresh_in_progress = TRUE;
+        }
+      if (!nd_nm_p2p_can_refresh (NM_DEVICE_WIFI_P2P (provider->nm_device)))
+        {
+          const GPtrArray *peers = nm_device_wifi_p2p_get_peers (NM_DEVICE_WIFI_P2P (provider->nm_device));
+          for (guint i = 0; peers && i < peers->len; i++)
+            peer_added_cb (provider, g_ptr_array_index (peers, i), provider->nm_device);
+        }
+      if (options)
+        nd_nm_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), options, NULL,
+                             refresh_find_ready_cb, g_object_ref (provider));
+      else
+        nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL,
+                                     log_start_find_error, NULL);
       if (!provider->p2p_find_source_id)
         provider->p2p_find_source_id = g_timeout_add_seconds (20, device_restart_find_timeout, provider);
     }
@@ -244,7 +325,6 @@ nd_wfd_p2p_provider_set_property (GObject      *object,
                                   GParamSpec   *pspec)
 {
   NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (object);
-  const GPtrArray *peers;
   NMDeviceState state = NM_DEVICE_STATE_UNKNOWN;
 
   if (provider->nm_device)
@@ -281,13 +361,14 @@ nd_wfd_p2p_provider_set_property (GObject      *object,
 
       discovery_start_stop (provider, state);
 
-      peers = nm_device_wifi_p2p_get_peers (NM_DEVICE_WIFI_P2P (provider->nm_device));
-      for (gint i = 0; i < peers->len; i++)
-        peer_added_cb (provider, g_ptr_array_index (peers, i), provider->nm_device);
+      break;
 
+    case PROP_JOIN_AUTONOMOUS_GO:
+      provider->join_autonomous_go = g_value_get_boolean (value);
       break;
 
     case PROP_DISCOVER:
+      if (!provider->discover && g_value_get_boolean (value)) provider->refresh_peers = TRUE;
       provider->discover = g_value_get_boolean (value);
       g_debug ("WFDP2PProvider: Discover is now set to %d", provider->discover);
 
@@ -302,6 +383,22 @@ nd_wfd_p2p_provider_set_property (GObject      *object,
 }
 
 static void
+nd_wfd_p2p_provider_constructed (GObject *object)
+{
+  NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (object);
+  const GPtrArray *peers;
+
+  G_OBJECT_CLASS (nd_wfd_p2p_provider_parent_class)->constructed (object);
+
+  if (nm_device_get_state (provider->nm_device) != NM_DEVICE_STATE_DISCONNECTED)
+    {
+      peers = nm_device_wifi_p2p_get_peers (NM_DEVICE_WIFI_P2P (provider->nm_device));
+      for (gint i = 0; i < peers->len; i++)
+        peer_added_cb (provider, g_ptr_array_index (peers, i), provider->nm_device);
+    }
+}
+
+static void
 nd_wfd_p2p_provider_finalize (GObject *object)
 {
   NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (object);
@@ -311,6 +408,7 @@ nd_wfd_p2p_provider_finalize (GObject *object)
   provider->p2p_find_source_id = 0;
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
+  g_clear_pointer (&provider->stale_peers, g_hash_table_unref);
   g_clear_object (&provider->nm_client);
   g_clear_object (&provider->nm_device);
 
@@ -324,6 +422,7 @@ nd_wfd_p2p_provider_class_init (NdWFDP2PProviderClass *klass)
 
   object_class->get_property = nd_wfd_p2p_provider_get_property;
   object_class->set_property = nd_wfd_p2p_provider_set_property;
+  object_class->constructed = nd_wfd_p2p_provider_constructed;
   object_class->finalize = nd_wfd_p2p_provider_finalize;
 
   props[PROP_CLIENT] =
@@ -338,6 +437,12 @@ nd_wfd_p2p_provider_class_init (NdWFDP2PProviderClass *klass)
                          NM_TYPE_DEVICE,
                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
 
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join autonomous P2P Group Owners instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (object_class, PROP_LAST, props);
 
   g_object_class_override_property (object_class, PROP_DISCOVER, "discover");
@@ -346,6 +451,8 @@ nd_wfd_p2p_provider_class_init (NdWFDP2PProviderClass *klass)
 static void
 nd_wfd_p2p_provider_init (NdWFDP2PProvider *provider)
 {
+  provider->refresh_peers = TRUE;
+  provider->stale_peers = g_hash_table_new_full (g_direct_hash, g_direct_equal, g_object_unref, NULL);
   provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
 }
 
@@ -405,10 +512,13 @@ nd_wfd_p2p_provider_get_device (NdWFDP2PProvider *provider)
 
 
 NdWFDP2PProvider *
-nd_wfd_p2p_provider_new (NMClient *client, NMDevice *device)
+nd_wfd_p2p_provider_new (NMClient *client,
+                         NMDevice *device,
+                         gboolean  join_autonomous_go)
 {
   return g_object_new (ND_TYPE_WFD_P2P_PROVIDER,
                        "client", client,
                        "device", device,
+                       "join-autonomous-go", join_autonomous_go,
                        NULL);
 }

@@ -358,6 +358,10 @@ sink_notify_state_cb (NdStream *self, GParamSpec *pspec, NdSink *sink)
       g_debug ("NdStream: Waiting for P2P connection");
       break;
 
+    case ND_SINK_STATE_WAIT_P2P_PIN:
+      g_debug ("NdStream: Waiting for receiver PIN");
+      break;
+
     case ND_SINK_STATE_WAIT_SOCKET:
       g_debug ("NdStream: Establishing connection to sink");
       break;

@@ -51,6 +51,16 @@ static NdSink * nd_meta_sink_sink_start_stream (NdSink *sink);
 static void nd_meta_sink_sink_stop_stream (NdSink *sink);
 static gchar * nd_meta_sink_sink_to_uri (NdSink *sink);
 
+static void
+configure_p2p_pin_cb (NdMetaSink  *meta_sink,
+                      const gchar *pin)
+{
+  if (meta_sink->current_sink)
+    g_signal_emit_by_name (meta_sink->current_sink, "configure-p2p-pin", pin);
+}
+
+
+
 G_DEFINE_TYPE_EXTENDED (NdMetaSink, nd_meta_sink, G_TYPE_OBJECT, 0,
                         G_IMPLEMENT_INTERFACE (ND_TYPE_SINK,
                                                nd_meta_sink_sink_iface_init);
@@ -288,6 +298,8 @@ nd_meta_sink_init (NdMetaSink *meta_sink)
 {
   meta_sink->uuid = g_uuid_string_random ();
   meta_sink->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  g_signal_connect (meta_sink, "configure-p2p-pin",
+                    G_CALLBACK (configure_p2p_pin_cb), NULL);
 }
 
 static gchar *

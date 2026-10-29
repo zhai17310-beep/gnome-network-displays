@@ -23,11 +23,13 @@
 #include "gnome-network-displays-config.h"
 #include "nd-codec-install.h"
 #include "nd-dummy-provider.h"
+#include "nd-meta-sink.h"
 #include "nd-meta-provider.h"
 #include "nd-nm-device-registry.h"
 #include "nd-pulseaudio.h"
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
+#include "nd-wfd-p2p-sink.h"
 #include "nd-window.h"
 
 #ifdef HAVE_AVAHI
@@ -51,6 +53,7 @@ struct _NdWindow
   XdpSession            *session;
   NdScreenCastSourceType screencast_type;
   gboolean               use_x11;
+  gboolean               join_autonomous_go;
 
   NdPulseaudio          *pulse;
 
@@ -73,6 +76,13 @@ struct _NdWindow
   GtkLabel        *connect_state_label;
   GtkButton       *connect_cancel;
 
+  GtkListBox      *pin_sink_list;
+  GListStore      *pin_sink_list_model;
+  GtkEntry        *pin_entry;
+  GtkButton       *pin_connect;
+  GtkButton       *pin_request;
+  GtkButton       *pin_cancel;
+
   GtkListBox      *stream_sink_list;
   GListStore      *stream_sink_list_model;
 
@@ -88,7 +98,52 @@ struct _NdWindow
   GtkButton       *error_return;
 };
 
+enum {
+  PROP_JOIN_AUTONOMOUS_GO = 1,
+  PROP_LAST,
+};
+
 G_DEFINE_TYPE (NdWindow, gnome_nd_window, ADW_TYPE_APPLICATION_WINDOW)
+
+static GParamSpec *props[PROP_LAST] = { NULL, };
+
+static void
+nd_window_get_property (GObject    *object,
+                        guint       prop_id,
+                        GValue     *value,
+                        GParamSpec *pspec)
+{
+  NdWindow *self = ND_WINDOW (object);
+
+  switch (prop_id)
+    {
+    case PROP_JOIN_AUTONOMOUS_GO:
+      g_value_set_boolean (value, self->join_autonomous_go);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
+nd_window_set_property (GObject      *object,
+                        guint         prop_id,
+                        const GValue *value,
+                        GParamSpec   *pspec)
+{
+  NdWindow *self = ND_WINDOW (object);
+
+  switch (prop_id)
+    {
+    case PROP_JOIN_AUTONOMOUS_GO:
+      self->join_autonomous_go = g_value_get_boolean (value);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
 
 static GstElement *
 nd_window_screencast_get_source (NdWindow * self)
@@ -262,8 +317,23 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       gtk_stack_set_visible_child_name (self->step_stack, "connect");
       break;
 
+    case ND_SINK_STATE_WAIT_P2P_PIN:
+      g_list_store_remove_all (self->connect_sink_list_model);
+      g_list_store_remove_all (self->pin_sink_list_model);
+      g_list_store_remove_all (self->stream_sink_list_model);
+      g_list_store_remove_all (self->error_sink_list_model);
+
+      g_list_store_append (self->pin_sink_list_model, self->stream_sink);
+
+      gtk_editable_set_text (GTK_EDITABLE (self->pin_entry), "");
+      gtk_widget_remove_css_class (GTK_WIDGET (self->pin_entry), "error");
+
+      gtk_stack_set_visible_child_name (self->step_stack, "pin");
+      break;
+
     case ND_SINK_STATE_STREAMING:
       g_list_store_remove_all (self->connect_sink_list_model);
+      g_list_store_remove_all (self->pin_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
 
@@ -274,6 +344,7 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
 
     case ND_SINK_STATE_ERROR:
       g_list_store_remove_all (self->connect_sink_list_model);
+      g_list_store_remove_all (self->pin_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
 
@@ -284,6 +355,7 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
 
     case ND_SINK_STATE_DISCONNECTED:
       g_list_store_remove_all (self->connect_sink_list_model);
+      g_list_store_remove_all (self->pin_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
 
@@ -380,10 +452,30 @@ nd_screencast_init_cb (GObject      *source_object,
   xdp_parent_free (parent);
 }
 
-static void
-find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sink_list)
+static gboolean
+sink_requires_pin (NdSink *sink)
 {
-  NdSink *sink;
+  NdSink *actual_sink = sink;
+
+  if (ND_IS_META_SINK (actual_sink))
+    actual_sink = nd_meta_sink_get_sink (ND_META_SINK (actual_sink));
+
+  return ND_IS_WFD_P2P_SINK (actual_sink) &&
+         nd_wfd_p2p_sink_requires_pin (ND_WFD_P2P_SINK (actual_sink));
+}
+
+static void
+start_sink (NdWindow *self,
+            NdSink   *sink,
+            gboolean  request_pin)
+{
+  NdSink *actual_sink = sink;
+  gboolean pin_preflight = FALSE;
+
+  if (ND_IS_META_SINK (actual_sink))
+    actual_sink = nd_meta_sink_get_sink (ND_META_SINK (actual_sink));
+
+  pin_preflight = request_pin && ND_IS_WFD_P2P_SINK (actual_sink);
 
   if (!self->use_x11 && !self->portal)
     {
@@ -406,10 +498,10 @@ find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sin
       return;
     }
 
-  g_assert (ND_IS_SINK_ROW (row));
-
-  sink = nd_sink_row_get_sink (row);
-  self->stream_sink = nd_sink_start_stream (sink);
+  if (pin_preflight)
+    self->stream_sink = g_object_ref (actual_sink);
+  else
+    self->stream_sink = nd_sink_start_stream (sink);
 
   if (!self->stream_sink)
     {
@@ -434,6 +526,9 @@ find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sin
                            (GCallback) sink_notify_state_cb,
                            self,
                            G_CONNECT_SWAPPED);
+
+  if (pin_preflight)
+    nd_wfd_p2p_sink_prepare_pin (ND_WFD_P2P_SINK (self->stream_sink));
 
   /* We might have moved into the error state in the meantime. */
   sink_notify_state_cb (self, NULL, self->stream_sink);
@@ -463,9 +558,25 @@ find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sin
                                                               NULL,
                                                               NULL)));
 
-  g_object_set (self->meta_provider, "discover", FALSE, NULL);
-  g_list_store_append (self->connect_sink_list_model, self->stream_sink);
+  if (!pin_preflight)
+    {
+      g_object_set (self->meta_provider, "discover", FALSE, NULL);
+      g_list_store_append (self->connect_sink_list_model, self->stream_sink);
+    }
 }
+
+static void
+find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sink_list)
+{
+  NdSink *sink;
+
+  g_assert (ND_IS_SINK_ROW (row));
+
+  sink = nd_sink_row_get_sink (row);
+  start_sink (self, sink, sink_requires_pin (sink));
+}
+
+
 
 static void
 gnome_nd_window_constructed (GObject *obj)
@@ -474,7 +585,8 @@ gnome_nd_window_constructed (GObject *obj)
 
   NdWindow *self = ND_WINDOW (obj);
 
-  self->cancellable = g_cancellable_new ();
+  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider,
+                                                        self->join_autonomous_go);
 
   if (g_strcmp0 (g_getenv ("NETWORK_DISPLAYS_DUMMY"), "1") == 0)
     {
@@ -572,6 +684,15 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   object_class->constructed = gnome_nd_window_constructed;
   object_class->finalize = gnome_nd_window_finalize;
   object_class->dispose = gnome_nd_window_dispose;
+  object_class->get_property = nd_window_get_property;
+  object_class->set_property = nd_window_set_property;
+
+  props[PROP_JOIN_AUTONOMOUS_GO] =
+    g_param_spec_boolean ("join-autonomous-go", "JoinAutonomousGO",
+                          "Join autonomous P2P Group Owners instead of negotiating a group.",
+                          FALSE,
+                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+  g_object_class_install_properties (object_class, PROP_LAST, props);
 
   ND_TYPE_CODEC_INSTALL;
 
@@ -582,6 +703,11 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_cancel);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, pin_sink_list);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, pin_entry);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, pin_connect);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, pin_request);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, pin_cancel);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, stream_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, codec_install_audio);
@@ -623,6 +749,49 @@ stream_stop_clicked_cb (NdWindow *self)
   nd_sink_stop_stream (self->stream_sink);
 }
 
+static gboolean
+pin_is_valid (const gchar *pin)
+{
+  if (!pin || (strlen (pin) != 4 && strlen (pin) != 8))
+    return FALSE;
+
+  for (const gchar *p = pin; *p; p++)
+    if (!g_ascii_isdigit (*p))
+      return FALSE;
+
+  return TRUE;
+}
+
+static void
+pin_connect_clicked_cb (NdWindow *self)
+{
+  const gchar *pin;
+
+  if (!self->stream_sink || !ND_IS_WFD_P2P_SINK (self->stream_sink))
+    return;
+
+  pin = gtk_editable_get_text (GTK_EDITABLE (self->pin_entry));
+
+  if (!pin_is_valid (pin))
+    {
+      gtk_widget_add_css_class (GTK_WIDGET (self->pin_entry), "error");
+      return;
+    }
+
+  gtk_widget_remove_css_class (GTK_WIDGET (self->pin_entry), "error");
+  g_object_set (self->meta_provider, "discover", FALSE, NULL);
+  nd_wfd_p2p_sink_retry_with_pin (ND_WFD_P2P_SINK (self->stream_sink), pin);
+}
+
+static void
+pin_request_clicked_cb (NdWindow *self)
+{
+  if (!self->stream_sink || !ND_IS_WFD_P2P_SINK (self->stream_sink))
+    return;
+
+  nd_wfd_p2p_sink_request_pin_display (ND_WFD_P2P_SINK (self->stream_sink));
+}
+
 static void
 on_meta_provider_has_provider_changed_cb (NdWindow *self, GParamSpec *pspec, NdMetaProvider *provider)
 {
@@ -652,15 +821,19 @@ gnome_nd_window_init (NdWindow *self)
                            self,
                            G_CONNECT_SWAPPED);
 
-  self->nm_device_registry = nd_nm_device_registry_new (self->meta_provider);
-
   self->connect_sink_list_model = g_list_store_new (ND_TYPE_SINK);
+  self->pin_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->stream_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->error_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->find_sink_list_model = nd_sink_list_model_new (ND_PROVIDER (self->meta_provider));
 
   gtk_list_box_bind_model (self->connect_sink_list,
                            G_LIST_MODEL (self->connect_sink_list_model),
+                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
+                           NULL,
+                           NULL);
+  gtk_list_box_bind_model (self->pin_sink_list,
+                           G_LIST_MODEL (self->pin_sink_list_model),
                            (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
                            NULL,
                            NULL);
@@ -736,6 +909,29 @@ gnome_nd_window_init (NdWindow *self)
                                self->cancellable,
                                nd_pulseaudio_init_async_cb,
                                self);
+  g_signal_connect_object (self->pin_cancel,
+                           "clicked",
+                           (GCallback) stream_stop_clicked_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->pin_connect,
+                           "clicked",
+                           (GCallback) pin_connect_clicked_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->pin_entry,
+                           "activate",
+                           (GCallback) pin_connect_clicked_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (self->pin_request,
+                           "clicked",
+                           (GCallback) pin_request_clicked_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
 
   self->sink_property_bindings = g_ptr_array_new_full (0, (GDestroyNotify) g_binding_unbind);
 }

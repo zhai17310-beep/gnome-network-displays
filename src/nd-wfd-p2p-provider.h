@@ -27,7 +27,9 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdWFDP2PProvider, nd_wfd_p2p_provider, ND, WFD_P2P_PROVIDER, GObject)
 
 
-NdWFDP2PProvider * nd_wfd_p2p_provider_new (NMClient * client, NMDevice * device);
+NdWFDP2PProvider * nd_wfd_p2p_provider_new (NMClient *client,
+                                             NMDevice *device,
+                                             gboolean  join_autonomous_go);
 
 NMClient *  nd_wfd_p2p_provider_get_client (NdWFDP2PProvider *provider);
 NMDevice *  nd_wfd_p2p_provider_get_device (NdWFDP2PProvider *provider);
