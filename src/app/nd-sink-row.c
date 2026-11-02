@@ -17,6 +17,7 @@
  */
 
 #include "nd-sink-row.h"
+#include <glib/gi18n.h>
 #include "gnome-network-displays-config.h"
 
 struct _NdSinkRow
@@ -39,7 +40,15 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 nd_sink_row_sync (NdSinkRow *self)
 {
-  g_object_bind_property (self->sink, "display-name", self, "title", G_BINDING_SYNC_CREATE);
+  gint strength;
+  g_autofree gchar *subtitle = NULL;
+
+  g_object_get (self->sink, "signal-strength", &strength, NULL);
+  if (strength >= 0)
+    subtitle = g_strdup_printf (_("Signal strength: %d%%"), strength);
+  else
+    subtitle = g_strdup (_("Signal strength unavailable"));
+  adw_action_row_set_subtitle (ADW_ACTION_ROW (self), subtitle);
 }
 
 static void
@@ -78,8 +87,9 @@ nd_sink_row_set_property (GObject      *object,
 
       g_assert (sink_row->sink != NULL);
 
+      g_object_bind_property (sink_row->sink, "display-name", sink_row, "title", G_BINDING_SYNC_CREATE);
       g_signal_connect_object (sink_row->sink,
-                               "notify",
+                               "notify::signal-strength",
                                (GCallback) nd_sink_row_sync,
                                object,
                                G_CONNECT_SWAPPED);

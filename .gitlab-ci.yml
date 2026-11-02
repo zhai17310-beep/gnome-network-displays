@@ -21,6 +21,7 @@ build-native:
     - meson compile -C "${MESON_BUILD_DIR}" gnome-network-displays-pot
     - git diff --exit-code --ignore-matching-lines='^"POT-Creation-Date:' po/gnome-network-displays.pot || (echo "Potfile is out of date. Please run 'meson compile gnome-network-displays-pot' and commit the changes." && exit 1)
     - meson compile -C "${MESON_BUILD_DIR}"
+    - meson test -C "${MESON_BUILD_DIR}" --print-errorlogs
 
 flatpak:
   extends: '.flatpak'

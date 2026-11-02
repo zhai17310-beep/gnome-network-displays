@@ -19,6 +19,7 @@
 #include "gnome-network-displays-config.h"
 #include "nd-enum-types.h"
 #include "nd-firewalld.h"
+#include "nd-signal-strength.h"
 #include "nd-uri-helpers.h"
 #include "nd-wfd-p2p-sink.h"
 #include "wfd/wfd-client.h"
@@ -35,6 +36,7 @@ struct _NdWFDP2PSink
   NMClient           *nm_client;
   NMDevice           *nm_device;
   NMWifiP2PPeer      *nm_peer;
+  NdSignalStrength    signal_strength;
   NMActiveConnection *nm_ac;
 
   gchar              *uuid;
@@ -57,6 +59,7 @@ enum {
   PROP_DISPLAY_NAME,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -87,10 +90,13 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 peer_notify_cb (NdWFDP2PSink *self, GParamSpec *pspec, NMWifiP2PPeer *peer)
 {
-  /* TODO: Assumes the display name may have changed.
-   *       This is obviously overly aggressive, on the other hand
-   *       not really an issue. */
-  g_object_notify (G_OBJECT (self), "display-name");
+  if (g_str_equal (pspec->name, NM_WIFI_P2P_PEER_STRENGTH) ||
+      g_str_equal (pspec->name, NM_WIFI_P2P_PEER_LAST_SEEN))
+    nd_signal_strength_update (&self->signal_strength,
+                                nm_wifi_p2p_peer_get_strength (peer),
+                                nm_wifi_p2p_peer_get_last_seen (peer));
+  else if (g_str_equal (pspec->name, NM_WIFI_P2P_PEER_NAME))
+    g_object_notify (G_OBJECT (self), "display-name");
 }
 
 static void
@@ -166,6 +172,10 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
       g_value_set_int (value, 100);
       break;
 
+    case PROP_SIGNAL_STRENGTH:
+      g_value_set_int (value, nd_signal_strength_get (&sink->signal_strength));
+      break;
+
     case PROP_STATE:
       g_value_set_enum (value, sink->state);
       break;
@@ -222,6 +232,10 @@ nd_wfd_p2p_sink_set_property (GObject      *object,
       g_assert (sink->nm_peer == NULL);
       sink->nm_peer = g_value_dup_object (value);
 
+      nd_signal_strength_update (&sink->signal_strength,
+                                  nm_wifi_p2p_peer_get_strength (sink->nm_peer),
+                                  nm_wifi_p2p_peer_get_last_seen (sink->nm_peer));
+
       g_signal_connect_object (sink->nm_peer,
                                "notify",
                                (GCallback) peer_notify_cb,
@@ -240,6 +254,7 @@ nd_wfd_p2p_sink_finalize (GObject *object)
 {
   NdWFDP2PSink *sink = ND_WFD_P2P_SINK (object);
 
+  nd_signal_strength_clear (&sink->signal_strength);
   nd_wfd_p2p_sink_sink_stop_stream_int (sink);
 
   g_cancellable_cancel (sink->cancellable);
@@ -289,6 +304,7 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
   g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
@@ -302,6 +318,7 @@ nd_wfd_p2p_sink_init (NdWFDP2PSink *sink)
   sink->uuid = g_uuid_string_random ();
   sink->state = ND_SINK_STATE_DISCONNECTED;
   sink->cancellable = g_cancellable_new ();
+  nd_signal_strength_init (&sink->signal_strength, G_OBJECT (sink));
 }
 
 static gchar *

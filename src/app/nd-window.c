@@ -27,6 +27,7 @@
 #include "nd-nm-device-registry.h"
 #include "nd-pulseaudio.h"
 #include "nd-sink-list-model.h"
+#include "nd-sink-filter.h"
 #include "nd-sink-row.h"
 #include "nd-window.h"
 
@@ -66,6 +67,10 @@ struct _NdWindow
 
   GtkListBox      *find_sink_list;
   NdSinkListModel *find_sink_list_model;
+  GtkFilterListModel *filtered_sink_list_model;
+  NdSinkFilter *sink_filter;
+  GtkSearchEntry *sink_search;
+  GtkLabel *search_error;
 
   GtkListBox      *connect_sink_list;
   GListStore      *connect_sink_list_model;
@@ -534,6 +539,9 @@ gnome_nd_window_finalize (GObject *obj)
 
   g_clear_object (&self->stream_sink);
 
+  g_clear_object (&self->filtered_sink_list_model);
+  g_clear_object (&self->sink_filter);
+
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
 #ifdef HAVE_AVAHI
@@ -579,6 +587,8 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, has_providers_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, step_stack);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, find_sink_list);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, sink_search);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, search_error);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_state_label);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, connect_cancel);
@@ -636,6 +646,20 @@ on_meta_provider_has_provider_changed_cb (NdWindow *self, GParamSpec *pspec, NdM
 }
 
 static void
+search_changed_cb (NdWindow *self)
+{
+  g_autoptr(GError) error = NULL;
+  const gchar *pattern = gtk_editable_get_text (GTK_EDITABLE (self->sink_search));
+  gboolean valid = nd_sink_filter_set_pattern (self->sink_filter, pattern, &error);
+
+  gtk_widget_set_visible (GTK_WIDGET (self->search_error), !valid);
+  if (valid)
+    gtk_widget_remove_css_class (GTK_WIDGET (self->sink_search), "error");
+  else
+    gtk_widget_add_css_class (GTK_WIDGET (self->sink_search), "error");
+}
+
+static void
 gnome_nd_window_init (NdWindow *self)
 {
   g_autoptr(GError) error = NULL;
@@ -658,6 +682,13 @@ gnome_nd_window_init (NdWindow *self)
   self->stream_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->error_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->find_sink_list_model = nd_sink_list_model_new (ND_PROVIDER (self->meta_provider));
+  self->sink_filter = nd_sink_filter_new (G_LIST_MODEL (self->find_sink_list_model));
+  self->filtered_sink_list_model = gtk_filter_list_model_new (g_object_ref (G_LIST_MODEL (self->find_sink_list_model)),
+                                                             g_object_ref (GTK_FILTER (self->sink_filter)));
+  g_signal_connect_object (self->sink_search, "changed", (GCallback) search_changed_cb,
+                           self, G_CONNECT_SWAPPED);
+  gtk_search_entry_set_key_capture_widget (self->sink_search, GTK_WIDGET (self->find_sink_list));
+  gtk_list_box_set_placeholder (self->find_sink_list, gtk_label_new (_("No matching displays")));
 
   gtk_list_box_bind_model (self->connect_sink_list,
                            G_LIST_MODEL (self->connect_sink_list_model),
@@ -675,7 +706,7 @@ gnome_nd_window_init (NdWindow *self)
                            NULL,
                            NULL);
   gtk_list_box_bind_model (self->find_sink_list,
-                           G_LIST_MODEL (self->find_sink_list_model),
+                           G_LIST_MODEL (self->filtered_sink_list_model),
                            (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
                            NULL,
                            NULL);
