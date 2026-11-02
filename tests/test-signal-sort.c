@@ -12,6 +12,8 @@
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdProvider, g_object_unref)
 
+static gboolean have_display;
+
 typedef struct
 {
   GObject parent_instance;
@@ -235,12 +237,11 @@ test_item_ownership (void)
 static void
 test_bound_rows (void)
 {
-  if (!gtk_init_check ())
+  if (!have_display)
     {
       g_test_skip ("GTK display unavailable; run under Xvfb to exercise rows");
       return;
     }
-  adw_init ();
 
   g_autoptr(NdProvider) provider = g_object_new (test_provider_get_type (), NULL);
   g_autoptr(NdSinkListModel) model = nd_sink_list_model_new (provider);
@@ -271,12 +272,11 @@ test_bound_rows (void)
 static void
 test_meta_and_row (void)
 {
-  if (!gtk_init_check ())
+  if (!have_display)
     {
       g_test_skip ("GTK display unavailable; run under Xvfb to exercise rows");
       return;
     }
-  adw_init ();
   g_autoptr(NdSink) child = new_sink ("Display", 66);
   g_autoptr(NdMetaSink) meta = nd_meta_sink_new (child);
   g_autoptr(GtkWidget) row = g_object_ref_sink (nd_sink_row_new (ND_SINK (meta)));
@@ -298,6 +298,10 @@ main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   gst_init (&argc, &argv);
+  /* Some GTK versions cache initialization even when no display was opened. */
+  have_display = gtk_init_check () && gdk_display_get_default () != NULL;
+  if (have_display)
+    adw_init ();
   g_test_add_func ("/signal-sort/discovery-updates-removal-ownership", test_order_updates);
   g_test_add_func ("/signal-sort/item-ownership", test_item_ownership);
   g_test_add_func ("/signal-sort/bound-row-order", test_bound_rows);
