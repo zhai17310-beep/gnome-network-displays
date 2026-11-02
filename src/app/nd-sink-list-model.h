@@ -20,6 +20,7 @@
 
 #include <gtk/gtk.h>
 #include "nd-provider.h"
+#include "nd-receiver-history.h"
 
 G_BEGIN_DECLS
 
@@ -27,6 +28,8 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdSinkListModel, nd_sink_list_model, ND, SINK_LIST_MODEL, GObject)
 
 NdSinkListModel * nd_sink_list_model_new (NdProvider * provider);
+NdSinkListModel *nd_sink_list_model_new_with_history (NdProvider        *provider,
+                                                      NdReceiverHistory *history);
 
 void nd_sink_list_model_set_provider (NdSinkListModel *sink_list,
                                       NdProvider      *provider);

@@ -20,6 +20,7 @@
 
 #include <adwaita.h>
 #include "nd-sink.h"
+#include "nd-receiver-history.h"
 
 G_BEGIN_DECLS
 
@@ -27,6 +28,8 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (NdSinkRow, nd_sink_row, ND, SINK_ROW, AdwActionRow)
 
 GtkWidget * nd_sink_row_new (NdSink * sink);
+GtkWidget *nd_sink_row_new_with_history (NdSink            *sink,
+                                         NdReceiverHistory *history);
 
 NdSink * nd_sink_row_get_sink (NdSinkRow *sink_row);
 

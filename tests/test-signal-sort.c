@@ -4,11 +4,13 @@
 
 #include <adwaita.h>
 #include <gst/gst.h>
+#include <glib/gstdio.h>
 #include "nd-sink.h"
 #include "nd-provider.h"
 #include "nd-meta-sink.h"
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
+#include "nd-receiver-history-view.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdProvider, g_object_unref)
 
@@ -16,10 +18,13 @@ static gboolean have_display;
 
 typedef struct
 {
-  GObject parent_instance;
-  const char *name;
-  gint strength;
-  gint priority;
+  GObject        parent_instance;
+  const char    *name;
+  gint           strength;
+  gint           priority;
+  const gchar   *identity;
+  NdSinkProtocol protocol;
+  NdSinkState    state;
 } TestSink;
 typedef struct
 {
@@ -41,6 +46,12 @@ get_property (GObject *obj, guint id, GValue *value, GParamSpec *spec)
 
   if (g_str_equal (spec->name, "display-name"))
     g_value_set_string (value, self->name);
+  else if (g_str_equal (spec->name, "name") || g_str_equal (spec->name, "p2p-mac"))
+    g_value_set_string (value, self->identity);
+  else if (g_str_equal (spec->name, "protocol"))
+    g_value_set_enum (value, self->protocol);
+  else if (g_str_equal (spec->name, "state"))
+    g_value_set_enum (value, self->state);
   else if (g_str_equal (spec->name, "signal-strength"))
     g_value_set_int (value, self->strength);
   else if (g_str_equal (spec->name, "priority"))
@@ -48,7 +59,7 @@ get_property (GObject *obj, guint id, GValue *value, GParamSpec *spec)
   else if (g_str_equal (spec->name, "matches"))
     {
       GPtrArray *matches = g_ptr_array_new_with_free_func (g_free);
-      g_ptr_array_add (matches, g_strdup (self->name));
+      g_ptr_array_add (matches, g_strdup (self->identity ? self->identity : self->name));
       g_value_take_boxed (value, matches);
     }
 }
@@ -63,6 +74,10 @@ test_sink_class_init (TestSinkClass *klass)
   obj->get_property = get_property;
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
     g_object_class_override_property (obj, i + 1, names[i]);
+  g_object_class_install_property (obj, G_N_ELEMENTS (names) + 1,
+                                   g_param_spec_string ("name", "Name", "Service instance name", NULL, G_PARAM_READABLE));
+  g_object_class_install_property (obj, G_N_ELEMENTS (names) + 2,
+                                   g_param_spec_string ("p2p-mac", "P2P MAC", "P2P MAC", NULL, G_PARAM_READABLE));
 }
 
 static void
@@ -70,6 +85,7 @@ test_sink_init (TestSink *self)
 {
   self->strength = -1;
   self->priority = 100;
+  self->protocol = ND_SINK_PROTOCOL_DUMMY_CC;
 }
 
 static NdSink *
@@ -91,7 +107,7 @@ set_strength (NdSink *sink, gint quality)
 
 typedef struct
 {
-  GObject parent_instance;
+  GObject    parent_instance;
   GPtrArray *sinks;
 } TestProvider;
 typedef struct
@@ -102,7 +118,7 @@ static void test_provider_iface_init (NdProviderIface *iface);
 G_DEFINE_TYPE_WITH_CODE (TestProvider, test_provider, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (ND_TYPE_PROVIDER, test_provider_iface_init))
 static GList *
-get_sinks (NdProvider *provider)
+get_sinks (NdProvider * provider)
 {
   TestProvider *self = (TestProvider *) provider;
   GList *list = NULL;
@@ -338,6 +354,262 @@ test_meta_and_row (void)
   g_assert_cmpstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), ==, "Signal strength unavailable");
 }
 
+static NdSink *
+history_sink (const gchar *name, const gchar *identity, NdSinkProtocol protocol)
+{
+  NdSink *sink = new_sink (name, -1);
+
+  ((TestSink *) sink)->identity = identity;
+  ((TestSink *) sink)->protocol = protocol;
+  return sink;
+}
+
+static void
+set_state (NdSink *sink, NdSinkState state)
+{
+  ((TestSink *) sink)->state = state;
+  g_object_notify (G_OBJECT (sink), "state");
+}
+
+static void
+test_history_persistence_and_duration (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp ("gnd-history-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *path = g_build_filename (directory, "history.ini", NULL);
+  g_autoptr(NdReceiverHistory) history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  g_autoptr(NdSink) sink = history_sink ("Friendly name", "stable-service", ND_SINK_PROTOCOL_CC);
+  nd_receiver_history_seen (history, sink);
+  nd_receiver_history_seen (history, sink);
+  g_autoptr(NdReceiverHistoryEntry) seen = nd_receiver_history_lookup (history, sink);
+  g_assert_cmpuint (seen->sessions, ==, 1);
+  g_assert_cmpuint (seen->connections, ==, 0);
+  g_assert_cmpuint (seen->connected_usec, ==, 0);
+
+  nd_receiver_history_track_stream (history, sink);
+  set_state (sink, ND_SINK_STATE_WAIT_SOCKET);
+  set_state (sink, ND_SINK_STATE_ERROR);
+  g_autoptr(NdReceiverHistoryEntry) failed = nd_receiver_history_lookup (history, sink);
+  g_assert_cmpuint (failed->connections, ==, 0);
+  g_assert_cmpuint (failed->connected_usec, ==, 0);
+
+  nd_receiver_history_track_stream (history, sink);
+  set_state (sink, ND_SINK_STATE_STREAMING);
+  g_usleep (20000);
+  /* A redundant STREAMING notification must not count a second connection. */
+  set_state (sink, ND_SINK_STATE_STREAMING);
+  g_usleep (20000);
+  set_state (sink, ND_SINK_STATE_DISCONNECTED);
+  g_autoptr(NdReceiverHistoryEntry) connected = nd_receiver_history_lookup (history, sink);
+  g_assert_cmpuint (connected->connections, ==, 1);
+  g_assert_cmpuint (connected->connected_usec, >=, 40000);
+  g_assert_cmpint (connected->last_connected, >, 0);
+  g_usleep (20000);
+  g_assert_true (nd_receiver_history_flush (history, &error));
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistoryEntry) stopped = nd_receiver_history_lookup (history, sink);
+  g_assert_cmpuint (stopped->connected_usec, ==, connected->connected_usec);
+
+  GStatBuf statbuf;
+  g_assert_cmpint (g_stat (path, &statbuf), ==, 0);
+  g_assert_cmpint (statbuf.st_mode & 0777, ==, 0600);
+  g_clear_object (&history);
+  history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  /* New object/UUID, changed friendly name, same service identity. */
+  g_autoptr(NdSink) renamed = history_sink ("Renamed display", "stable-service", ND_SINK_PROTOCOL_CC);
+  nd_receiver_history_seen (history, renamed);
+  g_autoptr(NdReceiverHistoryEntry) reloaded = nd_receiver_history_lookup (history, renamed);
+  g_assert_cmpuint (reloaded->sessions, ==, 2);
+  g_assert_cmpuint (reloaded->connections, ==, 1);
+  g_assert_cmpuint (reloaded->connected_usec, ==, connected->connected_usec);
+  /* A reused friendly name must not inherit another receiver's history. */
+  g_autoptr(NdSink) other = history_sink ("Renamed display", "different-service", ND_SINK_PROTOCOL_CC);
+  g_autoptr(NdReceiverHistoryEntry) unrelated = nd_receiver_history_lookup (history, other);
+  g_assert_cmpuint (unrelated->connections, ==, 0);
+  nd_receiver_history_track_stream (history, renamed);
+  set_state (renamed, ND_SINK_STATE_STREAMING);
+  g_usleep (10000);
+  /* Closing with an active stream must checkpoint its duration too. */
+  g_clear_object (&history);
+  history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistoryEntry) closed = nd_receiver_history_lookup (history, renamed);
+  g_assert_cmpuint (closed->connections, ==, 2);
+  g_assert_cmpuint (closed->connected_usec, >=, connected->connected_usec + 10000);
+  g_clear_object (&history);
+  g_unlink (path);
+  g_rmdir (directory);
+}
+
+static void
+seed_history (GKeyFile *database, const gchar *identity, guint64 seconds, gint64 last_connected)
+{
+  g_autofree gchar *id = g_strconcat ("cast:", identity, NULL);
+  g_autofree gchar *key = g_compute_checksum_for_string (G_CHECKSUM_SHA256, id, -1);
+
+  g_key_file_set_uint64 (database, key, "connected-usec", seconds * G_USEC_PER_SEC);
+  g_key_file_set_uint64 (database, key, "connections", 1);
+  g_key_file_set_int64 (database, key, "last-connected", last_connected);
+}
+
+static void
+test_history_order_and_aliases (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp ("gnd-history-sort-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *path = g_build_filename (directory, "history.ini", NULL);
+  g_autoptr(GKeyFile) database = g_key_file_new ();
+  seed_history (database, "long-use", 33 * 3600, 100);
+  seed_history (database, "brief-recent", 3 * 60, 10000);
+  g_assert_true (g_key_file_save_to_file (database, path, &error));
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistory) history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  g_autoptr(NdProvider) provider = g_object_new (test_provider_get_type (), NULL);
+  g_autoptr(NdSinkListModel) model = nd_sink_list_model_new_with_history (provider, history);
+  g_autoptr(NdSink) long_use = history_sink ("Z older", "long-use", ND_SINK_PROTOCOL_CC);
+  g_autoptr(NdSink) brief = history_sink ("A recent", "brief-recent", ND_SINK_PROTOCOL_CC);
+  g_autoptr(NdSink) unseen = history_sink ("Z unseen", "new-service", ND_SINK_PROTOCOL_CC);
+  g_autoptr(NdSink) measured = new_sink ("Measured zero", 0);
+  add ((TestProvider *) provider, brief);
+  add ((TestProvider *) provider, unseen);
+  add ((TestProvider *) provider, measured);
+  add ((TestProvider *) provider, long_use);
+  assert_item (model, 0, measured);
+  assert_item (model, 1, long_use);
+  assert_item (model, 2, brief);
+  assert_item (model, 3, unseen);
+
+  if (have_display)
+    {
+      g_autoptr(GtkWidget) row = g_object_ref_sink (nd_sink_row_new_with_history (long_use, history));
+      g_assert_nonnull (strstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), "33 h 0 min"));
+      g_assert_nonnull (strstr (gtk_widget_get_tooltip_text (row), "Successful connections: 1"));
+      GtkWidget *view = nd_receiver_history_view_new (history, NULL);
+      GtkWidget *toolbar = adw_window_get_content (ADW_WINDOW (view));
+      GtkWidget *scroll = adw_toolbar_view_get_content (ADW_TOOLBAR_VIEW (toolbar));
+      GtkWidget *content = gtk_scrolled_window_get_child (GTK_SCROLLED_WINDOW (scroll));
+      if (GTK_IS_VIEWPORT (content))
+        content = gtk_viewport_get_child (GTK_VIEWPORT (content));
+      GtkListBox *list = GTK_LIST_BOX (content);
+      GtkListBoxRow *first = gtk_list_box_get_row_at_index (list, 0);
+      g_assert_cmpstr (adw_preferences_row_get_title (ADW_PREFERENCES_ROW (first)), ==, "Z older");
+      /* Removing a receiver from live discovery must not remove its history. */
+      g_assert_nonnull (gtk_list_box_get_row_at_index (list, 2));
+      g_assert_null (gtk_list_box_get_row_at_index (list, 3));
+      const gchar *image_path = g_getenv ("GND_HISTORY_TEST_IMAGE");
+      if (image_path)
+        {
+          gtk_window_present (GTK_WINDOW (view));
+          gint64 deadline = g_get_monotonic_time () + G_USEC_PER_SEC;
+          while (g_get_monotonic_time () < deadline)
+            {
+              while (g_main_context_iteration (NULL, FALSE))
+                ;
+              g_usleep (1000);
+            }
+          g_autoptr(GdkPaintable) paintable = gtk_widget_paintable_new (view);
+          GtkSnapshot *snapshot = gtk_snapshot_new ();
+          gint width = gtk_widget_get_width (view);
+          gint height = gtk_widget_get_height (view);
+          gdk_paintable_snapshot (paintable, GDK_SNAPSHOT (snapshot), width, height);
+          g_autoptr(GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+          g_assert_nonnull (node);
+          GskRenderer *renderer = gtk_native_get_renderer (GTK_NATIVE (view));
+          graphene_rect_t bounds = GRAPHENE_RECT_INIT (0, 0, width, height);
+          g_autoptr(GdkTexture) texture = gsk_renderer_render_texture (renderer, node, &bounds);
+          g_assert_true (gdk_texture_save_to_png (texture, image_path));
+        }
+      gtk_window_destroy (GTK_WINDOW (view));
+    }
+
+  /* A P2P and MICE child sharing a MAC must not double-count history. */
+  g_autoptr(NdSink) p2p = history_sink ("P2P", "AA:BB:CC:DD:EE:FF", ND_SINK_PROTOCOL_WFD_P2P);
+  g_autoptr(NdSink) mice = history_sink ("MICE", "aa:bb:cc:dd:ee:ff", ND_SINK_PROTOCOL_WFD_MICE);
+  g_autoptr(NdMetaSink) meta = nd_meta_sink_new (p2p);
+  nd_meta_sink_add_sink (meta, mice);
+  nd_receiver_history_seen (history, ND_SINK (meta));
+  nd_receiver_history_track_stream (history, p2p);
+  set_state (p2p, ND_SINK_STATE_STREAMING);
+  g_usleep (10000);
+  set_state (p2p, ND_SINK_STATE_DISCONNECTED);
+  g_autoptr(NdReceiverHistoryEntry) p2p_entry = nd_receiver_history_lookup (history, p2p);
+  g_autoptr(NdReceiverHistoryEntry) meta_entry = nd_receiver_history_lookup (history, ND_SINK (meta));
+  g_assert_cmpuint (meta_entry->sessions, ==, 1);
+  g_assert_cmpuint (meta_entry->connections, ==, 1);
+  g_assert_cmpuint (meta_entry->connected_usec, ==, p2p_entry->connected_usec);
+  /* Learn the Cast endpoint only when live discovery groups it with this
+   * receiver. Its history must survive loss of the direct radio discovery. */
+  g_autoptr(NdSink) cast = history_sink ("Cast name", "same-receiver-cast", ND_SINK_PROTOCOL_CC);
+  nd_meta_sink_add_sink (meta, cast);
+  nd_receiver_history_seen (history, ND_SINK (meta));
+  nd_meta_sink_remove_sink (meta, p2p);
+  nd_meta_sink_remove_sink (meta, mice);
+  g_autoptr(NdReceiverHistoryEntry) cast_entry = nd_receiver_history_lookup (history, cast);
+  g_assert_cmpuint (cast_entry->connections, ==, 1);
+  g_assert_cmpuint (cast_entry->connected_usec, ==, p2p_entry->connected_usec);
+  g_assert_true (nd_receiver_history_flush (history, &error));
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistory) reloaded = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistoryEntry) alias_entry = nd_receiver_history_lookup (reloaded, cast);
+  g_assert_cmpuint (alias_entry->connected_usec, ==, p2p_entry->connected_usec);
+  g_autoptr(GPtrArray) entries = nd_receiver_history_dup_entries (reloaded);
+  /* Long-use, brief, unseen, and one merged physical receiver. */
+  g_assert_cmpuint (entries->len, ==, 4);
+  /* A live transition into measured discovery moves a receiver into the radio group. */
+  set_strength (brief, 85);
+  assert_item (model, 0, brief);
+  assert_item (model, 1, measured);
+  assert_item (model, 2, long_use);
+  g_autoptr(NdSink) unused = history_sink ("A unused", "unused-service", ND_SINK_PROTOCOL_CC);
+  add ((TestProvider *) provider, unused);
+  assert_item (model, 3, unused);
+  assert_item (model, 4, unseen);
+  g_autoptr(GtkWidget) live_row = have_display ?
+                                  g_object_ref_sink (nd_sink_row_new_with_history (unseen, history)) : NULL;
+  nd_receiver_history_track_stream (history, unseen);
+  set_state (unseen, ND_SINK_STATE_STREAMING);
+  g_usleep (10000);
+  set_state (unseen, ND_SINK_STATE_DISCONNECTED);
+  assert_item (model, 3, unseen);
+  assert_item (model, 4, unused);
+  if (live_row)
+    {
+      g_assert_nonnull (strstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (live_row)), "streaming total"));
+      g_assert_nonnull (strstr (gtk_widget_get_tooltip_text (live_row), "Successful connections: 1"));
+    }
+  g_clear_object (&model);
+  g_clear_object (&reloaded);
+  g_clear_object (&history);
+  g_unlink (path);
+  g_rmdir (directory);
+}
+
+static void
+test_history_invalid_file (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp ("gnd-history-invalid-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *path = g_build_filename (directory, "history.ini", NULL);
+  const gchar *invalid = "this is not a key file";
+  g_assert_true (g_file_set_contents (path, invalid, -1, &error));
+  g_assert_no_error (error);
+  g_autoptr(NdReceiverHistory) history = nd_receiver_history_new (path, &error);
+  g_assert_null (history);
+  g_assert_nonnull (error);
+  g_autofree gchar *contents = NULL;
+  g_assert_true (g_file_get_contents (path, &contents, NULL, NULL));
+  g_assert_cmpstr (contents, ==, invalid);
+  g_unlink (path);
+  g_rmdir (directory);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -352,5 +624,8 @@ main (int argc, char **argv)
   g_test_add_func ("/signal-sort/meta-transport-strength", test_meta_transport_strength);
   g_test_add_func ("/signal-sort/bound-row-order", test_bound_rows);
   g_test_add_func ("/signal-sort/meta-row-live-update", test_meta_and_row);
+  g_test_add_func ("/receiver-history/persistence-and-duration", test_history_persistence_and_duration);
+  g_test_add_func ("/receiver-history/cumulative-order-and-aliases", test_history_order_and_aliases);
+  g_test_add_func ("/receiver-history/invalid-file-preserved", test_history_invalid_file);
   return g_test_run ();
 }

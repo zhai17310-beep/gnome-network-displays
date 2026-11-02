@@ -8,7 +8,14 @@
     <property name="content">
       <object class="AdwToolbarView">
         <child type="top">
-          <object class="AdwHeaderBar"/>
+          <object class="AdwHeaderBar">
+            <child type="start">
+              <object class="GtkButton" id="history_button">
+                <property name="icon-name">document-open-recent-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Display History</property>
+              </object>
+            </child>
+          </object>
         </child>
         <property name="content">
           <object class="GtkStack" id="step_stack">
@@ -60,7 +67,7 @@
                                                 <property name="spacing">6</property>
                                                 <child>
                                                   <object class="GtkLabel">
-                                                    <property name="label" translatable="yes">Wireless Displays · Strongest Signal First</property>
+                                                    <property name="label" translatable="yes">Wireless Displays</property>
                                                     <property name="xalign">0</property>
                                                     <attributes>
                                                       <attribute name="weight" value="bold"></attribute>
@@ -72,6 +79,14 @@
                                                     <property name="hexpand">True</property>
                                                   </object>
                                                 </child>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel">
+                                                <property name="label" translatable="yes">Measured signals first; other displays by total streaming time.</property>
+                                                <property name="wrap">True</property>
+                                                <property name="xalign">0</property>
+                                                <style><class name="dim-label"/></style>
                                               </object>
                                             </child>
                                             <child>
