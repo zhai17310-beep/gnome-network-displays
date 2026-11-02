@@ -5,6 +5,7 @@ subdir('cc')
 gnome_nd_common_sources = [
   'nd-firewalld.c',
   'nd-sink.c',
+  'nd-signal-strength.c',
   'nd-provider.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
@@ -159,7 +160,7 @@ endif
 
 signal_sort_test = executable('test-signal-sort',
   '../tests/test-signal-sort.c', 'nd-sink.c', 'nd-provider.c',
-  'nd-meta-sink.c', 'app/nd-sink-list-model.c', 'app/nd-sink-row.c', 'app/nd-receiver-history.c', 'app/nd-receiver-history-view.c', enum_sources,
+  'nd-meta-sink.c', 'nd-signal-strength.c', 'app/nd-sink-list-model.c', 'app/nd-sink-row.c', 'app/nd-receiver-history.c', 'app/nd-receiver-history-view.c', enum_sources,
   include_directories: include_directories('.', 'app'),
   dependencies: gnome_nd_common_deps,
 )
