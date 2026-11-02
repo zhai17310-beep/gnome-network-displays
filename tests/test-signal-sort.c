@@ -10,6 +10,7 @@
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
 #include "nd-signal-strength.h"
+#include "nd-sink-filter.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdProvider, g_object_unref)
 
@@ -451,6 +452,35 @@ test_strength_live_expiry (void)
   g_assert_null (g_main_context_find_source_by_id (NULL, source));
 }
 
+static void
+test_search_discovery_model (void)
+{
+  g_autoptr(NdProvider) provider = g_object_new (test_provider_get_type (), NULL);
+  g_autoptr(NdSink) a = new_sink ("B520", 50);
+  g_autoptr(NdSink) b = new_sink ("C316", 80);
+  add ((TestProvider *) provider, a);
+  g_autoptr(NdSinkListModel) source = nd_sink_list_model_new (provider);
+  g_autoptr(NdSinkFilter) filter = nd_sink_filter_new (G_LIST_MODEL (source));
+  g_autoptr(GtkFilterListModel) model = gtk_filter_list_model_new (g_object_ref (G_LIST_MODEL (source)), g_object_ref (GTK_FILTER (filter)));
+  g_assert_true (nd_sink_filter_set_pattern (filter, "B", NULL));
+  add ((TestProvider *) provider, b);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (model)), ==, 1);
+  ((TestSink *) b)->name = "B430";
+  g_object_notify (G_OBJECT (b), "display-name");
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (model)), ==, 2);
+  g_autoptr(NdSink) first = g_list_model_get_item (G_LIST_MODEL (model), 0);
+  g_assert_true (first == b);
+  set_strength (b, 20);
+  g_clear_object (&first);
+  first = g_list_model_get_item (G_LIST_MODEL (model), 0);
+  g_assert_true (first == a);
+  g_clear_object (&model);
+  g_clear_object (&filter);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (source)), ==, 2);
+  assert_item (source, 0, a);
+  assert_item (source, 1, b);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -467,5 +497,6 @@ main (int argc, char **argv)
   g_test_add_func ("/signal-sort/meta-row-live-update", test_meta_and_row);
   g_test_add_func ("/signal-sort/freshness-boundaries", test_strength_freshness_boundaries);
   g_test_add_func ("/signal-sort/live-expiry-and-recovery", test_strength_live_expiry);
+  g_test_add_func ("/signal-sort/search-discovery-model", test_search_discovery_model);
   return g_test_run ();
 }

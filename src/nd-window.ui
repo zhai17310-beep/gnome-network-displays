@@ -75,6 +75,21 @@
                                               </object>
                                             </child>
                                             <child>
+                                              <object class="GtkSearchEntry" id="sink_search">
+                                                <property name="placeholder-text" translatable="yes">Search display names (regex)</property>
+                                                <property name="tooltip-text" translatable="yes">Case-insensitive regular expression matching the beginning of the display name.</property>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="search_error">
+                                                <property name="visible">False</property>
+                                                <property name="label" translatable="yes">Invalid regular expression. Showing the previous results.</property>
+                                                <property name="wrap">True</property>
+                                                <property name="xalign">0</property>
+                                                <style><class name="error"/></style>
+                                              </object>
+                                            </child>
+                                            <child>
                                               <object class="GtkFrame">
                                                 <child>
                                                   <object class="GtkListBox" id="find_sink_list"/>

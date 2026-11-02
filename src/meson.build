@@ -116,6 +116,7 @@ gnome_nd_app_sources = [
   'app/main.c',
   'app/nd-codec-install.c',
   'app/nd-sink-list-model.c',
+  'app/nd-sink-filter.c',
   'app/nd-sink-row.c',
   'app/nd-window.c',
 ]
@@ -158,13 +159,20 @@ endif
 
 signal_sort_test = executable('test-signal-sort',
   '../tests/test-signal-sort.c', 'nd-sink.c', 'nd-provider.c',
-  'nd-meta-sink.c', 'nd-signal-strength.c', 'app/nd-sink-list-model.c', 'app/nd-sink-row.c', enum_sources,
+  'nd-meta-sink.c', 'nd-signal-strength.c', 'app/nd-sink-list-model.c', 'app/nd-sink-row.c', 'app/nd-sink-filter.c', enum_sources,
+  include_directories: include_directories('.', 'app'),
+  dependencies: gnome_nd_common_deps,
+)
+sink_filter_test = executable('test-sink-filter',
+  '../tests/test-sink-filter.c', 'nd-sink.c', 'app/nd-sink-filter.c', enum_sources,
   include_directories: include_directories('.', 'app'),
   dependencies: gnome_nd_common_deps,
 )
 xvfb_run = find_program('xvfb-run', required: false)
 if xvfb_run.found()
   test('signal-sort', xvfb_run, args: ['-a', signal_sort_test.full_path()])
+  test('sink-filter', xvfb_run, args: ['-a', sink_filter_test.full_path()])
 else
   test('signal-sort', signal_sort_test)
+  test('sink-filter', sink_filter_test)
 endif
