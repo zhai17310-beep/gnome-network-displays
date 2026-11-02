@@ -19,6 +19,7 @@ typedef struct
   GObject parent_instance;
   const char *name;
   gint strength;
+  gint priority;
 } TestSink;
 typedef struct
 {
@@ -43,7 +44,7 @@ get_property (GObject *obj, guint id, GValue *value, GParamSpec *spec)
   else if (g_str_equal (spec->name, "signal-strength"))
     g_value_set_int (value, self->strength);
   else if (g_str_equal (spec->name, "priority"))
-    g_value_set_int (value, 100);
+    g_value_set_int (value, self->priority);
   else if (g_str_equal (spec->name, "matches"))
     {
       GPtrArray *matches = g_ptr_array_new_with_free_func (g_free);
@@ -68,6 +69,7 @@ static void
 test_sink_init (TestSink *self)
 {
   self->strength = -1;
+  self->priority = 100;
 }
 
 static NdSink *
@@ -235,6 +237,49 @@ test_item_ownership (void)
 }
 
 static void
+count_notification (GObject *object, GParamSpec *pspec, guint *count)
+{
+  (*count)++;
+}
+
+static void
+test_meta_transport_strength (void)
+{
+  g_autoptr(NdSink) network = new_sink ("Network transport", -1);
+  g_autoptr(NdSink) radio = new_sink ("Radio transport", 50);
+  g_autoptr(NdSink) other_radio = new_sink ("Second radio", 40);
+  gint quality;
+  guint notifications = 0;
+
+  ((TestSink *) network)->priority = 200;
+  ((TestSink *) other_radio)->priority = 300;
+  g_autoptr(NdMetaSink) meta = nd_meta_sink_new (network);
+  nd_meta_sink_add_sink (meta, radio);
+  g_assert_true (nd_meta_sink_get_sink (meta) == network);
+  g_object_get (meta, "signal-strength", &quality, NULL);
+  g_assert_cmpint (quality, ==, 50);
+  g_signal_connect (meta, "notify::signal-strength", G_CALLBACK (count_notification), &notifications);
+  set_strength (radio, 85);
+  g_assert_cmpuint (notifications, ==, 1);
+  g_object_get (meta, "signal-strength", &quality, NULL);
+  g_assert_cmpint (quality, ==, 85);
+  nd_meta_sink_add_sink (meta, other_radio);
+  g_assert_true (nd_meta_sink_get_sink (meta) == other_radio);
+  set_strength (radio, 90); /* A transport switch must retain other radio subscriptions. */
+  g_object_get (meta, "signal-strength", &quality, NULL);
+  g_assert_cmpint (quality, ==, 90);
+  g_assert_false (nd_meta_sink_remove_sink (meta, radio));
+  g_object_get (meta, "signal-strength", &quality, NULL);
+  g_assert_cmpint (quality, ==, 40);
+  guint previous_notifications = notifications;
+  set_strength (radio, 100);
+  g_assert_cmpuint (notifications, ==, previous_notifications);
+  g_assert_false (nd_meta_sink_remove_sink (meta, other_radio));
+  g_object_get (meta, "signal-strength", &quality, NULL);
+  g_assert_cmpint (quality, ==, -1);
+}
+
+static void
 test_bound_rows (void)
 {
   if (!have_display)
@@ -304,6 +349,7 @@ main (int argc, char **argv)
     adw_init ();
   g_test_add_func ("/signal-sort/discovery-updates-removal-ownership", test_order_updates);
   g_test_add_func ("/signal-sort/item-ownership", test_item_ownership);
+  g_test_add_func ("/signal-sort/meta-transport-strength", test_meta_transport_strength);
   g_test_add_func ("/signal-sort/bound-row-order", test_bound_rows);
   g_test_add_func ("/signal-sort/meta-row-live-update", test_meta_and_row);
   return g_test_run ();
