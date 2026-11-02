@@ -38,10 +38,12 @@ endif
 
 enum_headers = files('nd-sink.h')
 
-gnome_nd_common_sources += gnome.mkenums_simple(
+enum_sources = gnome.mkenums_simple(
   'nd-enum-types',
   sources: enum_headers,
 )
+
+gnome_nd_common_sources += enum_sources
 
 gnome_nd_common_deps = [
   dependency('gio-2.0', version: '>= 2.50'),
@@ -153,3 +155,15 @@ if build_app
   )
 endif
 
+signal_sort_test = executable('test-signal-sort',
+  '../tests/test-signal-sort.c', 'nd-sink.c', 'nd-provider.c',
+  'nd-meta-sink.c', 'app/nd-sink-list-model.c', 'app/nd-sink-row.c', enum_sources,
+  include_directories: include_directories('.', 'app'),
+  dependencies: gnome_nd_common_deps,
+)
+xvfb_run = find_program('xvfb-run', required: false)
+if xvfb_run.found()
+  test('signal-sort', xvfb_run, args: ['-a', signal_sort_test.full_path()])
+else
+  test('signal-sort', signal_sort_test)
+endif

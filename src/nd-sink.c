@@ -72,6 +72,19 @@ nd_sink_default_init (NdSinkIface *iface)
                                                          0,
                                                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
+  /**
+   * NdSink:signal-strength:
+   *
+   * Normalized wireless signal quality, from 0 to 100. A value of -1 means
+   * that the transport does not provide a receiver signal measurement.
+   */
+  g_object_interface_install_property (iface,
+                                       g_param_spec_int ("signal-strength",
+                                                         "Signal Strength",
+                                                         "Normalized wireless signal quality, or -1 if unavailable",
+                                                         -1, 100, -1,
+                                                         G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
   g_object_interface_install_property (iface,
                                        g_param_spec_enum ("state",
                                                           "Sink State",

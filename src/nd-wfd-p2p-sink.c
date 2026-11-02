@@ -57,6 +57,7 @@ enum {
   PROP_DISPLAY_NAME,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -87,10 +88,10 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 peer_notify_cb (NdWFDP2PSink *self, GParamSpec *pspec, NMWifiP2PPeer *peer)
 {
-  /* TODO: Assumes the display name may have changed.
-   *       This is obviously overly aggressive, on the other hand
-   *       not really an issue. */
-  g_object_notify (G_OBJECT (self), "display-name");
+  if (g_str_equal (pspec->name, NM_WIFI_P2P_PEER_STRENGTH))
+    g_object_notify (G_OBJECT (self), "signal-strength");
+  else if (g_str_equal (pspec->name, NM_WIFI_P2P_PEER_NAME))
+    g_object_notify (G_OBJECT (self), "display-name");
 }
 
 static void
@@ -164,6 +165,10 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
 
     case PROP_PRIORITY:
       g_value_set_int (value, 100);
+      break;
+
+    case PROP_SIGNAL_STRENGTH:
+      g_value_set_int (value, sink->nm_peer ? nm_wifi_p2p_peer_get_strength (sink->nm_peer) : -1);
       break;
 
     case PROP_STATE:
@@ -289,6 +294,7 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
   g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");

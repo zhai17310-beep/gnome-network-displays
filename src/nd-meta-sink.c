@@ -37,6 +37,7 @@ enum {
   PROP_DISPLAY_NAME,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -114,6 +115,7 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
   /* Notify the pass-through properties */
   g_object_notify (G_OBJECT (meta_sink), "display-name");
   g_object_notify (G_OBJECT (meta_sink), "priority");
+  g_object_notify (G_OBJECT (meta_sink), "signal-strength");
   g_object_notify (G_OBJECT (meta_sink), "state");
   g_object_notify (G_OBJECT (meta_sink), "protocol");
   g_object_notify (G_OBJECT (meta_sink), "missing-video-codec");
@@ -177,6 +179,13 @@ nd_meta_sink_get_property (GObject    *object,
         g_object_get_property (G_OBJECT (meta_sink->current_sink), pspec->name, value);
       else
         g_value_set_int (value, 0);
+      break;
+
+    case PROP_SIGNAL_STRENGTH:
+      if (meta_sink->current_sink)
+        g_object_get_property (G_OBJECT (meta_sink->current_sink), pspec->name, value);
+      else
+        g_value_set_int (value, -1);
       break;
 
     case PROP_STATE:
@@ -276,6 +285,7 @@ nd_meta_sink_class_init (NdMetaSinkClass *klass)
   g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");

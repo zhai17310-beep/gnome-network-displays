@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2025-12-14 23:06+0000\n"
+"POT-Creation-Date: 2026-11-02 11:55-0400\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -17,7 +17,7 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: data/org.gnome.NetworkDisplays.desktop.in:2
+#: data/org.gnome.NetworkDisplays.desktop.in:3
 #: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
 msgid "GNOME Network Displays"
 msgstr ""
@@ -115,19 +115,28 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:238
+#: src/app/nd-sink-row.c:48
+#, c-format
+msgid "Signal strength: %d%%"
+msgstr ""
+
+#: src/app/nd-sink-row.c:50
+msgid "Signal strength unavailable"
+msgstr ""
+
+#: src/app/nd-window.c:239
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:245
+#: src/app/nd-window.c:246
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:252
+#: src/app/nd-window.c:253
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:259
+#: src/app/nd-window.c:260
 msgid "Starting to stream"
 msgstr ""
 
@@ -147,7 +156,7 @@ msgid ""
 msgstr ""
 
 #: src/nd-window.ui:63
-msgid "Available Video Sinks"
+msgid "Wireless Displays · Strongest Signal First"
 msgstr ""
 
 #: src/nd-window.ui:137
