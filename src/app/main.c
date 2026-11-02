@@ -33,6 +33,14 @@ on_activate (AdwApplication *app)
    */
   g_assert (GTK_IS_APPLICATION (app));
 
+  /* Keep one main window and therefore one writer for receiver history. */
+  for (GList *item = gtk_application_get_windows (GTK_APPLICATION (app)); item; item = item->next)
+    if (ND_IS_WINDOW (item->data))
+      {
+        gtk_window_present (GTK_WINDOW (item->data));
+        return;
+      }
+
   window = g_object_new (ND_TYPE_WINDOW,
                          "application", app,
                          NULL);

@@ -186,17 +186,22 @@ merge_keys (NdReceiverHistory *self, GHashTable *keys)
   while (g_hash_table_iter_next (&iter, &key, NULL))
     {
       g_autoptr(NdReceiverHistoryEntry) entry = read_entry (self, key);
-      seen_this_session |= g_hash_table_contains (self->seen, key);
+      gboolean seen = g_hash_table_contains (self->seen, key);
+      seen_this_session |= seen;
       if (!entry)
         continue;
       if (!total.first_seen || (entry->first_seen && entry->first_seen < total.first_seen))
         total.first_seen = entry->first_seen;
       total.last_seen = MAX (total.last_seen, entry->last_seen);
       total.last_connected = MAX (total.last_connected, entry->last_connected);
-      total.sessions = MAX (total.sessions, entry->sessions);
+      /* Previous session overlap is unknown. Keep its maximum, then count
+       * this session once, even if a fresh endpoint was seen before joining
+       * an endpoint whose history comes from an earlier application run. */
+      total.sessions = MAX (total.sessions, entry->sessions - (seen && entry->sessions > 0));
       total.connections += entry->connections;
       total.connected_usec += entry->connected_usec;
     }
+  total.sessions += seen_this_session;
 
   /* Flatten old aliases before replacing their records. */
   g_auto(GStrv) groups = g_key_file_get_groups (self->database, NULL);

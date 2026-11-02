@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-02 13:36-0400\n"
+"POT-Creation-Date: 2026-11-02 13:54-0400\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,7 +18,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 
 #: data/org.gnome.NetworkDisplays.desktop.in:2
-#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
+#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:76
 msgid "GNOME Network Displays"
 msgstr ""
 
@@ -137,25 +137,25 @@ msgstr ""
 msgid "First seen this session"
 msgstr ""
 
-#: src/app/nd-receiver-history.c:471
+#: src/app/nd-receiver-history.c:476
 #, c-format
 msgid "%llu h %llu min"
 msgstr ""
 
-#: src/app/nd-receiver-history.c:473
+#: src/app/nd-receiver-history.c:478
 #, c-format
 msgid "%llu min %llu sec"
 msgstr ""
 
-#: src/app/nd-receiver-history.c:481
+#: src/app/nd-receiver-history.c:486
 msgid "Unknown"
 msgstr ""
 
-#: src/app/nd-receiver-history.c:489
+#: src/app/nd-receiver-history.c:494
 msgid "Never"
 msgstr ""
 
-#: src/app/nd-receiver-history.c:492
+#: src/app/nd-receiver-history.c:497
 #, c-format
 msgid ""
 "First seen: %s\n"

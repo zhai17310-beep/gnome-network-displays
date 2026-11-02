@@ -591,6 +591,57 @@ test_history_order_and_aliases (void)
 }
 
 static void
+test_history_late_alias_session (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp ("gnd-history-late-alias-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *path = g_build_filename (directory, "history.ini", NULL);
+  g_autoptr(NdSink) cast = history_sink ("Known display", "known-cast", ND_SINK_PROTOCOL_CC);
+  g_autoptr(NdSink) mice = history_sink ("New transport", "AA:BB:CC:DD:EE:FF", ND_SINK_PROTOCOL_WFD_MICE);
+  g_autoptr(NdReceiverHistory) history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  nd_receiver_history_seen (history, cast);
+  g_clear_object (&history);
+
+  history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  /* The fresh transport arrives before discovery can associate it with the
+   * endpoint saved by the previous application run. */
+  nd_receiver_history_seen (history, mice);
+  g_autoptr(NdMetaSink) meta = nd_meta_sink_new (mice);
+  nd_meta_sink_add_sink (meta, cast);
+  nd_receiver_history_seen (history, ND_SINK (meta));
+  nd_receiver_history_seen (history, ND_SINK (meta));
+  g_autoptr(NdReceiverHistoryEntry) merged = nd_receiver_history_lookup (history, cast);
+  g_assert_cmpuint (merged->sessions, ==, 2);
+  if (have_display)
+    {
+      g_autoptr(GtkWidget) row = g_object_ref_sink (nd_sink_row_new_with_history (ND_SINK (meta), history));
+      g_assert_nonnull (strstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), "Seen before"));
+    }
+
+  /* Adding another independently seen endpoint in this run must not count
+   * this session again. */
+  g_autoptr(NdSink) p2p = history_sink ("Another transport", "11:22:33:44:55:66", ND_SINK_PROTOCOL_WFD_P2P);
+  nd_receiver_history_seen (history, p2p);
+  nd_meta_sink_add_sink (meta, p2p);
+  nd_receiver_history_seen (history, ND_SINK (meta));
+  g_autoptr(NdReceiverHistoryEntry) extended = nd_receiver_history_lookup (history, mice);
+  g_assert_cmpuint (extended->sessions, ==, 2);
+  g_clear_object (&history);
+
+  history = nd_receiver_history_new (path, &error);
+  g_assert_no_error (error);
+  nd_receiver_history_seen (history, p2p);
+  g_autoptr(NdReceiverHistoryEntry) reloaded = nd_receiver_history_lookup (history, cast);
+  g_assert_cmpuint (reloaded->sessions, ==, 3);
+  g_clear_object (&history);
+  g_unlink (path);
+  g_rmdir (directory);
+}
+
+static void
 test_history_invalid_file (void)
 {
   g_autoptr(GError) error = NULL;
@@ -626,6 +677,7 @@ main (int argc, char **argv)
   g_test_add_func ("/signal-sort/meta-row-live-update", test_meta_and_row);
   g_test_add_func ("/receiver-history/persistence-and-duration", test_history_persistence_and_duration);
   g_test_add_func ("/receiver-history/cumulative-order-and-aliases", test_history_order_and_aliases);
+  g_test_add_func ("/receiver-history/late-alias-session", test_history_late_alias_session);
   g_test_add_func ("/receiver-history/invalid-file-preserved", test_history_invalid_file);
   return g_test_run ();
 }
