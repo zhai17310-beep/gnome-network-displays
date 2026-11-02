@@ -9,6 +9,7 @@
 #include "nd-meta-sink.h"
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
+#include "nd-signal-strength.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdProvider, g_object_unref)
 
@@ -20,6 +21,9 @@ typedef struct
   const char *name;
   gint strength;
   gint priority;
+  NdSinkState state;
+  gboolean use_freshness;
+  NdSignalStrength fresh_strength;
 } TestSink;
 typedef struct
 {
@@ -42,7 +46,9 @@ get_property (GObject *obj, guint id, GValue *value, GParamSpec *spec)
   if (g_str_equal (spec->name, "display-name"))
     g_value_set_string (value, self->name);
   else if (g_str_equal (spec->name, "signal-strength"))
-    g_value_set_int (value, self->strength);
+    g_value_set_int (value, self->use_freshness ? nd_signal_strength_get (&self->fresh_strength) : self->strength);
+  else if (g_str_equal (spec->name, "state"))
+    g_value_set_enum (value, self->state);
   else if (g_str_equal (spec->name, "priority"))
     g_value_set_int (value, self->priority);
   else if (g_str_equal (spec->name, "matches"))
@@ -54,6 +60,13 @@ get_property (GObject *obj, guint id, GValue *value, GParamSpec *spec)
 }
 
 static void
+test_sink_finalize (GObject *object)
+{
+  nd_signal_strength_clear (&((TestSink *) object)->fresh_strength);
+  G_OBJECT_CLASS (test_sink_parent_class)->finalize (object);
+}
+
+static void
 test_sink_class_init (TestSinkClass *klass)
 {
   GObjectClass *obj = G_OBJECT_CLASS (klass);
@@ -61,6 +74,7 @@ test_sink_class_init (TestSinkClass *klass)
                           "missing-video-codec", "missing-audio-codec", "missing-firewall-zone" };
 
   obj->get_property = get_property;
+  obj->finalize = test_sink_finalize;
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
     g_object_class_override_property (obj, i + 1, names[i]);
 }
@@ -338,6 +352,105 @@ test_meta_and_row (void)
   g_assert_cmpstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), ==, "Signal strength unavailable");
 }
 
+static void
+test_strength_freshness_boundaries (void)
+{
+  g_assert_cmpint (nd_signal_strength_at (75, -1, 100), ==, -1);
+  g_assert_cmpint (nd_signal_strength_at (75, 101, 100), ==, -1);
+  g_assert_cmpint (nd_signal_strength_at (75, 100, -1), ==, -1);
+  g_assert_cmpint (nd_signal_strength_at (75, 100, 100), ==, 75);
+  g_assert_cmpint (nd_signal_strength_at (75, 100, 160), ==, 75);
+  g_assert_cmpint (nd_signal_strength_at (75, 100, 161), ==, -1);
+  g_assert_cmpint (nd_signal_strength_at (0, 100, 160), ==, 0);
+  g_assert_cmpint (nd_signal_strength_at (0, 100, 161), ==, -1);
+  /* A sleep interval ages a reading, even if CLOCK_MONOTONIC barely moves. */
+  g_assert_cmpint (nd_signal_strength_at (75, 100, 3700), ==, -1);
+}
+
+static void
+count_strength_notify (GObject *object, GParamSpec *pspec, gpointer data)
+{
+  (*(guint *) data)++;
+}
+
+static void
+test_strength_live_expiry (void)
+{
+  g_autoptr(NdProvider) provider = g_object_new (test_provider_get_type (), NULL);
+  g_autoptr(NdSinkListModel) model = nd_sink_list_model_new (provider);
+  g_autoptr(NdSink) measured = new_sink ("Measured", 50);
+  g_autoptr(NdSink) idle = new_sink ("Idle", -1);
+  g_autoptr(NdSink) casting = new_sink ("Casting", -1);
+  TestSink *idle_sink = (TestSink *) idle;
+  TestSink *casting_sink = (TestSink *) casting;
+  gint64 now = nd_signal_strength_boottime ();
+  guint idle_notifies = 0, casting_notifies = 0;
+  gint strength;
+
+  g_assert_cmpint (now, >=, 0);
+  idle_sink->use_freshness = casting_sink->use_freshness = TRUE;
+  casting_sink->state = ND_SINK_STATE_STREAMING;
+  nd_signal_strength_init (&idle_sink->fresh_strength, G_OBJECT (idle));
+  nd_signal_strength_init (&casting_sink->fresh_strength, G_OBJECT (casting));
+  nd_signal_strength_update (&idle_sink->fresh_strength, 80, now);
+  nd_signal_strength_update (&casting_sink->fresh_strength, 90, now);
+  g_signal_connect (idle, "notify::signal-strength", G_CALLBACK (count_strength_notify), &idle_notifies);
+  g_signal_connect (casting, "notify::signal-strength", G_CALLBACK (count_strength_notify), &casting_notifies);
+
+  /* The LAN transport remains preferred while the radio supplies strength. */
+  g_autoptr(NdSink) lan = new_sink ("LAN", -1);
+  ((TestSink *) lan)->priority = 200;
+  g_autoptr(NdMetaSink) meta = nd_meta_sink_new (idle);
+  nd_meta_sink_add_sink (meta, lan);
+  g_autoptr(GtkWidget) row = have_display ? g_object_ref_sink (nd_sink_row_new (ND_SINK (meta))) : NULL;
+  add ((TestProvider *) provider, measured);
+  add ((TestProvider *) provider, ND_SINK (meta));
+  add ((TestProvider *) provider, casting);
+  assert_item (model, 0, casting);
+  assert_item (model, 1, ND_SINK (meta));
+
+  /* Inject an aged sample without a property update (as after suspend). The
+   * owned timers must still notify, refresh the row and reorder the model. */
+  idle_sink->fresh_strength.last_seen = now - 61;
+  casting_sink->fresh_strength.last_seen = now - 61;
+  gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
+  while ((!idle_notifies || !casting_notifies) && g_get_monotonic_time () < deadline)
+    {
+      while (g_main_context_iteration (NULL, FALSE))
+        ;
+      g_usleep (1000);
+    }
+  g_assert_cmpuint (idle_notifies, ==, 1);
+  g_assert_cmpuint (casting_notifies, ==, 1);
+  g_object_get (meta, "signal-strength", &strength, NULL);
+  g_assert_cmpint (strength, ==, -1);
+  g_object_get (casting, "signal-strength", &strength, NULL);
+  g_assert_cmpint (strength, ==, -1);
+  assert_item (model, 0, measured);
+  if (row)
+    g_assert_cmpstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), ==, "Signal strength unavailable");
+
+  /* LastSeen recovery at unchanged strength must restore the measured tier. */
+  nd_signal_strength_update (&idle_sink->fresh_strength, 80, nd_signal_strength_boottime ());
+  g_assert_cmpuint (idle_notifies, ==, 2);
+  assert_item (model, 0, ND_SINK (meta));
+  if (row)
+    g_assert_cmpstr (adw_action_row_get_subtitle (ADW_ACTION_ROW (row)), ==, "Signal strength: 80%");
+
+  nd_signal_strength_update (&casting_sink->fresh_strength, 0, nd_signal_strength_boottime ());
+  g_object_get (casting, "signal-strength", &strength, NULL);
+  g_assert_cmpint (strength, ==, 0);
+  assert_item (model, 1, measured);
+  assert_item (model, 2, casting);
+
+  g_autoptr(NdSink) disposable = new_sink ("Disposable", -1);
+  TestSink *disposable_sink = (TestSink *) disposable;
+  nd_signal_strength_init (&disposable_sink->fresh_strength, G_OBJECT (disposable));
+  guint source = disposable_sink->fresh_strength.timer;
+  g_clear_object (&disposable);
+  g_assert_null (g_main_context_find_source_by_id (NULL, source));
+}
+
 int
 main (int argc, char **argv)
 {
@@ -352,5 +465,7 @@ main (int argc, char **argv)
   g_test_add_func ("/signal-sort/meta-transport-strength", test_meta_transport_strength);
   g_test_add_func ("/signal-sort/bound-row-order", test_bound_rows);
   g_test_add_func ("/signal-sort/meta-row-live-update", test_meta_and_row);
+  g_test_add_func ("/signal-sort/freshness-boundaries", test_strength_freshness_boundaries);
+  g_test_add_func ("/signal-sort/live-expiry-and-recovery", test_strength_live_expiry);
   return g_test_run ();
 }
