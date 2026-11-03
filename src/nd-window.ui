@@ -60,7 +60,7 @@
                                                 <property name="spacing">6</property>
                                                 <child>
                                                   <object class="GtkLabel">
-                                                    <property name="label" translatable="yes">Available Video Sinks</property>
+                                                    <property name="label" translatable="yes">Wireless Displays · Strongest Signal First</property>
                                                     <property name="xalign">0</property>
                                                     <attributes>
                                                       <attribute name="weight" value="bold"></attribute>

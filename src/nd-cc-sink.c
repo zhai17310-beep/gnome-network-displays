@@ -59,6 +59,7 @@ enum {
   PROP_UUID,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -136,6 +137,10 @@ nd_cc_sink_get_property (GObject    * object,
 
     case PROP_PRIORITY:
       g_value_set_int (value, 50);
+      break;
+
+    case PROP_SIGNAL_STRENGTH:
+      g_value_set_int (value, -1);
       break;
 
     case PROP_STATE:
@@ -312,6 +317,7 @@ nd_cc_sink_class_init (NdCCSinkClass *klass)
   g_object_class_override_property (object_class, PROP_UUID, "uuid");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");

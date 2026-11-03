@@ -49,6 +49,7 @@ enum {
   PROP_DISPLAY_NAME,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -104,6 +105,10 @@ nd_dummy_wfd_sink_get_property (GObject    *object,
       g_value_set_int (value, 0);
       break;
 
+    case PROP_SIGNAL_STRENGTH:
+      g_value_set_int (value, -1);
+      break;
+
     case PROP_STATE:
       g_value_set_enum (value, sink->state);
       break;
@@ -155,6 +160,7 @@ nd_dummy_wfd_sink_class_init (NdDummyWFDSinkClass *klass)
   g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
