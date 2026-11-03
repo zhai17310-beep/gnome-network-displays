@@ -22,10 +22,11 @@
 
 struct _NdSinkListModel
 {
-  GObject     parent_instance;
+  GObject            parent_instance;
 
-  NdProvider *provider;
-  GList      *list;
+  NdProvider        *provider;
+  GList             *list;
+  NdReceiverHistory *history;
 };
 
 enum {
@@ -54,8 +55,9 @@ nd_sink_list_model_get_item (GListModel *list,
                              guint       position)
 {
   NdSinkListModel *self = ND_SINK_LIST_MODEL (list);
+  NdSink *sink = g_list_nth_data (self->list, position);
 
-  return g_list_nth_data (self->list, position);
+  return sink ? g_object_ref (sink) : NULL;
 }
 
 static void
@@ -69,12 +71,74 @@ nd_sink_list_model_model_init (GListModelInterface *iface)
 G_DEFINE_TYPE_WITH_CODE (NdSinkListModel, nd_sink_list_model, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (G_TYPE_LIST_MODEL, nd_sink_list_model_model_init))
 
+/* Unknown signal (-1) sorts below measured quality (0..100). */
+static gint
+compare_sinks (gconstpointer a, gconstpointer b, gpointer data)
+{
+  NdSinkListModel *self = data;
+  gint strength_a, strength_b;
+  g_autofree gchar *name_a = NULL;
+  g_autofree gchar *name_b = NULL;
+
+  g_object_get ((gpointer) a, "signal-strength", &strength_a,
+                "display-name", &name_a, NULL);
+  g_object_get ((gpointer) b, "signal-strength", &strength_b,
+                "display-name", &name_b, NULL);
+  if (strength_a != strength_b)
+    return strength_b - strength_a;
+
+  /* Measured signals keep their original order. Among unmeasured receivers,
+   * accumulated streaming time takes precedence over name or recency. */
+  if (strength_a < 0 && self->history)
+    {
+      g_autoptr(NdReceiverHistoryEntry) history_a = nd_receiver_history_lookup (self->history, (NdSink *) a);
+      g_autoptr(NdReceiverHistoryEntry) history_b = nd_receiver_history_lookup (self->history, (NdSink *) b);
+      if (history_a->connected_usec != history_b->connected_usec)
+        return history_a->connected_usec > history_b->connected_usec ? -1 : 1;
+    }
+
+  return g_utf8_collate (name_a ? name_a : "", name_b ? name_b : "");
+}
+
+static void
+sink_changed_cb (NdSinkListModel *self, GParamSpec *pspec, NdSink *sink)
+{
+  GList *link = g_list_find (self->list, sink);
+  gint old_pos;
+  gint new_pos;
+
+  if (!link)
+    return;
+
+  if (self->history && pspec &&
+      (g_str_equal (pspec->name, "matches") || g_str_equal (pspec->name, "display-name")))
+    nd_receiver_history_seen (self->history, sink);
+
+  /* Keep equal entries stable and avoid rebuilding rows when order is unchanged. */
+  if ((!link->prev || compare_sinks (link->prev->data, sink, self) <= 0) &&
+      (!link->next || compare_sinks (sink, link->next->data, self) <= 0))
+    return;
+
+  old_pos = g_list_position (self->list, link);
+  self->list = g_list_remove (self->list, sink);
+  self->list = g_list_insert_sorted_with_data (self->list, sink, compare_sinks, self);
+  new_pos = g_list_index (self->list, sink);
+
+  if (old_pos != new_pos)
+    {
+      guint first = MIN (old_pos, new_pos);
+      guint count = ABS (old_pos - new_pos) + 1;
+
+      g_list_model_items_changed (G_LIST_MODEL (self), first, count, count);
+    }
+}
+
 static void
 sink_added_cb (NdSinkListModel *sink_list_model,
                NdSink          *sink,
                NdProvider      *provider)
 {
-  guint n_items;
+  guint position;
 
   if (!sink)
     {
@@ -84,10 +148,25 @@ sink_added_cb (NdSinkListModel *sink_list_model,
 
   g_debug ("NdSinkList: Adding a sink");
 
-  n_items = g_list_length (sink_list_model->list);
-  sink_list_model->list = g_list_append (sink_list_model->list, sink);
+  if (g_list_find (sink_list_model->list, sink))
+    return;
 
-  g_list_model_items_changed (G_LIST_MODEL (sink_list_model), n_items, 0, 1);
+  if (sink_list_model->history)
+    nd_receiver_history_seen (sink_list_model->history, sink);
+
+  sink_list_model->list = g_list_insert_sorted_with_data (sink_list_model->list,
+                                                          g_object_ref (sink),
+                                                          compare_sinks, sink_list_model);
+  position = g_list_index (sink_list_model->list, sink);
+  g_signal_connect_object (sink, "notify::display-name", (GCallback) sink_changed_cb,
+                           sink_list_model, G_CONNECT_SWAPPED);
+
+  g_signal_connect_object (sink, "notify::signal-strength", (GCallback) sink_changed_cb,
+                           sink_list_model, G_CONNECT_SWAPPED);
+  g_signal_connect_object (sink, "notify::matches", (GCallback) sink_changed_cb,
+                           sink_list_model, G_CONNECT_SWAPPED);
+
+  g_list_model_items_changed (G_LIST_MODEL (sink_list_model), position, 0, 1);
 }
 
 static void
@@ -95,7 +174,7 @@ sink_removed_cb (NdSinkListModel *sink_list_model,
                  NdSink          *sink,
                  NdProvider      *provider)
 {
-  guint pos;
+  gint pos;
 
   if (!sink)
     {
@@ -108,8 +187,10 @@ sink_removed_cb (NdSinkListModel *sink_list_model,
   pos = g_list_index (sink_list_model->list, sink);
   g_return_if_fail (pos >= 0);
   sink_list_model->list = g_list_remove (sink_list_model->list, sink);
+  g_signal_handlers_disconnect_by_data (sink, sink_list_model);
 
   g_list_model_items_changed (G_LIST_MODEL (sink_list_model), pos, 1, 0);
+  g_object_unref (sink);
 }
 
 static void
@@ -157,7 +238,19 @@ nd_sink_list_model_finalize (GObject *object)
 {
   NdSinkListModel *sink_list = ND_SINK_LIST_MODEL (object);
 
-  nd_sink_list_model_set_provider (sink_list, NULL);
+  if (sink_list->history)
+    g_signal_handlers_disconnect_by_data (sink_list->history, sink_list);
+  g_clear_object (&sink_list->history);
+
+  /* Finalization must not emit items-changed on an already finalized object. */
+  if (sink_list->provider)
+    {
+      g_signal_handlers_disconnect_by_data (sink_list->provider, sink_list);
+      g_clear_object (&sink_list->provider);
+    }
+  for (GList *item = sink_list->list; item; item = item->next)
+    g_signal_handlers_disconnect_by_data (item->data, sink_list);
+  g_list_free_full (g_steal_pointer (&sink_list->list), g_object_unref);
 
   G_OBJECT_CLASS (nd_sink_list_model_parent_class)->finalize (object);
 }
@@ -209,10 +302,23 @@ void
 nd_sink_list_model_set_provider (NdSinkListModel *sink_list,
                                  NdProvider      *provider)
 {
+  if (sink_list->provider == provider)
+    return;
+
   if (sink_list->provider)
     {
       g_signal_handlers_disconnect_by_data (sink_list->provider, sink_list);
       g_clear_object (&sink_list->provider);
+    }
+
+  if (sink_list->list)
+    {
+      guint count = g_list_length (sink_list->list);
+
+      for (GList *item = sink_list->list; item; item = item->next)
+        g_signal_handlers_disconnect_by_data (item->data, sink_list);
+      g_list_free_full (g_steal_pointer (&sink_list->list), g_object_unref);
+      g_list_model_items_changed (G_LIST_MODEL (sink_list), 0, count, 0);
     }
 
   if (provider)
@@ -231,6 +337,10 @@ nd_sink_list_model_set_provider (NdSinkListModel *sink_list,
                                sink_list,
                                G_CONNECT_SWAPPED);
 
+      g_autoptr(GList) initial_sinks = nd_provider_get_sinks (provider);
+
+      for (GList *item = initial_sinks; item; item = item->next)
+        sink_added_cb (sink_list, item->data, provider);
     }
 }
 
@@ -240,4 +350,39 @@ nd_sink_list_model_new (NdProvider *provider)
   return g_object_new (ND_TYPE_SINK_LIST_MODEL,
                        "provider", provider,
                        NULL);
+}
+
+static void
+history_changed_cb (NdSinkListModel *self)
+{
+  g_autoptr(GPtrArray) sinks = g_ptr_array_new ();
+  guint first = G_MAXUINT;
+  guint last = 0;
+  guint position = 0;
+  for (GList *item = self->list; item; item = item->next)
+    g_ptr_array_add (sinks, item->data);
+  self->list = g_list_sort_with_data (self->list, compare_sinks, self);
+  for (GList *item = self->list; item; item = item->next, position++)
+    if (item->data != g_ptr_array_index (sinks, position))
+      {
+        first = MIN (first, position);
+        last = position;
+      }
+  if (first != G_MAXUINT)
+    g_list_model_items_changed (G_LIST_MODEL (self), first, last - first + 1, last - first + 1);
+}
+
+NdSinkListModel *
+nd_sink_list_model_new_with_history (NdProvider *provider, NdReceiverHistory *history)
+{
+  NdSinkListModel *self = nd_sink_list_model_new (NULL);
+
+  if (history)
+    {
+      self->history = g_object_ref (history);
+      g_signal_connect_object (history, "changed", (GCallback) history_changed_cb,
+                               self, G_CONNECT_SWAPPED);
+    }
+  nd_sink_list_model_set_provider (self, provider);
+  return self;
 }

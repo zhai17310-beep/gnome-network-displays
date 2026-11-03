@@ -17,13 +17,15 @@
  */
 
 #include "nd-sink-row.h"
+#include <glib/gi18n.h>
 #include "gnome-network-displays-config.h"
 
 struct _NdSinkRow
 {
-  AdwActionRow parent_instance;
+  AdwActionRow       parent_instance;
 
-  NdSink      *sink;
+  NdSink            *sink;
+  NdReceiverHistory *history;
 };
 
 enum {
@@ -39,7 +41,39 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 nd_sink_row_sync (NdSinkRow *self)
 {
-  g_object_bind_property (self->sink, "display-name", self, "title", G_BINDING_SYNC_CREATE);
+  gint strength;
+  g_autofree gchar *subtitle = NULL;
+
+  g_object_get (self->sink, "signal-strength", &strength, NULL);
+  if (strength >= 0)
+    subtitle = g_strdup_printf (_("Signal strength: %d%%"), strength);
+  else
+    subtitle = g_strdup (_("Signal strength unavailable"));
+
+  if (self->history)
+    {
+      g_autoptr(NdReceiverHistoryEntry) entry = nd_receiver_history_lookup (self->history, self->sink);
+      g_autofree gchar *details = nd_receiver_history_format_details (entry);
+      g_autofree gchar *history_label = NULL;
+      if (entry->connections)
+        {
+          g_autofree gchar *duration = nd_receiver_history_format_duration (entry->connected_usec);
+          history_label = g_strdup_printf (_("%s streaming total"), duration);
+        }
+      else if (entry->sessions > 1)
+        history_label = g_strdup (_("Seen before"));
+      else if (entry->sessions == 1)
+        history_label = g_strdup (_("First seen this session"));
+
+      if (history_label)
+        {
+          gchar *combined = g_strdup_printf ("%s · %s", subtitle, history_label);
+          g_free (subtitle);
+          subtitle = combined;
+          gtk_widget_set_tooltip_text (GTK_WIDGET (self), details);
+        }
+    }
+  adw_action_row_set_subtitle (ADW_ACTION_ROW (self), subtitle);
 }
 
 static void
@@ -78,8 +112,9 @@ nd_sink_row_set_property (GObject      *object,
 
       g_assert (sink_row->sink != NULL);
 
+      g_object_bind_property (sink_row->sink, "display-name", sink_row, "title", G_BINDING_SYNC_CREATE);
       g_signal_connect_object (sink_row->sink,
-                               "notify",
+                               "notify::signal-strength",
                                (GCallback) nd_sink_row_sync,
                                object,
                                G_CONNECT_SWAPPED);
@@ -99,6 +134,9 @@ nd_sink_row_finalize (GObject *object)
   NdSinkRow *sink_row = ND_SINK_ROW (object);
 
   g_signal_handlers_disconnect_by_data (sink_row->sink, object);
+  if (sink_row->history)
+    g_signal_handlers_disconnect_by_data (sink_row->history, object);
+  g_clear_object (&sink_row->history);
   g_clear_object (&sink_row->sink);
 
   G_OBJECT_CLASS (nd_sink_row_parent_class)->finalize (object);
@@ -144,6 +182,23 @@ nd_sink_row_new (NdSink *sink)
   return g_object_new (ND_TYPE_SINK_ROW,
                        "sink", sink,
                        NULL);
+}
+
+GtkWidget *
+nd_sink_row_new_with_history (NdSink *sink, NdReceiverHistory *history)
+{
+  NdSinkRow *self = ND_SINK_ROW (nd_sink_row_new (sink));
+
+  if (history)
+    {
+      self->history = g_object_ref (history);
+      g_signal_connect_object (history, "changed", (GCallback) nd_sink_row_sync,
+                               self, G_CONNECT_SWAPPED);
+      g_signal_connect_object (sink, "notify::matches", (GCallback) nd_sink_row_sync,
+                               self, G_CONNECT_SWAPPED);
+      nd_sink_row_sync (self);
+    }
+  return GTK_WIDGET (self);
 }
 
 /**

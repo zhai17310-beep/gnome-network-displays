@@ -37,6 +37,7 @@ enum {
   PROP_DISPLAY_NAME,
   PROP_MATCHES,
   PROP_PRIORITY,
+  PROP_SIGNAL_STRENGTH,
   PROP_STATE,
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
@@ -61,8 +62,10 @@ static GParamSpec * props[PROP_LAST] = { NULL, };
 static void
 nd_meta_sink_notify_sink_cb (NdMetaSink *meta_sink, GParamSpec *pspec, NdSink *sink)
 {
-  /* Propage the cb if this MetaSink also has a property of the same name */
-  if (g_object_class_find_property (G_OBJECT_GET_CLASS (meta_sink), pspec->name))
+  /* Signal quality describes the receiver, independently of the streaming transport. */
+  if (g_str_equal (pspec->name, "signal-strength") ||
+      (sink == meta_sink->current_sink &&
+       g_object_class_find_property (G_OBJECT_GET_CLASS (meta_sink), pspec->name)))
     g_object_notify (G_OBJECT (meta_sink), pspec->name);
 }
 
@@ -96,16 +99,12 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
 
   if (meta_sink->current_sink)
     {
-      g_signal_handlers_disconnect_by_data (meta_sink->current_sink, meta_sink);
       g_clear_object (&meta_sink->current_sink);
     }
 
   if (best_sink)
     {
       meta_sink->current_sink = g_object_ref (best_sink);
-      g_signal_connect_object (meta_sink->current_sink,
-                               "notify", (GCallback) nd_meta_sink_notify_sink_cb,
-                               meta_sink, G_CONNECT_SWAPPED);
       g_debug ("MetaSink: Priority sink updated. Priority: %i", best_priority);
     }
   else
@@ -179,6 +178,22 @@ nd_meta_sink_get_property (GObject    *object,
         g_value_set_int (value, 0);
       break;
 
+    case PROP_SIGNAL_STRENGTH:
+      {
+        gint strength = -1;
+
+        for (guint i = 0; i < meta_sink->sinks->len; i++)
+          {
+            gint child_strength;
+
+            g_object_get (g_ptr_array_index (meta_sink->sinks, i),
+                          "signal-strength", &child_strength, NULL);
+            strength = MAX (strength, child_strength);
+          }
+        g_value_set_int (value, strength);
+        break;
+      }
+
     case PROP_STATE:
       if (meta_sink->current_sink)
         g_object_get_property (G_OBJECT (meta_sink->current_sink), pspec->name, value);
@@ -239,11 +254,11 @@ nd_meta_sink_finalize (GObject *object)
 {
   NdMetaSink *meta_sink = ND_META_SINK (object);
 
+  for (guint i = 0; i < meta_sink->sinks->len; i++)
+    g_signal_handlers_disconnect_by_data (g_ptr_array_index (meta_sink->sinks, i), meta_sink);
   g_ptr_array_free (meta_sink->sinks, TRUE);
   meta_sink->sinks = NULL;
 
-  if (meta_sink->current_sink)
-    g_signal_handlers_disconnect_by_data (meta_sink->current_sink, meta_sink);
   g_clear_object (&meta_sink->current_sink);
 
   G_OBJECT_CLASS (nd_meta_sink_parent_class)->finalize (object);
@@ -276,6 +291,7 @@ nd_meta_sink_class_init (NdMetaSinkClass *klass)
   g_object_class_override_property (object_class, PROP_DISPLAY_NAME, "display-name");
   g_object_class_override_property (object_class, PROP_MATCHES, "matches");
   g_object_class_override_property (object_class, PROP_PRIORITY, "priority");
+  g_object_class_override_property (object_class, PROP_SIGNAL_STRENGTH, "signal-strength");
   g_object_class_override_property (object_class, PROP_STATE, "state");
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
@@ -361,11 +377,14 @@ nd_meta_sink_add_sink (NdMetaSink *meta_sink,
   g_assert (!nd_meta_sink_has_sink (meta_sink, sink));
 
   g_ptr_array_add (meta_sink->sinks, g_object_ref (sink));
+  g_signal_connect_object (sink, "notify", (GCallback) nd_meta_sink_notify_sink_cb,
+                           meta_sink, G_CONNECT_SWAPPED);
 
   nd_meta_sink_update (meta_sink);
 
   g_object_notify_by_pspec (G_OBJECT (meta_sink), props[PROP_SINKS]);
   g_object_notify (G_OBJECT (meta_sink), "matches");
+  g_object_notify (G_OBJECT (meta_sink), "signal-strength");
 }
 
 /**
@@ -383,12 +402,14 @@ gboolean
 nd_meta_sink_remove_sink (NdMetaSink *meta_sink,
                           NdSink     *sink)
 {
+  g_signal_handlers_disconnect_by_data (sink, meta_sink);
   g_assert (g_ptr_array_remove (meta_sink->sinks, sink));
 
   nd_meta_sink_update (meta_sink);
 
   g_object_notify_by_pspec (G_OBJECT (meta_sink), props[PROP_SINKS]);
   g_object_notify (G_OBJECT (meta_sink), "matches");
+  g_object_notify (G_OBJECT (meta_sink), "signal-strength");
 
   return meta_sink->sinks->len <= 0;
 }

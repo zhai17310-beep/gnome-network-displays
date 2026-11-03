@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: gnome-network-displays\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2025-12-14 23:06+0000\n"
+"POT-Creation-Date: 2026-11-02 13:54-0400\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,7 +18,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 
 #: data/org.gnome.NetworkDisplays.desktop.in:2
-#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:68
+#: data/org.gnome.NetworkDisplays.metainfo.xml.in:7 src/app/main.c:76
 msgid "GNOME Network Displays"
 msgstr ""
 
@@ -115,19 +115,77 @@ msgstr ""
 msgid "Please install one of the following GStreamer plugins by clicking below"
 msgstr ""
 
-#: src/app/nd-window.c:238
+#: src/app/nd-sink-row.c:49
+#, c-format
+msgid "Signal strength: %d%%"
+msgstr ""
+
+#: src/app/nd-sink-row.c:51
+msgid "Signal strength unavailable"
+msgstr ""
+
+#: src/app/nd-sink-row.c:61
+#, c-format
+msgid "%s streaming total"
+msgstr ""
+
+#: src/app/nd-sink-row.c:64
+msgid "Seen before"
+msgstr ""
+
+#: src/app/nd-sink-row.c:66
+msgid "First seen this session"
+msgstr ""
+
+#: src/app/nd-receiver-history.c:476
+#, c-format
+msgid "%llu h %llu min"
+msgstr ""
+
+#: src/app/nd-receiver-history.c:478
+#, c-format
+msgid "%llu min %llu sec"
+msgstr ""
+
+#: src/app/nd-receiver-history.c:486
+msgid "Unknown"
+msgstr ""
+
+#: src/app/nd-receiver-history.c:494
+msgid "Never"
+msgstr ""
+
+#: src/app/nd-receiver-history.c:497
+#, c-format
+msgid ""
+"First seen: %s\n"
+"Last seen: %s\n"
+"Last connected: %s\n"
+"Total streaming time: %s\n"
+"Successful connections: %llu"
+msgstr ""
+
+#: src/app/nd-receiver-history-view.c:36
+msgid "Unknown display"
+msgstr ""
+
+#: src/app/nd-receiver-history-view.c:51 src/nd-window.ui:15
+msgid "Display History"
+msgstr ""
+
+#: src/app/nd-window.c:243
 msgid "Checking and installing required firewall zones."
 msgstr ""
 
-#: src/app/nd-window.c:245
+#: src/app/nd-window.c:250
 msgid "Making P2P connection"
 msgstr ""
 
-#: src/app/nd-window.c:252
+#: src/app/nd-window.c:257
 msgid "Establishing connection to sink"
 msgstr ""
 
-#: src/app/nd-window.c:259
+#: src/app/nd-window.c:264
 msgid "Starting to stream"
 msgstr ""
 
@@ -135,54 +193,58 @@ msgstr ""
 msgid "Network Displays"
 msgstr ""
 
-#: src/nd-window.ui:28
+#: src/nd-window.ui:35
 msgid "No Wi‑Fi P2P Adapter Found"
 msgstr ""
 
-#: src/nd-window.ui:29
+#: src/nd-window.ui:36
 msgid ""
 "No usable wireless adapters were found. Please verify that Wi‑Fi is enabled "
 "and Wi‑Fi P2P operations are available in both NetworkManager and "
 "wpa_supplicant."
 msgstr ""
 
-#: src/nd-window.ui:63
-msgid "Available Video Sinks"
+#: src/nd-window.ui:70
+msgid "Wireless Displays"
 msgstr ""
 
-#: src/nd-window.ui:137
+#: src/nd-window.ui:86
+msgid "Measured signals first; other displays by total streaming time."
+msgstr ""
+
+#: src/nd-window.ui:152
 msgid "Connecting"
 msgstr ""
 
-#: src/nd-window.ui:160 src/nd-window.ui:231
+#: src/nd-window.ui:175 src/nd-window.ui:246
 msgid "Cancel"
 msgstr ""
 
-#: src/nd-window.ui:205
+#: src/nd-window.ui:220
 msgid "Streaming"
 msgstr ""
 
-#: src/nd-window.ui:276
+#: src/nd-window.ui:291
 msgid "Error"
 msgstr ""
 
-#: src/nd-window.ui:299
+#: src/nd-window.ui:314
 msgid "Return"
 msgstr ""
 
-#: src/nd-window.ui:308
+#: src/nd-window.ui:323
 msgid ""
 "One of the following codec plugins is required for audio support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:314
+#: src/nd-window.ui:329
 msgid ""
 "One of the following codec plugins is required for video support.\n"
 "Clicking will start the installation process."
 msgstr ""
 
-#: src/nd-window.ui:327
+#: src/nd-window.ui:342
 msgid ""
 "A required firewall zone is not available and could not be installed. Please "
 "try again and enter the password when prompted or contact a system "

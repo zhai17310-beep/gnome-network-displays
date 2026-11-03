@@ -29,6 +29,7 @@
 #include "nd-sink-list-model.h"
 #include "nd-sink-row.h"
 #include "nd-window.h"
+#include "nd-receiver-history-view.h"
 
 #ifdef HAVE_AVAHI
 #include <avahi-gobject/ga-client.h>
@@ -57,6 +58,9 @@ struct _NdWindow
   GCancellable          *cancellable;
 
   NdSink                *stream_sink;
+  NdReceiverHistory     *history;
+  guint                  history_poll;
+  GtkButton             *history_button;
 
   GPtrArray             *sink_property_bindings;
 
@@ -417,6 +421,9 @@ find_sink_list_row_activated_cb (NdWindow *self, NdSinkRow *row, GtkListBox *sin
       return;
     }
 
+  if (self->history)
+    nd_receiver_history_track_stream (self->history, self->stream_sink);
+
   g_signal_connect_object (self->stream_sink,
                            "create-source",
                            (GCallback) sink_create_source_cb,
@@ -534,6 +541,11 @@ gnome_nd_window_finalize (GObject *obj)
 
   g_clear_object (&self->stream_sink);
 
+  g_clear_object (&self->find_sink_list_model);
+  g_clear_object (&self->connect_sink_list_model);
+  g_clear_object (&self->stream_sink_list_model);
+  g_clear_object (&self->error_sink_list_model);
+
   g_clear_object (&self->meta_provider);
   g_clear_object (&self->nm_device_registry);
 #ifdef HAVE_AVAHI
@@ -555,6 +567,20 @@ static void
 gnome_nd_window_dispose (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
+
+  if (self->history_poll)
+    {
+      g_source_remove (self->history_poll);
+      self->history_poll = 0;
+    }
+  if (self->history)
+    {
+      g_autoptr(GError) error = NULL;
+      nd_receiver_history_track_stream (self->history, NULL);
+      if (!nd_receiver_history_flush (self->history, &error))
+        g_warning ("Could not save receiver history: %s", error->message);
+      g_clear_object (&self->history);
+    }
 
 #ifdef HAVE_AVAHI
   g_object_run_dispose (G_OBJECT (self->avahi_client));
@@ -590,6 +616,7 @@ gnome_nd_window_class_init (NdWindowClass *klass)
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_sink_list);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_firewall_zone);
   gtk_widget_class_bind_template_child (widget_class, NdWindow, error_return);
+  gtk_widget_class_bind_template_child (widget_class, NdWindow, history_button);
 }
 
 static void
@@ -635,6 +662,29 @@ on_meta_provider_has_provider_changed_cb (NdWindow *self, GParamSpec *pspec, NdM
                                     has_providers ? "has-providers" : "no-providers");
 }
 
+static gboolean
+history_poll_cb (gpointer data)
+{
+  NdWindow *self = data;
+  g_autoptr(GList) sinks = nd_provider_get_sinks (ND_PROVIDER (self->meta_provider));
+  for (GList *item = sinks; item; item = item->next)
+    nd_receiver_history_seen (self->history, item->data);
+  return G_SOURCE_CONTINUE;
+}
+
+static GtkWidget *
+create_sink_row (gpointer sink, gpointer data)
+{
+  NdWindow *self = data;
+  return nd_sink_row_new_with_history (sink, self->history);
+}
+
+static void
+show_history_cb (NdWindow *self)
+{
+  gtk_window_present (GTK_WINDOW (nd_receiver_history_view_new (self->history, GTK_WINDOW (self))));
+}
+
 static void
 gnome_nd_window_init (NdWindow *self)
 {
@@ -657,27 +707,37 @@ gnome_nd_window_init (NdWindow *self)
   self->connect_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->stream_sink_list_model = g_list_store_new (ND_TYPE_SINK);
   self->error_sink_list_model = g_list_store_new (ND_TYPE_SINK);
-  self->find_sink_list_model = nd_sink_list_model_new (ND_PROVIDER (self->meta_provider));
+  self->history = nd_receiver_history_new (NULL, &error);
+  if (!self->history)
+    {
+      g_warning ("Could not load receiver history: %s", error->message);
+      g_clear_error (&error);
+    }
+  else
+    self->history_poll = g_timeout_add_seconds (20, history_poll_cb, self);
+  gtk_widget_set_sensitive (GTK_WIDGET (self->history_button), self->history != NULL);
+  g_signal_connect_object (self->history_button, "clicked", (GCallback) show_history_cb, self, G_CONNECT_SWAPPED);
+  self->find_sink_list_model = nd_sink_list_model_new_with_history (ND_PROVIDER (self->meta_provider), self->history);
 
   gtk_list_box_bind_model (self->connect_sink_list,
                            G_LIST_MODEL (self->connect_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
+                           create_sink_row,
+                           self,
                            NULL);
   gtk_list_box_bind_model (self->stream_sink_list,
                            G_LIST_MODEL (self->stream_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
+                           create_sink_row,
+                           self,
                            NULL);
   gtk_list_box_bind_model (self->error_sink_list,
                            G_LIST_MODEL (self->error_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
+                           create_sink_row,
+                           self,
                            NULL);
   gtk_list_box_bind_model (self->find_sink_list,
                            G_LIST_MODEL (self->find_sink_list_model),
-                           (GtkListBoxCreateWidgetFunc) nd_sink_row_new,
-                           NULL,
+                           create_sink_row,
+                           self,
                            NULL);
 
   g_signal_connect_object (self->find_sink_list,

@@ -4,5 +4,8 @@ data/org.gnome.NetworkDisplays.desktop.in
 data/org.gnome.NetworkDisplays.metainfo.xml.in
 src/app/main.c
 src/app/nd-codec-install.c
+src/app/nd-sink-row.c
+src/app/nd-receiver-history.c
+src/app/nd-receiver-history-view.c
 src/app/nd-window.c
 src/nd-window.ui
