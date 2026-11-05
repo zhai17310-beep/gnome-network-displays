@@ -3183,7 +3183,8 @@ gnome_nd_window_finalize (GObject *obj)
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
 
-  nd_pw_sink_unload (self->pulse);
+  if (self->pulse)
+    nd_pw_sink_unload (self->pulse);
   g_clear_object (&self->pulse);
   g_clear_object (&self->portal);
 
