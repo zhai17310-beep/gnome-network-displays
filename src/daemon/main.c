@@ -29,7 +29,7 @@ terminate_received_cb (GAction  *action,
                        GVariant *parameter,
                        NdDaemon *daemon)
 {
-  g_application_release (G_APPLICATION (daemon));
+  g_application_quit (G_APPLICATION (daemon));
 }
 
 static void
