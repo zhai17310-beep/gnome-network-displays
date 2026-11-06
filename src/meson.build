@@ -124,12 +124,14 @@ gnome_nd_daemon_sources += gnome_nd_dbus_manager_sources
 gnome_nd_daemon_sources += gnome_nd_dbus_stream_sources
 gnome_nd_daemon_sources += gnome_nd_dbus_stream_manager_sources
 
-gnome_nd_daemon_sources += gnome.gdbus_codegen(
+gnome_nd_dbus_systemd_sources = gnome.gdbus_codegen(
   'nd-dbus-systemd',
   meson.current_source_dir() / 'org.freedesktop.systemd1.Manager.xml',
   interface_prefix: 'org.freedesktop.systemd1.Manager.',
   namespace: 'NdDBus'
 )
+
+gnome_nd_daemon_sources += gnome_nd_dbus_systemd_sources
 
 gnome_nd_daemon_deps = []
 gnome_nd_daemon_deps += gnome_nd_common_deps
@@ -279,3 +281,19 @@ cc_sink_owner_test = executable('test-cc-sink-owner',
   build_by_default: false,
 )
 test('cc-sink-owner', cc_sink_owner_test)
+
+if build_daemon
+  # The daemon's Manager and live provider against a fake systemd on a private bus.
+  discovery_manager_test = executable(
+    'test-discovery-manager', '../tests/test-discovery-manager.c',
+    'daemon/nd-config.c', 'daemon/nd-live-provider.c', 'daemon/nd-live-sink.c',
+    'daemon/nd-systemd-helpers.c', gnome_nd_common_sources,
+    gnome_nd_dbus_manager_sources, gnome_nd_dbus_stream_sources,
+    gnome_nd_dbus_stream_manager_sources, gnome_nd_dbus_systemd_sources,
+    dependencies: gnome_nd_common_deps,
+    link_with: [wfd_server, cc_cast_channel, ap_lib],
+    include_directories: include_directories('.'),
+    build_by_default: false,
+  )
+  test('discovery-manager', discovery_manager_test, timeout: 120)
+endif

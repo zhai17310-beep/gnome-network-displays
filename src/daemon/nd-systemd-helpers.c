@@ -1,5 +1,6 @@
 #include <gio/gio.h>
 #include <glib-object.h>
+#include <string.h>
 #include "gnome-network-displays-config.h"
 
 static gchar *
@@ -110,6 +111,7 @@ build_properties (const gchar *uuid,
                   const gchar *display_name,
                   const gchar *ip_address,
                   const gchar *p2p_mac,
+                  GPtrArray   *matches,
                   guint32      protocol,
                   const gchar *unit_name,
                   guint        width,
@@ -194,6 +196,26 @@ build_properties (const gchar *uuid,
                    g_strdup_printf ("ND_P2PMAC=%s", safe_mac));
   g_ptr_array_add (env_array,
                    g_strdup_printf ("ND_PROTOCOL=%u", protocol));
+
+  /* The display's matches (tab-separated), so a daemon that finds this unit
+   * again after a restart groups it with the same display. */
+  if (matches && matches->len > 0)
+    {
+      g_autoptr(GStrvBuilder) tokens = g_strv_builder_new ();
+      g_auto(GStrv) strv = NULL;
+      g_autofree gchar *joined = NULL;
+
+      for (guint i = 0; i < matches->len; i++)
+        {
+          g_autofree gchar *token = nd_utf8_dup (g_ptr_array_index (matches, i));
+
+          if (token && *token && !strchr (token, '\t'))
+            g_strv_builder_add (tokens, token);
+        }
+      strv = g_strv_builder_end (tokens);
+      joined = g_strjoinv ("\t", strv);
+      g_ptr_array_add (env_array, g_strdup_printf ("ND_MATCHES=%s", joined));
+    }
 
   /* Resolution: 0 means auto (let sink decide) */
   g_ptr_array_add (env_array,

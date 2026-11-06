@@ -145,33 +145,27 @@ sink_is_engaged (NdSink *sink)
   return state != ND_SINK_STATE_DISCONNECTED;
 }
 
-static void
-nd_meta_sink_update (NdMetaSink *meta_sink)
+/* The child the user's preference or the ranking selects, ignoring children of
+ * type @exclude (G_TYPE_INVALID: none); NULL when there is none. Without a
+ * preference, a discovered child beats every manual one: a manual sink is a
+ * guess (forced, or remembered from an earlier session) that may be stale. */
+static NdSink *
+nd_meta_sink_pick (NdMetaSink *meta_sink, GType exclude, gint *best_priority_out)
 {
-  gint i;
   gint best_priority = G_MININT;
   gboolean best_manual = TRUE;
   NdSink *best_sink = NULL;
   NdSink *preferred_sink = NULL;
 
-  /* The live sink always wins: once a stream is under way, never re-select while
-   * that sink is still present. Switching current_sink mid-stream (a newly
-   * discovered higher-priority peer, a preference change) would re-point this
-   * meta sink's state/property propagation at an idle sink and disrupt the
-   * running session. It is released to normal selection once it goes idle. */
-  if (sink_is_engaged (meta_sink->current_sink) &&
-      nd_meta_sink_has_sink (meta_sink, meta_sink->current_sink))
-    return;
-
-  /* Without a preference, a discovered child beats every manual one: a manual
-   * sink is a guess (forced, or remembered from an earlier session) that may
-   * be stale. */
-  for (i = 0; i < meta_sink->sinks->len; i++)
+  for (guint i = 0; i < meta_sink->sinks->len; i++)
     {
       NdSink *sink;
       gint priority;
       gboolean manual;
       sink = g_ptr_array_index (meta_sink->sinks, i);
+
+      if (exclude != G_TYPE_INVALID && G_TYPE_CHECK_INSTANCE_TYPE (sink, exclude))
+        continue;
 
       priority = nd_meta_sink_rank (meta_sink, sink);
       manual = g_object_get_data (G_OBJECT (sink), ND_SINK_MANUAL_KEY) != NULL;
@@ -198,6 +192,29 @@ nd_meta_sink_update (NdMetaSink *meta_sink)
   /* A user-chosen protocol wins over the priority default when available. */
   if (preferred_sink)
     best_sink = preferred_sink;
+
+  if (best_priority_out)
+    *best_priority_out = best_priority;
+  return best_sink;
+}
+
+static void
+nd_meta_sink_update (NdMetaSink *meta_sink)
+{
+  gint i;
+  gint best_priority = G_MININT;
+  NdSink *best_sink = NULL;
+
+  /* The live sink always wins: once a stream is under way, never re-select while
+   * that sink is still present. Switching current_sink mid-stream (a newly
+   * discovered higher-priority peer, a preference change) would re-point this
+   * meta sink's state/property propagation at an idle sink and disrupt the
+   * running session. It is released to normal selection once it goes idle. */
+  if (sink_is_engaged (meta_sink->current_sink) &&
+      nd_meta_sink_has_sink (meta_sink, meta_sink->current_sink))
+    return;
+
+  best_sink = nd_meta_sink_pick (meta_sink, G_TYPE_INVALID, &best_priority);
 
   /* An engaged child (a live sink that has started connecting/streaming) is the
    * active session and must win: this display has to report the running stream,
@@ -604,6 +621,21 @@ nd_meta_sink_remove_sink (NdMetaSink *meta_sink,
  * Returns:
  *   Whether @sink is contained in @meta_sink.
  */
+/**
+ * nd_meta_sink_get_best_sink_excluding:
+ * @meta_sink: a #NdMetaSink
+ * @exclude: a type of child to leave out
+ *
+ * Returns: (transfer none) (nullable): the child that selection would pick if
+ * no child of type @exclude were present.
+ */
+NdSink *
+nd_meta_sink_get_best_sink_excluding (NdMetaSink *meta_sink,
+                                      GType       exclude)
+{
+  return nd_meta_sink_pick (meta_sink, exclude, NULL);
+}
+
 gboolean
 nd_meta_sink_has_sink (NdMetaSink *meta_sink,
                        NdSink     *sink)

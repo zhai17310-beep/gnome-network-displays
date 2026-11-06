@@ -22,6 +22,7 @@ NdLiveSink * nd_live_sink_new (const gchar * uuid,
                                guint32 protocol,
                                const gchar * unit_name,
                                const gchar * stream_instance,
+                               const gchar * const *matches,
                                NdDBusOrgFreedesktopSystemd1Manager * systemd_proxy);
 
 /* Create from another sink for starting a new stream */
@@ -46,5 +47,14 @@ void nd_live_sink_provide_pin (NdLiveSink  *self,
  * grace period. Safe to call at most once; the sink is removed by the
  * provider's 'closed' handler. */
 void nd_live_sink_force_close (NdLiveSink *self);
+
+/* Unit liveness, independent of child/row state and a requested stop. */
+gboolean nd_live_sink_is_unit_terminal (NdLiveSink *self);
+gboolean nd_live_sink_has_pending_start (NdLiveSink *self);
+void nd_live_sink_unit_removed (NdLiveSink *self);
+
+/* Check with systemd whether the unit still exists (after UnitRemoved, which
+ * systemd also sends for every unit on a daemon-reload); closes the sink if not. */
+void nd_live_sink_confirm_unit (NdLiveSink *self);
 
 G_END_DECLS

@@ -13,10 +13,18 @@ G_DECLARE_FINAL_TYPE (NdLiveProvider, nd_live_provider, ND, LIVE_PROVIDER, GObje
 
 NdLiveProvider * nd_live_provider_new (void);
 
+/* TRUE only after a successful inventory from the current systemd owner. */
+gboolean nd_live_provider_is_ready (NdLiveProvider *self);
+/* TRUE while a tracked stream unit (listed or stopping) may still run. */
+gboolean nd_live_provider_is_busy (NdLiveProvider *self);
+/* Take a fresh inventory: reconciles units that died unnoticed. */
+void nd_live_provider_refresh (NdLiveProvider *self);
+
+/* FALSE if a sink for the same display is already listed. */
 gboolean nd_live_provider_add_sink (NdLiveProvider *self,
                                     NdLiveSink     *sink);
 
-void nd_live_provider_remove_sink (NdLiveProvider *self,
+void nd_live_provider_retire_sink (NdLiveProvider *self,
                                    NdLiveSink     *sink);
 
 G_END_DECLS

@@ -36,7 +36,8 @@ struct _NdManager
   gboolean                             wfd_mice_enabled;
   gboolean                             cc_enabled;
   gboolean                             ap_enabled;
-  gboolean                             discovering;
+  gboolean                             discovering; /* Standing client request, not radio phase. */
+  guint                                pending_starts;
 
   GDBusConnection                     *bus;
   GDBusObjectManagerServer            *object_manager;
@@ -58,16 +59,29 @@ static void nd_manager_resync_displays (NdManager *manager);
 
 static GParamSpec * props[PROP_LAST] = { NULL, };
 
-/* Discovery follows the clients' standing request. Meta-provider insertion
- * syncs its discover value onto new providers (the Wi-Fi P2P one scans on it),
- * so keep it in step with the registry, or the radio scans unrequested. */
+/* Clients may request discovery while another client is casting. Only the
+ * radio owner can enforce the inhibition across pending starts and all units.
+ * An unavailable inventory is unknown, never evidence that no stream exists. */
 static void
 nd_manager_update_discovery (NdManager *manager)
 {
+  gboolean discover = manager->discovering && manager->wfd_p2p_enabled &&
+                      manager->pending_starts == 0 && manager->live_provider &&
+                      nd_live_provider_is_ready (manager->live_provider) &&
+                      !nd_live_provider_is_busy (manager->live_provider);
+
+  /* Meta-provider insertion synchronizes its discover value onto new radio
+   * providers. Keep it effective too, or hotplug could briefly start a scan. */
   if (manager->meta_provider)
-    g_object_set (manager->meta_provider, "discover", manager->discovering, NULL);
+    g_object_set (manager->meta_provider, "discover", discover, NULL);
   if (manager->nm_device_registry)
-    nd_nm_device_registry_set_wfd_p2p_discover (manager->nm_device_registry, manager->discovering);
+    nd_nm_device_registry_set_wfd_p2p_discover (manager->nm_device_registry, discover);
+}
+
+static void
+live_provider_state_changed (GObject *object, GParamSpec *pspec, NdManager *manager)
+{
+  nd_manager_update_discovery (manager);
 }
 
 /* Find the NdSink corresponding to a given UUID in the current provider */
@@ -127,11 +141,53 @@ handle_start_stream_cb (NdDBusManager         *manager_proxy,
       return TRUE;
     }
 
+  if (!manager->live_provider)
+    {
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_NOT_INITIALIZED,
+                                                     "Stream inventory is unavailable");
+      return TRUE;
+    }
+
+  /* Do not start a second stream to a display that is streaming. The display
+   * owns its live sinks, including ones found again after a daemon restart
+   * (their own uuid is not the display's); a stopping unit is no longer
+   * listed, and may overlap the new one. */
+  g_autoptr(GList) active = nd_provider_get_sinks (ND_PROVIDER (manager->live_provider));
+  for (GList *l = active; l; l = l->next)
+    {
+      gboolean same_display;
+
+      if (ND_IS_META_SINK (sink))
+        same_display = nd_meta_sink_has_sink (ND_META_SINK (sink), l->data);
+      else
+        {
+          g_autofree gchar *uuid = NULL;
+          g_object_get (l->data, "uuid", &uuid, NULL);
+          same_display = g_strcmp0 (uuid, sink_uuid) == 0;
+        }
+
+      if (same_display && !nd_live_sink_is_unit_terminal (ND_LIVE_SINK (l->data)))
+        {
+          g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                         G_IO_ERROR_BUSY,
+                                                         "A stream for this display is still active");
+          return TRUE;
+        }
+    }
+
+  /* Reserve before wrapper construction/addition: replacing a terminal error
+   * row must not briefly restart discovery between removal and addition. */
+  manager->pending_starts++;
+  nd_manager_update_discovery (manager);
+
   /* Create a live sink that wraps this sink for streaming */
   NdLiveSink *live_sink = nd_live_sink_new_for_sink (sink, manager->systemd_proxy,
                                                      width, height, frequency);
   if (!live_sink)
     {
+      manager->pending_starts--;
+      nd_manager_update_discovery (manager);
       g_warning ("NdManager: Failed to create live sink for %s", sink_uuid);
       nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
       return TRUE;
@@ -145,9 +201,10 @@ handle_start_stream_cb (NdDBusManager         *manager_proxy,
 
   /* Add the live sink to the live provider so it's visible in the meta
    * provider; never start a unit the provider would not track. */
-  if (manager->live_provider &&
-      !nd_live_provider_add_sink (manager->live_provider, live_sink))
+  if (!nd_live_provider_add_sink (manager->live_provider, live_sink))
     {
+      manager->pending_starts--;
+      nd_manager_update_discovery (manager);
       g_object_unref (live_sink);
       g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
                                                      G_IO_ERROR_BUSY,
@@ -159,6 +216,9 @@ handle_start_stream_cb (NdDBusManager         *manager_proxy,
    * nd_sink_start_stream() returns a new reference on the streaming
    * sink; the live provider already holds ours, so drop it. */
   g_autoptr(NdSink) stream_sink = nd_sink_start_stream (ND_SINK (live_sink));
+
+  manager->pending_starts--;
+  nd_manager_update_discovery (manager);
 
   /* Complete the D-Bus call with the unit name */
   nd_dbus_manager_complete_start_stream (manager_proxy, invocation, unit_name);
@@ -216,7 +276,10 @@ handle_stop_stream_cb (NdDBusManager         *manager_proxy,
   if (live_sink)
     {
       nd_sink_stop_stream (ND_SINK (live_sink));
-      nd_live_provider_remove_sink (manager->live_provider, live_sink);
+      /* The display stops showing the stream now, but discovery stays
+       * inhibited until systemd confirms termination: a StopUnit reply only
+       * acknowledges its job. */
+      nd_live_provider_retire_sink (manager->live_provider, live_sink);
     }
   else
     g_debug ("NdManager: StopStream unit %s → no matching live sink found",
@@ -739,6 +802,8 @@ live_sink_added_cb (NdProvider *provider,
   if (!sink || !ND_IS_LIVE_SINK (sink))
     return;
 
+  nd_manager_update_discovery (manager);
+
   /* A re-announced sink must not get a second handler (double prompt). */
   if (g_signal_handler_find (sink,
                              G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA,
@@ -759,6 +824,7 @@ live_sink_removed_cb (NdProvider *provider,
                       NdSink     *sink,
                       NdManager  *manager)
 {
+  nd_manager_update_discovery (manager);
   if (sink && ND_IS_LIVE_SINK (sink))
     {
       g_signal_handlers_disconnect_by_func (sink,
@@ -1656,13 +1722,8 @@ on_wfd_p2p_enabled_changed (NdDBusManager *proxy,
       g_debug ("NdManager: %s Miracast P2P provider", enabled ? "Enabled" : "Disabled");
     }
 
-  /* When WFD P2P is disabled, also disable discovering */
-  if (!enabled && manager->discovering)
-    {
-      manager->discovering = FALSE;
-      nd_dbus_manager_set_discovering (proxy, FALSE);
-      nd_manager_update_discovery (manager);
-    }
+  /* Protocol enablement masks the standing request; do not overwrite it. */
+  nd_manager_update_discovery (manager);
 
   nd_manager_resync_displays (manager);
 }
@@ -1722,7 +1783,13 @@ on_discovering_changed (NdDBusManager *proxy,
   manager->discovering = discovering;
   g_debug ("NdManager: Discovering set to %s", discovering ? "true" : "false");
 
-  /* Propagate to the providers, including future provider insertion. */
+  /* A unit that died unnoticed (its death watch lost, say) would keep
+   * inhibiting discovery: re-check them now that discovery is wanted. */
+  if (discovering && manager->live_provider &&
+      nd_live_provider_is_busy (manager->live_provider))
+    nd_live_provider_refresh (manager->live_provider);
+
+  /* Propagate the effective state, including future provider insertion. */
   nd_manager_update_discovery (manager);
 }
 
@@ -1948,6 +2015,16 @@ nd_manager_finalize (GObject *object)
 {
   NdManager *self = ND_MANAGER (object);
 
+  if (self->live_provider)
+    {
+      g_autoptr(GList) sinks = nd_provider_get_sinks (ND_PROVIDER (self->live_provider));
+      for (GList *l = sinks; l; l = l->next)
+        if (ND_IS_LIVE_SINK (l->data))
+          g_signal_handlers_disconnect_by_data (l->data, self);
+
+      g_signal_handlers_disconnect_by_data (self->live_provider, self);
+    }
+
   if (self->bus_name_owner_id)
     g_bus_unown_name (self->bus_name_owner_id);
 
@@ -2039,11 +2116,16 @@ nd_manager_set_live_provider (NdManager      *manager,
 
       /* Wire the first-time pairing-prompt relay onto each live sink as the
       * live provider announces it (see live_sink_added_cb for why here). */
+      g_signal_connect (manager->live_provider, "notify::ready",
+                        G_CALLBACK (live_provider_state_changed), manager);
+      g_signal_connect (manager->live_provider, "notify::busy",
+                        G_CALLBACK (live_provider_state_changed), manager);
       g_signal_connect (manager->live_provider, "sink-added",
                         G_CALLBACK (live_sink_added_cb), manager);
       g_signal_connect (manager->live_provider, "sink-removed",
                         G_CALLBACK (live_sink_removed_cb), manager);
     }
+  nd_manager_update_discovery (manager);
 }
 
 void

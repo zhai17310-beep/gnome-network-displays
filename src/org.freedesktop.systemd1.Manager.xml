@@ -51,6 +51,11 @@
          clients that have called Subscribe() on the Manager. -->
     <method name="Subscribe"/>
 
+    <signal name="UnitRemoved">
+      <arg name="name" type="s"/>
+      <arg name="unit" type="o"/>
+    </signal>
+
     <signal name="JobRemoved">
       <arg name="id"     type="u"/>
       <arg name="job"    type="o"/>

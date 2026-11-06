@@ -5,6 +5,7 @@
 #include "nd-dbus-systemd.h"
 #include "nd-dbus-stream.h"
 #include "nd-systemd-helpers.h"
+#include "nd-meta-sink.h"
 
 /**
  * NdLiveSink:
@@ -46,6 +47,14 @@ struct _NdLiveSink
 
   /* TRUE if this sink was created for a new stream (not discovered) */
   gboolean pending_start;
+  gboolean unit_terminal;
+  gboolean stop_requested;
+
+  /* Retrying GetUnit after a transient failure, with the start flag to retry
+   * it with: without a unit proxy nothing would notice the unit's death. */
+  guint    monitor_retry_id;
+  guint    monitor_retries;
+  gboolean monitor_starting;
 
   /* TRUE while the stream is holding for an on-screen pairing code. Mirrored
    * from the stream proxy so a client that connects mid-pairing can re-prompt. */
@@ -194,6 +203,7 @@ nd_live_sink_finalize (GObject *object)
 
   /* Cannot normally be pending here (the timeout holds a ref), but be safe. */
   g_clear_handle_id (&self->closed_timeout_id, g_source_remove);
+  g_clear_handle_id (&self->monitor_retry_id, g_source_remove);
 
   if (self->unit_proxy)
     {
@@ -300,8 +310,9 @@ nd_live_sink_init (NdLiveSink *self)
 /* ---------------------------------------------------------------------- */
 
 /* Note: sinks do not watch the systemd bus name themselves. If systemd
- * vanishes, NdLiveProvider removes all live sinks anyway, so a per-sink
- * watch (and per-sink Manager proxy) would only duplicate that logic. */
+ * vanishes, NdLiveProvider keeps them and takes a fresh inventory once it is
+ * back, so a per-sink watch (and per-sink Manager proxy) would only duplicate
+ * that logic. */
 
 typedef struct
 {
@@ -343,6 +354,117 @@ nd_live_sink_force_close (NdLiveSink *self)
   g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
 }
 
+gboolean
+nd_live_sink_has_pending_start (NdLiveSink *self)
+{
+  return self->pending_start;
+}
+
+gboolean
+nd_live_sink_is_unit_terminal (NdLiveSink *self)
+{
+  return self->unit_terminal;
+}
+
+void
+nd_live_sink_unit_removed (NdLiveSink *self)
+{
+  self->pending_start = FALSE;
+  self->unit_terminal = TRUE;
+  g_clear_handle_id (&self->monitor_retry_id, g_source_remove);
+
+  /* A failed unit is collected at once; its error is still being shown and
+   * the sink closes when that ends. */
+  if (self->closed_timeout_id)
+    return;
+  nd_live_sink_force_close (self);
+}
+
+/* The unit died with an error, or never got going: show ERROR for a moment,
+ * then emit 'closed' so the provider removes the sink. The timeout holds a
+ * reference. */
+static void
+nd_live_sink_surface_error (NdLiveSink *self)
+{
+  self->pending_start = FALSE;
+  self->unit_terminal = TRUE;
+  g_clear_handle_id (&self->monitor_retry_id, g_source_remove);
+
+  if (self->closed_timeout_id)
+    return; /* error death already being surfaced */
+
+  self->state = ND_SINK_STATE_ERROR;
+  g_object_notify (G_OBJECT (self), "state");
+
+  /* Let the manager publish the ERROR state (its own idle flush) and give the
+   * client a moment to show it before the sink disappears. */
+  self->closed_timeout_id =
+    g_timeout_add_seconds_full (G_PRIORITY_DEFAULT, 3,
+                                emit_closed_after_error_cb,
+                                g_object_ref (self),
+                                g_object_unref);
+}
+
+/* systemd reports a unit whose start job is still queued as "inactive" too. */
+static gboolean
+unit_has_job (GDBusProxy *unit_proxy)
+{
+  g_autoptr(GVariant) job = g_dbus_proxy_get_cached_property (unit_proxy, "Job");
+  guint32 id = 0;
+
+  if (job && g_variant_is_of_type (job, G_VARIANT_TYPE ("(uo)")))
+    g_variant_get (job, "(u&o)", &id, NULL);
+
+  return id != 0;
+}
+
+/* Act on the unit's current ActiveState (and pending job) in the proxy cache. */
+static void
+nd_live_sink_check_unit (NdLiveSink *self)
+{
+  g_autoptr(GVariant) active = g_dbus_proxy_get_cached_property (self->unit_proxy, "ActiveState");
+  const gchar *active_state;
+  gboolean errored;
+
+  if (!active || !g_variant_is_of_type (active, G_VARIANT_TYPE_STRING))
+    return;
+
+  active_state = g_variant_get_string (active, NULL);
+
+  g_debug ("NdLiveSink: Unit %s ActiveState is %s (current state=%d)",
+           self->unit_name, active_state, self->state);
+
+  if (g_strcmp0 (active_state, "failed") != 0 &&
+      (g_strcmp0 (active_state, "inactive") != 0 || unit_has_job (self->unit_proxy)))
+    return;
+
+  if (self->unit_terminal)
+    return; /* death already handled */
+
+  /* A stream that hit a sink error exits non-zero (unit "failed") and flushes
+   * State=ERROR before quitting; either signal means this was a failure, not a
+   * user-initiated stop or portal cancel. */
+  errored = g_strcmp0 (active_state, "failed") == 0 ||
+            (self->stream_proxy &&
+             (nd_dbus_stream_get_state (self->stream_proxy) & ND_SINK_STATE_ERROR));
+
+  if (errored)
+    {
+      g_debug ("NdLiveSink: Unit %s died with an error; surfacing it before removal",
+               self->unit_name);
+      nd_live_sink_surface_error (self);
+      return;
+    }
+
+  g_debug ("NdLiveSink: Unit %s is dead, emitting 'closed' signal", self->unit_name);
+
+  self->unit_terminal = TRUE;
+  self->state = ND_SINK_STATE_DISCONNECTED;
+  g_object_notify (G_OBJECT (self), "state");
+
+  g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+}
+
 static void
 on_unit_properties_changed (GDBusProxy *proxy,
                             GVariant   *changed,
@@ -350,55 +472,14 @@ on_unit_properties_changed (GDBusProxy *proxy,
                             gpointer    user_data)
 {
   NdLiveSink *self = ND_LIVE_SINK (user_data);
-  const gchar *active_state = NULL;
 
-  if (!g_variant_lookup (changed, "ActiveState", "&s", &active_state))
-    return;
+  g_autoptr(GVariant) active = g_variant_lookup_value (changed, "ActiveState", NULL);
+  g_autoptr(GVariant) job = g_variant_lookup_value (changed, "Job", NULL);
 
-  g_debug ("NdLiveSink: Unit %s ActiveState changed → %s (current state=%d)",
-           self->unit_name, active_state, self->state);
-
-  if (g_strcmp0 (active_state, "inactive") == 0 ||
-      g_strcmp0 (active_state, "failed") == 0)
-    {
-      gboolean errored;
-
-      if (self->closed_timeout_id)
-        return; /* error death already being surfaced */
-
-      /* A stream that hit a sink error exits non-zero (unit "failed") and
-       * flushes State=ERROR before quitting; either signal means this was a
-       * failure, not a user-initiated stop or portal cancel. */
-      errored = g_strcmp0 (active_state, "failed") == 0 ||
-                (self->stream_proxy &&
-                 (nd_dbus_stream_get_state (self->stream_proxy) & ND_SINK_STATE_ERROR));
-
-      if (errored)
-        {
-          g_debug ("NdLiveSink: Unit %s died with an error; surfacing it before removal",
-                   self->unit_name);
-
-          self->state = ND_SINK_STATE_ERROR;
-          g_object_notify (G_OBJECT (self), "state");
-
-          /* Let the manager publish the ERROR state (its own idle flush) and
-           * give the client a moment to show it before the sink disappears.
-           * The timeout holds a reference; 'closed' triggers removal. */
-          self->closed_timeout_id =
-            g_timeout_add_seconds_full (G_PRIORITY_DEFAULT, 3,
-                                        emit_closed_after_error_cb,
-                                        g_object_ref (self),
-                                        g_object_unref);
-          return;
-        }
-
-      g_debug ("NdLiveSink: Unit %s is dead, emitting 'closed' signal", self->unit_name);
-
-      self->state = ND_SINK_STATE_DISCONNECTED;
-      g_object_notify (G_OBJECT (self), "state");
-
-      g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
-    }
+  /* The cache already holds the new values; a finished stop job can arrive on
+   * its own, after ActiveState went "inactive". */
+  if (active || job)
+    nd_live_sink_check_unit (self);
 }
 
 /* Relay the stream subprocess's Stream.PinRequired up as our own signal so the
@@ -475,6 +556,9 @@ on_stream_proxy_ready (GObject      *source,
   g_object_unref (self);
 }
 
+static void schedule_get_unit (NdLiveSink *self,
+                               gboolean    starting);
+
 static void
 on_unit_proxy_ready (GObject      *source,
                      GAsyncResult *res,
@@ -485,16 +569,35 @@ on_unit_proxy_ready (GObject      *source,
 
   g_autoptr(GError) error = NULL;
 
-  self->unit_proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
+  GDBusProxy *unit_proxy = g_dbus_proxy_new_for_bus_finish (res, &error);
+
+  if (self->unit_terminal)
+    {
+      g_clear_object (&unit_proxy);
+      start_unit_context_free (ctx);
+      return;
+    }
+
+  /* A re-check after UnitRemoved replaces the proxy of the same unit path. */
+  if (self->unit_proxy)
+    {
+      g_signal_handlers_disconnect_by_data (self->unit_proxy, self);
+      g_clear_object (&self->unit_proxy);
+    }
+  self->unit_proxy = unit_proxy;
 
   if (!self->unit_proxy)
     {
       g_warning ("NdLiveSink: Failed to create unit proxy: %s",
                  error ? error->message : "unknown");
-      /* Continue anyway - we can still stream, just won't detect unit death */
+      /* Stream anyway, and keep trying to set up the death watch. */
+      schedule_get_unit (self, FALSE);
     }
 
-  if (ctx->starting)
+  /* Also a start whose lookup was redone by confirm_unit (which does not
+   * know it is starting) while the sink still waits for it. */
+  if ((ctx->starting || self->state == ND_SINK_STATE_WAIT_STREAMING) &&
+      !self->stop_requested)
     {
       /* Set state to streaming BEFORE connecting to property changes.
        * This ensures we're in STREAMING state when we start receiving
@@ -515,13 +618,17 @@ on_unit_proxy_ready (GObject      *source,
                         "g-properties-changed",
                         G_CALLBACK (on_unit_properties_changed),
                         self);
+      /* A unit may already be terminal before this proxy is ready. The
+       * initial property cache is authoritative for this exact unit path. */
+      nd_live_sink_check_unit (self);
     }
 
   /* Also proxy the stream's own Stream object so we can relay its pairing
    * prompt (PinRequired) up to the manager and forward the code back down.
    * The bus name mirrors the object path's last segment:
    * .../stream_XXXX -> org.gnome.NetworkDisplays.stream_XXXX. */
-  if (self->stream_path && *self->stream_path && !self->stream_proxy)
+  if (!self->stop_requested && !self->unit_terminal &&
+      self->stream_path && *self->stream_path && !self->stream_proxy)
     {
       const gchar *suffix = g_strrstr (self->stream_path, "/");
 
@@ -564,22 +671,31 @@ on_get_unit_finished (GObject      *source,
                  self->unit_name ? self->unit_name : "(null)",
                  error ? error->message : "no error");
 
-      if (ctx->starting)
+      g_autofree gchar *remote = g_dbus_error_get_remote_error (error);
+
+      if (g_strcmp0 (remote, "org.freedesktop.systemd1.NoSuchUnit") != 0 &&
+          !g_error_matches (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT))
         {
-          self->state = ND_SINK_STATE_ERROR;
-          g_object_notify (G_OBJECT (self), "state");
+          /* A timeout or bus error is not proof the unit is absent: keep the
+           * state, and the attempt inhibiting discovery, and ask again. */
+          if (!self->unit_terminal)
+            schedule_get_unit (self, ctx->starting);
         }
-      else
+      else if (self->state == ND_SINK_STATE_STREAMING && !ctx->starting)
         {
-          /* Discovered sink whose unit raced away → treat as closed */
+          /* A running stream's unit has gone: it ended. */
           self->state = ND_SINK_STATE_DISCONNECTED;
           g_object_notify (G_OBJECT (self), "state");
-          g_signal_emit (self, signals[SIGNAL_CLOSED], 0);
+          nd_live_sink_unit_removed (self);
         }
+      else
+        nd_live_sink_surface_error (self); /* never got going */
 
       start_unit_context_free (ctx);
       return;
     }
+
+  self->monitor_retries = 0;
 
   g_debug ("NdLiveSink: Got unit object path %s for %s",
            object_path, self->unit_name);
@@ -598,6 +714,56 @@ on_get_unit_finished (GObject      *source,
     ctx);
 }
 
+static gboolean
+retry_get_unit_cb (gpointer user_data)
+{
+  NdLiveSink *self = ND_LIVE_SINK (user_data);
+  StartUnitContext *ctx;
+
+  self->monitor_retry_id = 0;
+  if (self->unit_terminal || !self->systemd_proxy)
+    return G_SOURCE_REMOVE;
+
+  ctx = g_new0 (StartUnitContext, 1);
+  ctx->sink = g_object_ref (self);
+  ctx->starting = self->monitor_starting;
+
+  nd_dbus_org_freedesktop_systemd1_manager_call_get_unit (
+    self->systemd_proxy, self->unit_name, NULL, on_get_unit_finished, ctx);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_get_unit (NdLiveSink *self, gboolean starting)
+{
+  guint delay;
+
+  if (self->monitor_retry_id)
+    return;
+
+  /* 1, 2, 4 … 30 s: systemd may be busy for a while (a daemon-reload, say). */
+  delay = MIN (30u, 1u << MIN (self->monitor_retries, 5u));
+  self->monitor_retries = MIN (self->monitor_retries + 1, 5u);
+  self->monitor_starting = starting;
+  self->monitor_retry_id = g_timeout_add_seconds (delay, retry_get_unit_cb, self);
+}
+
+void
+nd_live_sink_confirm_unit (NdLiveSink *self)
+{
+  g_return_if_fail (ND_IS_LIVE_SINK (self));
+
+  if (self->unit_terminal || self->pending_start || !self->systemd_proxy)
+    return;
+
+  /* Look the unit up again: absent means gone, present means a fresh proxy
+   * (and a fresh look at its state). */
+  g_clear_handle_id (&self->monitor_retry_id, g_source_remove);
+  self->monitor_retries = 0;
+  self->monitor_starting = FALSE;
+  retry_get_unit_cb (self);
+}
+
 static void
 on_start_transient_unit_finished (GObject      *source,
                                   GAsyncResult *res,
@@ -609,6 +775,7 @@ on_start_transient_unit_finished (GObject      *source,
   g_autoptr(GError) error = NULL;
   g_autofree gchar *job = NULL;
 
+  self->pending_start = FALSE;
   if (!nd_dbus_org_freedesktop_systemd1_manager_call_start_transient_unit_finish (
         ND_DBUS_ORG_FREEDESKTOP_SYSTEMD1_MANAGER (source),
         &job,
@@ -620,9 +787,14 @@ on_start_transient_unit_finished (GObject      *source,
                  error ? error->message : "unknown");
       self->state = ND_SINK_STATE_ERROR;
       g_object_notify (G_OBJECT (self), "state");
-      start_unit_context_free (ctx);
+      ctx->starting = FALSE;
+      nd_dbus_org_freedesktop_systemd1_manager_call_get_unit (
+        self->systemd_proxy, self->unit_name, NULL, on_get_unit_finished, ctx);
       return;
     }
+
+  if (self->stop_requested)
+    nd_sink_stop_stream (ND_SINK (self)); /* Cancel a start accepted after Stop. */
 
   g_debug ("NdLiveSink: StartTransientUnit succeeded for %s, job=%s",
            self->unit_name, job ? job : "(none)");
@@ -680,6 +852,7 @@ nd_live_sink_start_stream (NdSink *sink)
   if (!self->uri || !*self->uri)
     {
       g_warning ("NdLiveSink: start_stream called but no URI for %s", self->uuid);
+      nd_live_sink_unit_removed (self); /* No start request was issued. */
       return g_object_ref (sink);
     }
 
@@ -687,6 +860,7 @@ nd_live_sink_start_stream (NdSink *sink)
     {
       g_warning ("NdLiveSink: start_stream called but no systemd proxy for %s",
                  self->uuid);
+      nd_live_sink_unit_removed (self); /* No start request was issued. */
       return g_object_ref (sink);
     }
 
@@ -701,6 +875,7 @@ nd_live_sink_start_stream (NdSink *sink)
                                            self->display_name,
                                            self->ip_address,
                                            self->p2p_mac,
+                                           self->matches,
                                            self->protocol,
                                            self->unit_name,
                                            self->width,
@@ -726,12 +901,45 @@ nd_live_sink_start_stream (NdSink *sink)
   return g_object_ref (sink);
 }
 
+/* A StopUnit in flight. It holds the sink weakly: retries end with the sink. */
+typedef struct
+{
+  GWeakRef sink;
+  gchar   *unit_name;
+  guint    attempt;
+} StopUnitRequest;
+
+static void
+stop_unit_request_free (StopUnitRequest *req)
+{
+  g_weak_ref_clear (&req->sink);
+  g_free (req->unit_name);
+  g_free (req);
+}
+
+static void send_stop_unit (NdLiveSink      *self,
+                            StopUnitRequest *req);
+
+static gboolean
+retry_stop_unit_cb (gpointer user_data)
+{
+  StopUnitRequest *req = user_data;
+
+  g_autoptr(NdLiveSink) self = g_weak_ref_get (&req->sink);
+
+  if (!self || self->unit_terminal || !self->systemd_proxy)
+    stop_unit_request_free (req);
+  else
+    send_stop_unit (self, req);
+  return G_SOURCE_REMOVE;
+}
+
 static void
 on_stop_unit_finished (GObject      *source,
                        GAsyncResult *res,
                        gpointer      user_data)
 {
-  g_autofree gchar *unit_name = user_data;
+  StopUnitRequest *req = user_data;
 
   g_autoptr(GError) error = NULL;
   g_autofree gchar *job = NULL;
@@ -741,17 +949,51 @@ on_stop_unit_finished (GObject      *source,
         &job,
         res,
         &error))
-    g_warning ("NdLiveSink: Error stopping unit %s: %s",
-               unit_name, error ? error->message : "unknown error");
+    {
+      g_autofree gchar *remote = g_dbus_error_get_remote_error (error);
+
+      g_warning ("NdLiveSink: Error stopping unit %s: %s",
+                 req->unit_name, error ? error->message : "unknown error");
+
+      /* A retired sink is out of the display list, so nobody could ask again:
+       * keep asking until the unit is gone (its death watch ends this). */
+      if (g_strcmp0 (remote, "org.freedesktop.systemd1.NoSuchUnit") != 0 &&
+          !g_error_matches (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT))
+        {
+          guint delay = MIN (30u, 1u << MIN (req->attempt, 5u));
+
+          req->attempt++;
+          g_timeout_add_seconds (delay, retry_stop_unit_cb, req);
+          return;
+        }
+    }
   else
     g_debug ("NdLiveSink: StopUnit request for %s returned job %s",
-             unit_name, job ? job : "(none)");
+             req->unit_name, job ? job : "(none)");
+
+  stop_unit_request_free (req);
+}
+
+static void
+send_stop_unit (NdLiveSink *self, StopUnitRequest *req)
+{
+  /* Don't block the daemon main loop on the systemd round trip. */
+  nd_dbus_org_freedesktop_systemd1_manager_call_stop_unit (
+    self->systemd_proxy,
+    req->unit_name,
+    "replace",
+    NULL,
+    on_stop_unit_finished,
+    req);
 }
 
 static void
 nd_live_sink_stop_stream (NdSink *sink)
 {
   NdLiveSink *self = ND_LIVE_SINK (sink);
+  StopUnitRequest *req;
+
+  self->stop_requested = TRUE;
 
   if (!self->unit_name || !*self->unit_name)
     {
@@ -768,16 +1010,10 @@ nd_live_sink_stop_stream (NdSink *sink)
 
   g_debug ("NdLiveSink: stopping unit %s for %s", self->unit_name, self->uuid);
 
-  /* Fire-and-forget: the result is only logged, so don't block the
-   * daemon main loop on the systemd round trip. The callback outlives
-   * the sink safely because it only owns a copy of the unit name. */
-  nd_dbus_org_freedesktop_systemd1_manager_call_stop_unit (
-    self->systemd_proxy,
-    self->unit_name,
-    "replace",
-    NULL,
-    on_stop_unit_finished,
-    g_strdup (self->unit_name));
+  req = g_new0 (StopUnitRequest, 1);
+  g_weak_ref_init (&req->sink, self);
+  req->unit_name = g_strdup (self->unit_name);
+  send_stop_unit (self, req);
 }
 
 static gchar *
@@ -827,6 +1063,7 @@ nd_live_sink_new (const gchar                         *uuid,
                   guint32                              protocol,
                   const gchar                         *unit_name,
                   const gchar                         *stream_instance,
+                  const gchar * const                 *matches,
                   NdDBusOrgFreedesktopSystemd1Manager *systemd_proxy)
 {
   NdLiveSink *self;
@@ -845,6 +1082,14 @@ nd_live_sink_new (const gchar                         *uuid,
   self->protocol = protocol;
   self->unit_name = g_strdup (unit_name);
   self->stream_path = make_stream_path (uuid, stream_instance);
+
+  /* The display's own matches, so the stream groups with it again. */
+  if (matches && matches[0])
+    {
+      self->matches = g_ptr_array_new_with_free_func (g_free);
+      for (guint i = 0; matches[i]; i++)
+        g_ptr_array_add (self->matches, g_strdup (matches[i]));
+    }
 
   if (systemd_proxy)
     self->systemd_proxy = g_object_ref (systemd_proxy);
@@ -901,10 +1146,18 @@ nd_live_sink_new_for_sink (NdSink                              *sink,
   g_autofree gchar *p2p_mac = NULL;
 
   g_autoptr(GPtrArray) source_matches = NULL;
+  g_autofree gchar *uri = NULL;
+  NdSink *source = sink;
   gint protocol = 0;
 
   g_return_val_if_fail (ND_IS_SINK (sink), NULL);
   g_return_val_if_fail (systemd_proxy != NULL, NULL);
+
+  /* A display can still have a live sink selected (an errored one, shown for
+   * a moment), which has no URI to stream to: start from the discovery sink
+   * that would be selected without it. */
+  if (ND_IS_META_SINK (sink))
+    source = nd_meta_sink_get_best_sink_excluding (ND_META_SINK (sink), ND_TYPE_LIVE_SINK);
 
   /* "uuid", "display-name", "matches" and "protocol" are declared on the
    * NdSink interface, so every sink implementation has them. */
@@ -912,7 +1165,6 @@ nd_live_sink_new_for_sink (NdSink                              *sink,
                 "uuid", &uuid,
                 "display-name", &display_name,
                 "matches", &source_matches,
-                "protocol", &protocol,
                 NULL);
 
   if (!uuid || !*uuid)
@@ -921,8 +1173,16 @@ nd_live_sink_new_for_sink (NdSink                              *sink,
       return NULL;
     }
 
-  ip_address = get_optional_string_property (sink, "ip");
-  p2p_mac = get_optional_string_property (sink, "p2p-mac");
+  uri = source ? nd_sink_to_uri (source) : NULL;
+  if (!uri || !*uri)
+    {
+      g_warning ("NdLiveSink: Cannot create live sink - no reachable sink for %s", uuid);
+      return NULL;
+    }
+
+  g_object_get (source, "protocol", &protocol, NULL);
+  ip_address = get_optional_string_property (source, "ip");
+  p2p_mac = get_optional_string_property (source, "p2p-mac");
 
   self = g_object_new (ND_TYPE_LIVE_SINK, NULL);
 
@@ -933,7 +1193,7 @@ nd_live_sink_new_for_sink (NdSink                              *sink,
   self->ip_address = g_strdup (ip_address);
   self->p2p_mac = g_strdup (p2p_mac);
   self->protocol = protocol;
-  self->uri = nd_sink_to_uri (sink);
+  self->uri = g_steal_pointer (&uri);
 
   /* Copy source sink's matches so we group with the original protocol sink */
   if (source_matches && source_matches->len > 0)

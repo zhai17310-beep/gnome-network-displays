@@ -34,6 +34,8 @@ gboolean              nd_meta_sink_remove_sink (NdMetaSink *meta_sink,
                                                 NdSink     *sink);
 gboolean              nd_meta_sink_has_sink (NdMetaSink *meta_sink,
                                              NdSink     *sink);
+NdSink *              nd_meta_sink_get_best_sink_excluding (NdMetaSink *meta_sink,
+                                                            GType       exclude);
 gboolean              nd_meta_sink_matches_sink (NdMetaSink *meta_sink,
                                                  NdSink     *sink);
 
