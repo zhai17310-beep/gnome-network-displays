@@ -338,11 +338,7 @@ nd_dummy_cc_sink_sink_stop_stream (NdSink *sink)
 {
   NdDummyCCSink *self = ND_DUMMY_CC_SINK (sink);
 
-  if (self->http_server)
-    {
-      cc_http_server_finalize (G_OBJECT (self->http_server));
-      self->http_server = NULL;
-    }
+  g_clear_object (&self->http_server);
 
   self->state = ND_SINK_STATE_DISCONNECTED;
   g_object_notify (G_OBJECT (self), "state");

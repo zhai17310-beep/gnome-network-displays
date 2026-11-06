@@ -31,8 +31,12 @@ struct _CcHttpServer
   CcMediaFactory parent_instance;
 
   SoupServer    *server;
+  GMainContext  *context;   /* thread-default context of start_server; Soup and
+                             * the stream-started notification both run here */
   gchar         *remote_address;
   guint          port;
+  GSource       *stream_started_source;
+  gboolean       disposing;
 };
 
 G_DEFINE_TYPE (CcHttpServer, cc_http_server, CC_TYPE_MEDIA_FACTORY)
@@ -73,13 +77,15 @@ cc_http_server_get_property (GObject    *object,
 /* GSTREAMER */
 
 static void
-client_socket_removed_cb (GstElement   *multisocketsink,
-                          GSocket      *socket,
-                          CcHttpServer *self)
+client_socket_removed_cb (GstElement *multisocketsink,
+                          GSocket    *socket,
+                          gpointer    unused)
 {
   gboolean ok;
 
   g_autoptr(GError) err = NULL;
+
+  (void) unused;
 
   /* TODO: using READY or NULL state does not let pipeline start again, needs investigation */
   /*
@@ -98,24 +104,60 @@ client_socket_removed_cb (GstElement   *multisocketsink,
   if (!ok)
     g_warning ("CcHttpServer: Error closing the socket: %s",
                err ? err->message : "none");
+
+  /* Release the connection stolen from Soup in wrote_headers_cb. */
+  g_object_set_data (G_OBJECT (socket), "cc-http-connection", NULL);
 }
 
 /* SOUP SERVER */
 
-static gboolean
-set_ui_streaming_state_cb (CcHttpServer *self)
+static void
+server_weak_free (gpointer data)
 {
-  g_signal_emit_by_name (self, "stream-started");
+  GWeakRef *weak = data;
+
+  g_weak_ref_clear (weak);
+  g_free (weak);
+}
+
+static gboolean
+set_ui_streaming_state_cb (gpointer data)
+{
+  g_autoptr(CcHttpServer) self = g_weak_ref_get (data);
+
+  if (!self)
+    return G_SOURCE_REMOVE;
+
+  g_clear_pointer (&self->stream_started_source, g_source_unref);
+  if (!self->disposing)
+    g_signal_emit_by_name (self, "stream-started");
   return G_SOURCE_REMOVE;
 }
 
 static void
 wrote_headers_cb (SoupServerMessage *msg, CcHttpServer *self)
 {
+  GIOStream *connection;
   GSocket *socket;
   GstElement *multisocketsink;
 
+  if (self->disposing || !CC_MEDIA_FACTORY (self)->pipeline)
+    return;
+
   socket = soup_server_message_get_socket (msg);
+  if (!socket || g_socket_is_closed (socket))
+    return;
+
+  /* multisocketsink streams to this socket from its own thread and
+   * client_socket_removed_cb closes it, so take the connection away from Soup:
+   * otherwise soup_server_disconnect() closes it under the running pipeline,
+   * and every dropped client leaves a dead connection behind in Soup. The
+   * socket holds the connection until multisocketsink removes the socket. */
+  connection = soup_server_message_steal_connection (msg);
+  if (!connection)
+    return;
+  g_object_set_data_full (G_OBJECT (socket), "cc-http-connection",
+                          connection, g_object_unref);
 
   multisocketsink = gst_bin_get_by_name (GST_BIN (CC_MEDIA_FACTORY (self)->pipeline), "cc-multisocketsink");
   g_signal_emit_by_name (multisocketsink, "add", socket);
@@ -124,9 +166,18 @@ wrote_headers_cb (SoupServerMessage *msg, CcHttpServer *self)
   if (!cc_media_factory_set_pipeline_state (CC_MEDIA_FACTORY (self), GST_STATE_PLAYING))
     return;
 
-  g_main_context_invoke (NULL,
-                         G_SOURCE_FUNC (set_ui_streaming_state_cb),
-                         self);
+  if (!self->stream_started_source)
+    {
+      g_autoptr(GSource) source = g_idle_source_new ();
+      GWeakRef *weak = g_new0 (GWeakRef, 1);
+
+      g_weak_ref_init (weak, self);
+      g_source_set_priority (source, G_PRIORITY_DEFAULT);
+      g_source_set_callback (source, set_ui_streaming_state_cb,
+                             weak, server_weak_free);
+      self->stream_started_source = g_source_ref (source);
+      g_source_attach (source, self->context);
+    }
 }
 
 static void
@@ -138,10 +189,16 @@ server_callback (SoupServer        *server,
 {
   GInetSocketAddress *inet_sock_addr = NULL;
 
-  g_autoptr(GInetAddress) inet_addr = NULL;
+  GInetAddress *inet_addr = NULL; /* Borrowed from the message's socket address. */
   gchar *remote_address;
 
-  CcHttpServer *self = (CcHttpServer *) user_data;
+  g_autoptr(CcHttpServer) self = g_weak_ref_get (user_data);
+
+  if (!self || self->disposing)
+    {
+      soup_server_message_set_status (msg, SOUP_STATUS_SERVICE_UNAVAILABLE, NULL);
+      return;
+    }
 
   if (soup_server_message_get_method (msg) != SOUP_METHOD_GET ||
       g_strcmp0 (path, "/") != 0)
@@ -181,7 +238,7 @@ server_callback (SoupServer        *server,
                                          NULL);
   soup_server_message_set_status (msg, SOUP_STATUS_OK, NULL);
 
-  g_signal_connect (G_OBJECT (msg), "wrote-headers", G_CALLBACK (wrote_headers_cb), self);
+  g_signal_connect_object (msg, "wrote-headers", G_CALLBACK (wrote_headers_cb), self, 0);
 }
 
 /* PUBLIC FUNCTIONS */
@@ -189,14 +246,17 @@ server_callback (SoupServer        *server,
 gboolean
 cc_http_server_start_server (CcHttpServer *self, GError **error)
 {
-  g_autoptr(GSList) gslist = NULL;
-  g_autoptr(GUri) soup_uri = NULL;
+  g_autoslist (GUri) gslist = NULL;
+  GUri *soup_uri = NULL;
 
   CcMediaFactory *factory;
   GstElement *multisocketsink;
   gboolean success;
 
   factory = (CcMediaFactory *) self;
+
+  g_clear_pointer (&self->context, g_main_context_unref);
+  self->context = g_main_context_ref_thread_default ();
 
   success = cc_media_factory_create_pipeline (factory);
   if (!success)
@@ -212,7 +272,7 @@ cc_http_server_start_server (CcHttpServer *self, GError **error)
   g_signal_connect (multisocketsink,
                     "client-socket-removed",
                     G_CALLBACK (client_socket_removed_cb),
-                    self);
+                    NULL);
   gst_object_unref (multisocketsink);
 
   self->server = soup_server_new ("server-header",
@@ -235,8 +295,10 @@ cc_http_server_start_server (CcHttpServer *self, GError **error)
 
   g_debug ("CcHttpServer: Listening on port %d", self->port);
 
+  GWeakRef *weak = g_new0 (GWeakRef, 1);
+  g_weak_ref_init (weak, self);
   soup_server_add_handler (self->server, NULL,
-                           server_callback, self, NULL);
+                           server_callback, weak, server_weak_free);
 
   return TRUE;
 }
@@ -251,19 +313,37 @@ cc_http_server_new (gchar *remote_address)
   return g_steal_pointer (&self);
 }
 
-void
+static void
+cc_http_server_dispose (GObject *object)
+{
+  CcHttpServer *self = CC_HTTP_SERVER (object);
+
+  self->disposing = TRUE;
+  if (self->stream_started_source)
+    {
+      g_source_destroy (self->stream_started_source);
+      g_clear_pointer (&self->stream_started_source, g_source_unref);
+    }
+
+  if (self->server)
+    {
+      soup_server_remove_handler (self->server, NULL);
+      soup_server_disconnect (self->server);
+      g_clear_object (&self->server);
+    }
+
+  G_OBJECT_CLASS (cc_http_server_parent_class)->dispose (object);
+}
+
+static void
 cc_http_server_finalize (GObject *object)
 {
-  CcHttpServer *self;
+  CcHttpServer *self = CC_HTTP_SERVER (object);
 
   g_debug ("CcHttpServer: Finalizing");
 
-  self = CC_HTTP_SERVER (object);
-
-  if (SOUP_IS_SERVER (self->server))
-    soup_server_remove_handler (self->server, NULL);
-
   g_clear_pointer (&self->remote_address, g_free);
+  g_clear_pointer (&self->context, g_main_context_unref);
 
   G_OBJECT_CLASS (cc_http_server_parent_class)->finalize (object);
 }
@@ -287,6 +367,7 @@ cc_http_server_class_init (CcHttpServerClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->get_property = cc_http_server_get_property;
+  object_class->dispose = cc_http_server_dispose;
   object_class->finalize = cc_http_server_finalize;
 
   props[PROP_PORT] = g_param_spec_uint ("port",
@@ -304,7 +385,7 @@ cc_http_server_class_init (CcHttpServerClass *klass)
                   G_TYPE_NONE, 0);
 }
 
-void
+static void
 cc_http_server_init (CcHttpServer *self)
 {
 }

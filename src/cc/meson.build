@@ -52,3 +52,13 @@ comm_cleanup_test = executable(
   include_directories: include_directories('..'),
 )
 test('cc-comm-cleanup', comm_cleanup_test, timeout: 10)
+
+# Exercise actual Soup listener and queued callback teardown on loopback.
+# Like the test above, it #includes the unit it tests (cc-http-server.c).
+http_lifetime_test = executable(
+  'test-cc-http-lifetime', '../../tests/test-cc-http-lifetime.c', '../nd-media-encoders.c',
+  dependencies: cc_deps,
+  link_with: cc_cast_channel,
+  include_directories: include_directories('..'),
+)
+test('cc-http-lifetime', http_lifetime_test, timeout: 30)

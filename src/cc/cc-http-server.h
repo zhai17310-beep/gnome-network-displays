@@ -38,11 +38,7 @@ gboolean cc_http_server_lookup_encoders (CcHttpServer *self,
                                          GStrv        *missing_audio,
                                          GStrv        *missing_muxer);
 
-void cc_http_server_set_pipeline_state (CcHttpServer *self,
-                                        GstState      state);
-
 gboolean cc_http_server_start_server (CcHttpServer *self,
                                       GError      **error);
-void cc_http_server_finalize (GObject *object);
 
 G_END_DECLS
