@@ -177,13 +177,14 @@ gnome_nd_app_sources = [
   'daemon/nd-config.c',
 ]
 
-gnome_nd_app_sources += gnome.compile_resources(
+gnome_nd_app_resources = gnome.compile_resources(
   'gnome-nd-app-resources',
   'app/gnome-network-displays.gresource.xml',
   extra_args: ['--sourcedir', meson.current_source_dir() / 'app'],
   c_name: 'gnome_screencast'
 )
 
+gnome_nd_app_sources += gnome_nd_app_resources
 gnome_nd_app_sources += gnome_nd_common_sources
 
 gnome_nd_app_deps = []
@@ -296,4 +297,17 @@ if build_daemon
     build_by_default: false,
   )
   test('discovery-manager', discovery_manager_test, timeout: 120)
+endif
+
+if build_app
+  # The app window with synthetic sinks; skips without a display.
+  discovery_window_test = executable(
+    'test-discovery-window', '../tests/test-discovery-window.c', 'daemon/nd-config.c',
+    gnome_nd_common_sources, gnome_nd_app_resources,
+    dependencies: gnome_nd_common_deps,
+    link_with: [wfd_server, cc_cast_channel, ap_lib],
+    include_directories: include_directories('.'),
+    build_by_default: false,
+  )
+  test('discovery-window', discovery_window_test, timeout: 60)
 endif

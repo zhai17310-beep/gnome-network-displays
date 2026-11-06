@@ -1795,6 +1795,9 @@ window_start_stream (NdWindow *self, NdSinkEntry *entry)
   /* Set streaming entry before starting so state handler can find it */
   self->streaming_entry = entry;
 
+  /* Pause before invoking a sink: connection setup may run synchronously. */
+  g_object_set (self->meta_provider, "discover", FALSE, NULL);
+
   /* Start streaming */
   entry->stream_sink = nd_sink_start_stream (entry->sink);
   if (!entry->stream_sink)
@@ -1803,6 +1806,7 @@ window_start_stream (NdWindow *self, NdSinkEntry *entry)
 
       g_warning ("NdWindow: Failed to start stream!");
       self->streaming_entry = NULL;
+      g_object_set (self->meta_provider, "discover", TRUE, NULL);
 
       g_object_get (entry->sink, "display-name", &name, NULL);
       nd_window_show_toast (self,
@@ -1846,6 +1850,7 @@ window_start_stream (NdWindow *self, NdSinkEntry *entry)
         nd_sink_stop_stream (entry->stream_sink);
         g_clear_object (&entry->stream_sink);
         self->streaming_entry = NULL;
+        g_object_set (self->meta_provider, "discover", TRUE, NULL);
         update_sink_row (self, entry);
         return;
       }
@@ -1873,9 +1878,6 @@ window_start_stream (NdWindow *self, NdSinkEntry *entry)
                              (GCallback) on_ap_pin_required,
                              self,
                              0);
-
-  /* Disable discovery while streaming */
-  g_object_set (self->meta_provider, "discover", FALSE, NULL);
 
   /* Update UI */
   update_sink_row (self, entry);
