@@ -129,6 +129,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   GstElement *scale;
   GstElement *sinkfilter;
   GstElement *convert;
+  GstElement *convertfilter = NULL;
   GstElement *queue_pre_encoder;
   GstElement *encoder;
   GstElement *encoder_elem;
@@ -136,6 +137,8 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   GstElement *parse;
   GstElement *codecfilter;
   GstElement *queue_mpegmux_video;
+  WfdGstElement encoder_impl = wfd_media_factory_profiles[self->factory_profile].video_encoder;
+  gboolean va_postproc = FALSE;
 
   gboolean success = TRUE;
 
@@ -144,7 +147,19 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   g_assert (source);
   success &= gst_bin_add (bin, source);
 
-  scale = gst_element_factory_make ("videoscale", "wfd-scale");
+  /* With the VA encoder, scale on the GPU (vapostproc) and hand the encoder
+   * VA surfaces, rather than scaling on the CPU and uploading the result.
+   * videoconvert then runs before the scaler and only turns the screen's
+   * BGRx into NV12: vapostproc fed BGRx straight from intervideosrc fails
+   * ("invalid video buffer") or repeats frames when intervideosrc switches
+   * from its initial 320x240 black frames to the screencast. */
+  if (encoder_impl == ELEMENT_VAH264)
+    {
+      scale = gst_element_factory_make ("vapostproc", "wfd-scale");
+      va_postproc = scale != NULL;
+    }
+  if (!va_postproc)
+    scale = gst_element_factory_make ("videoscale", "wfd-scale");
   g_object_set (scale,
                 "qos", TRUE,
                 NULL);
@@ -155,6 +170,11 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                               "width", G_TYPE_INT, 1920,
                               "height", G_TYPE_INT, 1080,
                               NULL);
+  if (va_postproc)
+    {
+      gst_caps_set_features (caps, 0, gst_caps_features_new ("memory:VAMemory", NULL));
+      gst_caps_set_simple (caps, "format", G_TYPE_STRING, "NV12", NULL);
+    }
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -168,6 +188,19 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
   success &= gst_bin_add (bin, convert);
 
+  if (va_postproc)
+    {
+      caps = gst_caps_new_simple ("video/x-raw",
+                                  "format", G_TYPE_STRING, "NV12",
+                                  NULL);
+      convertfilter = gst_element_factory_make ("capsfilter", "wfd-convertfilter");
+      success &= gst_bin_add (bin, convertfilter);
+      g_object_set (convertfilter,
+                    "caps", caps,
+                    NULL);
+      g_clear_pointer (&caps, gst_caps_unref);
+    }
+
   queue_pre_encoder = gst_element_factory_make ("queue", "wfd-pre-encoder-queue");
   g_object_set (queue_pre_encoder,
                 "max-size-buffers", (guint) 1,
@@ -175,7 +208,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
   success &= gst_bin_add (bin, queue_pre_encoder);
 
-  switch (wfd_media_factory_profiles[self->factory_profile].video_encoder)
+  switch (encoder_impl)
     {
     case ELEMENT_OPENH264:
       encoder = gst_element_factory_make ("openh264enc", "wfd-encoder");
@@ -218,7 +251,11 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
       success &= gst_bin_add (bin, encoder);
       g_object_set (encoder,
                     "qos", TRUE,
+                    "rate-control", 2, /* constant bitrate */
                     "key-int-max", 30,
+                    "b-frames", 0,
+                    "ref-frames", 1,
+                    "target-usage", 7, /* fastest */
                     "num-slices", 1,
                     "cabac", FALSE,
                     "dct8x8", FALSE,
@@ -271,7 +308,7 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
     default:
       g_assert_not_reached ();
     }
-  g_object_set_data (G_OBJECT (encoder_elem), "wfd-encoder-impl", GINT_TO_POINTER (wfd_media_factory_profiles[self->factory_profile].video_encoder));
+  g_object_set_data (G_OBJECT (encoder_elem), "wfd-encoder-impl", GINT_TO_POINTER (encoder_impl));
 
   encoding_perf = gst_element_factory_make ("identity", "wfd-measure-encoder-realtime");
   success &= gst_bin_add (bin, encoding_perf);
@@ -310,10 +347,20 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 "max-size-time", 500 * GST_MSECOND,
                 NULL);
 
-  success &= gst_element_link_many (source,
-                                    scale,
-                                    sinkfilter,
-                                    convert,
+  if (va_postproc)
+    success &= gst_element_link_many (source,
+                                      convert,
+                                      convertfilter,
+                                      scale,
+                                      sinkfilter,
+                                      NULL);
+  else
+    success &= gst_element_link_many (source,
+                                      scale,
+                                      sinkfilter,
+                                      convert,
+                                      NULL);
+  success &= gst_element_link_many (va_postproc ? sinkfilter : convert,
                                     queue_pre_encoder,
                                     encoder,
                                     encoding_perf,
@@ -568,13 +615,17 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_clear_pointer (&caps, gst_caps_unref);
     }
 
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
-                              "width", G_TYPE_INT, resolution->width,
-                              "height", G_TYPE_INT, resolution->height,
-                              NULL);
-
+  /* Keep the memory feature and format the sink filter was created with
+   * (VA memory and NV12 in front of the VA encoder); only change the size. */
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
+  g_object_get (sinkfilter, "caps", &caps, NULL);
+  caps = gst_caps_make_writable (caps);
+  gst_caps_set_simple (caps,
+                       "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
+                       "width", G_TYPE_INT, resolution->width,
+                       "height", G_TYPE_INT, resolution->height,
+                       NULL);
+
   g_object_set (sinkfilter,
                 "caps", caps,
                 NULL);
