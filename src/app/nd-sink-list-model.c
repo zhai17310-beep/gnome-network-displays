@@ -55,7 +55,10 @@ nd_sink_list_model_get_item (GListModel *list,
 {
   NdSinkListModel *self = ND_SINK_LIST_MODEL (list);
 
-  return g_list_nth_data (self->list, position);
+  gpointer item = g_list_nth_data (self->list, position);
+
+  /* GListModel::get_item is (transfer full) */
+  return item ? g_object_ref (item) : NULL;
 }
 
 static void

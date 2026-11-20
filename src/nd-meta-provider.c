@@ -75,9 +75,10 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
 
       while (meta_sinks->len > 0)
         {
-          NdMetaSink *merge_meta;
+          g_autoptr(NdMetaSink) merge_meta = NULL;
           NdSink *merge_sink;
-          merge_meta = g_ptr_array_remove_index_fast (meta_sinks, 0);
+          /* keep merge_meta alive after removing it from the internal list */
+          merge_meta = g_object_ref (g_ptr_array_remove_index_fast (meta_sinks, 0));
           g_debug ("NdMetaProvider: Removing previous meta sink from internal list");
           if (!g_ptr_array_remove (meta_provider->sinks, merge_meta))
             g_warning ("NdMetaProvider: Could not remove previous meta sink from internal list!");
@@ -110,7 +111,7 @@ static void
 provider_sink_removed_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider *provider)
 {
   g_autoptr(GPtrArray) sink_matches = NULL;
-  NdMetaSink *meta_sink = NULL;
+  g_autoptr(NdMetaSink) meta_sink = NULL;
   guint idx = 0;
 
   g_debug ("NdMetaProvider: provider sink removed cb");
