@@ -59,10 +59,11 @@ static const WfdResolution vesa_resolutions[] = {
   {1600, 1200, 30, FALSE},
   {1600, 1200, 60, FALSE},
   {1680, 1024, 30, FALSE},
-  {1680, 1024, 30, FALSE},
+  {1680, 1024, 60, FALSE},
   {1680, 1050, 30, FALSE},
   {1680, 1050, 60, FALSE},
   {1920, 1200, 30, FALSE},
+  {1920, 1200, 60, FALSE},
   {2560, 1440, 30, FALSE},
   {2560, 1440, 60, FALSE},
   {2560, 1600, 30, FALSE},
@@ -193,9 +194,9 @@ sup_for_resolution (gint table, const WfdResolution *resolution)
 
       /* Unsigned shift: `1 << i` would be undefined at bit 31 (signed overflow)
        * and bit 32. Bit >= 32 is not representable in the 32-bit WFD support
-       * field at all (only the 33rd VESA entry, 2560x1600@60, is that high), so
-       * report "unsupported" and let the caller fall back rather than emit a
-       * garbage bit. */
+       * field at all (the VESA 2560x1600 entries are that high), so report
+       * "unsupported" and let the caller fall back rather than emit a garbage
+       * bit. */
       if (i >= 32)
         return 0;
       return (guint32) 1U << i;
