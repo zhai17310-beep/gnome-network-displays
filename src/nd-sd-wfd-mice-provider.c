@@ -203,6 +203,14 @@ extract_ip_from_services (sd_json_variant *services_array)
   return ipv6;
 }
 
+/* A sink is busy from the moment a connection is attempted until it is
+ * disconnected again or failed. */
+static gboolean
+sink_state_is_active (gint state)
+{
+  return state != ND_SINK_STATE_DISCONNECTED && state != ND_SINK_STATE_ERROR;
+}
+
 /* ---------------- Sink comparison (same as Avahi provider) ---------------- */
 
 static gboolean
@@ -398,8 +406,22 @@ resolve_sink_cb (GObject      *source,
                           g_strdup (p2p_mac ? p2p_mac : ""),
                           ifindex_copy);
 
+  guint idx;
   if (g_ptr_array_find_with_equal_func (provider->sinks, sink,
-                                        (GEqualFunc) compare_sinks, NULL)) {
+                                        (GEqualFunc) compare_sinks, &idx)) {
+    NdWFDMiceSink *existing = g_ptr_array_index (provider->sinks, idx);
+    gpointer handler_ptr = g_hash_table_lookup (provider->pending_removal, existing);
+
+    /* The service was withdrawn while streaming and is back now, so the
+     * existing sink must not be removed once streaming ends. */
+    if (handler_ptr)
+      {
+        g_debug ("NdSdWfdMiceProvider: sink \"%s\" reappeared, cancelling pending removal",
+                 name_copy);
+        g_signal_handler_disconnect (existing, GPOINTER_TO_UINT (handler_ptr));
+        g_hash_table_remove (provider->pending_removal, existing);
+      }
+
     g_debug ("NdSdWfdMiceProvider: duplicate sink \"%s\" on ifindex %d — not adding",
              name_copy, ifindex_copy);
     g_object_unref (sink);
@@ -472,7 +494,7 @@ handle_removed (NdSdWfdMiceProvider *provider,
       {
         /* Do not remove sinks that are actively trying to stream or streaming.
          * Instead, mark them for deferred removal when streaming ends. */
-        if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
+        if (sink_state_is_active (sink_state))
           {
             /* Check if already pending removal */
             if (g_hash_table_contains (provider->pending_removal, sink))
@@ -577,7 +599,7 @@ sink_state_changed_cb (GObject    *object,
            (void *)sink, sink_name ? sink_name : "(null)", sink_state, sink_state);
 
   /* Only proceed if no longer in streaming states */
-  if (sink_state == ND_SINK_STATE_WAIT_STREAMING || sink_state == ND_SINK_STATE_STREAMING)
+  if (sink_state_is_active (sink_state))
     {
       g_free (sink_name);
       return;
