@@ -319,8 +319,8 @@ wfd_client_handle_response (GstRTSPClient * client, GstRTSPContext *ctx)
       g_debug ("WfdClient: GET_PARAMS done");
       wfd_params_from_sink (self->params, ctx->response->body, ctx->response->body_size);
 
-      /* XXX: Pick the better profile if we have an encoder that supports it! */
-      wfd_client_select_codec_and_resolution (self, WFD_H264_PROFILE_BASE);
+      /* Falls back to the sink's first codec if it does not offer High. */
+      wfd_client_select_codec_and_resolution (self, WFD_H264_PROFILE_HIGH);
 
       g_idle_add (wfd_client_idle_set_params, g_object_ref (self));
       break;
