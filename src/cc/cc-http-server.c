@@ -16,6 +16,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <string.h>
+
 #include "cc-http-server.h"
 #include "cc-common.h"
 
@@ -180,6 +182,38 @@ wrote_headers_cb (SoupServerMessage *msg, CcHttpServer *self)
     }
 }
 
+/* Whether @address is the receiver's, also when the dual-stack listener
+ * reports an IPv4 peer as an IPv4-mapped IPv6 address. */
+static gboolean
+cc_http_server_is_receiver (CcHttpServer *self, GInetAddress *address)
+{
+  static const guint8 v4_mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+  g_autoptr(GInetAddress) receiver = NULL;
+  g_autoptr(GInetAddress) unmapped = NULL;
+
+  if (self->remote_address == NULL)
+    return FALSE;
+
+  receiver = g_inet_address_new_from_string (self->remote_address);
+  if (receiver == NULL)
+    return FALSE;
+
+  if (g_inet_address_equal (address, receiver))
+    return TRUE;
+
+  if (g_inet_address_get_family (address) == G_SOCKET_FAMILY_IPV6 &&
+      g_inet_address_get_family (receiver) == G_SOCKET_FAMILY_IPV4 &&
+      memcmp (g_inet_address_to_bytes (address), v4_mapped_prefix, sizeof (v4_mapped_prefix)) == 0)
+    {
+      unmapped = g_inet_address_new_from_bytes (g_inet_address_to_bytes (address) + sizeof (v4_mapped_prefix),
+                                                G_SOCKET_FAMILY_IPV4);
+      return g_inet_address_equal (unmapped, receiver);
+    }
+
+  return FALSE;
+}
+
 static void
 server_callback (SoupServer        *server,
                  SoupServerMessage *msg,
@@ -188,9 +222,6 @@ server_callback (SoupServer        *server,
                  gpointer           user_data)
 {
   GInetSocketAddress *inet_sock_addr = NULL;
-
-  GInetAddress *inet_addr = NULL; /* Borrowed from the message's socket address. */
-  gchar *remote_address;
 
   g_autoptr(CcHttpServer) self = g_weak_ref_get (user_data);
 
@@ -214,22 +245,14 @@ server_callback (SoupServer        *server,
       return;
     }
 
-  inet_addr = g_inet_socket_address_get_address (inet_sock_addr);
-  remote_address = g_inet_address_to_string (inet_addr);
-
-  /* TODO: debugging */
-#if 0
-  /* only allow connections from the connected Chromecast */
-  /* allow access to all the devices through the dummy sink */
-  if (g_strcmp0 (self->remote_address, remote_address) != 0 && g_strcmp0 (self->remote_address, "dummy-sink") != 0)
+  /* Serve the screen only to the receiver we cast to; the dummy sink serves
+   * any local test player. */
+  if (g_strcmp0 (self->remote_address, "dummy-sink") != 0 &&
+      !cc_http_server_is_receiver (self, g_inet_socket_address_get_address (inet_sock_addr)))
     {
       soup_server_message_set_status (msg, SOUP_STATUS_FORBIDDEN, NULL); /* 403 */
-      g_clear_pointer (&remote_address, g_free);
       return;
     }
-#endif
-
-  g_clear_pointer (&remote_address, g_free);
 
   soup_message_headers_set_encoding (soup_server_message_get_response_headers (msg),
                                      SOUP_ENCODING_EOF);

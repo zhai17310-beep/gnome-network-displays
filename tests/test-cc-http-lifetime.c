@@ -24,6 +24,7 @@ typedef struct
   gint               ready, request_seen, wrote_headers, disposed, finalized, destroyed, late_done, streamed;
   gboolean           retain_soup;
   gboolean           destroy_in_headers;
+  const gchar       *receiver;
 } Fixture;
 
 static void
@@ -133,7 +134,7 @@ serve (gpointer data)
   f->context = g_main_context_new ();
   g_main_context_push_thread_default (f->context);
   f->loop = g_main_loop_new (f->context, FALSE);
-  f->server = cc_http_server_new ("127.0.0.1");
+  f->server = cc_http_server_new ((gchar *) (f->receiver ? f->receiver : "127.0.0.1"));
   /* The factory lookup also accepts the audio-only fallback, so the test runs
    * without an H.264 encoder too. */
   g_assert_true (cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (f->server), PROFILE_LAST,
@@ -477,6 +478,56 @@ no_source_fails (void)
   g_assert_null (CC_MEDIA_FACTORY (server)->pipeline);
 }
 
+/* Only the receiver being cast to may fetch the stream. */
+static void
+foreign_peer_refused (void)
+{
+  if (!require_loopback ())
+    return;
+
+  Fixture *f = g_new0 (Fixture, 1);
+  const char *text = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  char response[2048] = {0};
+  int fd;
+
+  f->receiver = "192.0.2.7";
+  f->thread = g_thread_new ("http-lifetime", serve, f);
+  wait_flag (&f->ready);
+  fd = connect_loopback (AF_INET, f->port);
+  g_assert_cmpint (fd, >=, 0);
+  g_assert_cmpint (send (fd, text, strlen (text), 0), ==, strlen (text));
+  g_assert_cmpint (recv (fd, response, sizeof response - 1, 0), >, 0);
+  g_assert_true (g_str_has_prefix (response, "HTTP/1.1 403"));
+  g_assert_cmpint (g_atomic_int_get (&f->streamed), ==, 0);
+  close (fd);
+  fixture_destroy_server (f);
+  fixture_free (f);
+}
+
+static void
+receiver_address_match (void)
+{
+  g_autoptr(CcHttpServer) server = cc_http_server_new ("127.0.0.1");
+  const struct
+  {
+    const gchar *peer;
+    gboolean     match;
+  } cases[] = {
+    { "127.0.0.1", TRUE },
+    { "::ffff:127.0.0.1", TRUE },
+    { "127.0.0.2", FALSE },
+    { "::ffff:127.0.0.2", FALSE },
+    { "::1", FALSE },
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      g_autoptr(GInetAddress) peer = g_inet_address_new_from_string (cases[i].peer);
+
+      g_assert_cmpint (cc_http_server_is_receiver (server, peer), ==, cases[i].match);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -489,5 +540,7 @@ main (int argc, char **argv)
   g_test_add_func ("/cc-http-lifetime/queued-notification-cancelled", queued_notification);
   g_test_add_func ("/cc-http-lifetime/normal-request", normal_request);
   g_test_add_func ("/cc-http-lifetime/no-source-fails", no_source_fails);
+  g_test_add_func ("/cc-http-lifetime/foreign-peer-refused", foreign_peer_refused);
+  g_test_add_func ("/cc-http-lifetime/receiver-address-match", receiver_address_match);
   return g_test_run ();
 }
