@@ -949,15 +949,12 @@ cc_ctrl_handle_receiver_status (CcCtrl *ctrl, JsonParser *parser)
 
           if (!cc_ctrl_app_init (ctrl, &error))
             {
-              if (!error)
+              /* A failed send has already closed the connection. */
+              if (error)
                 {
-                  error = g_error_new (CC_ERROR,
-                                       CC_ERROR_APP_COMMUNICATION_FAILED,
-                                       "Could not initialize \"%s\" app",
-                                       target_app);
+                  g_warning ("CcCtrl: %s", error->message);
+                  cc_ctrl_close_connection (ctrl, error);
                 }
-              g_warning ("CcCtrl: %s", error->message);
-              cc_ctrl_close_connection (ctrl, error);
               return;
             }
 
