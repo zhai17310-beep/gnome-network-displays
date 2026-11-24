@@ -42,8 +42,8 @@ enum {
 
 static guint signals[NR_SIGNALS];
 
-GstBin *
-cc_media_factory_create_video_element (CcMediaFactory *self)
+static GstBin *
+cc_media_factory_create_video_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstBin) bin = NULL;
   g_autoptr(GstCaps) caps = NULL;
@@ -253,13 +253,17 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                              GST_DEBUG_GRAPH_SHOW_ALL,
                              "cc-video-encoder-bin");
   if (!success)
-    g_error ("CcMediaFactory: Error creating a video element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped as \"cc-video-encoder-bin\".");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not build the video encoding pipeline (dumped as \"cc-video-encoder-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return NULL;
+    }
 
   return (GstBin *) g_steal_pointer (&bin);
 }
 
-GstBin *
-cc_media_factory_create_audio_element (CcMediaFactory *self)
+static GstBin *
+cc_media_factory_create_audio_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstElement) audio_source = NULL;
   g_autoptr(GstCaps) caps = NULL;
@@ -356,17 +360,20 @@ cc_media_factory_create_audio_element (CcMediaFactory *self)
       GST_DEBUG_BIN_TO_DOT_FILE (bin,
                                  GST_DEBUG_GRAPH_SHOW_ALL,
                                  "cc-audio-encoder-bin");
-      g_error ("CcMediaFactory: Error creating an audio element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped at \"cc-audio-encoder-bin\".");
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not build the audio encoding pipeline (dumped as \"cc-audio-encoder-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return NULL;
     }
 
   return (GstBin *) g_steal_pointer (&bin);
 }
 
-static void
-cc_media_factory_create_element (CcMediaFactory *self)
+static gboolean
+cc_media_factory_create_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstBin) video_pipeline = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
+  g_autoptr(GError) local_error = NULL;
 
   GstBin *bin;
 
@@ -378,16 +385,28 @@ cc_media_factory_create_element (CcMediaFactory *self)
 
   bin = GST_BIN (self->pipeline);
 
-  video_pipeline = cc_media_factory_create_video_element (self);
-  if (video_pipeline != NULL)
-    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (video_pipeline)));
-
-  audio_pipeline = cc_media_factory_create_audio_element (self);
-  if (audio_pipeline != NULL)
-    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
+  /* A NULL bin without an error means the profile or the source provides no
+   * such stream. */
+  video_pipeline = cc_media_factory_create_video_element (self, &local_error);
+  if (local_error == NULL)
+    audio_pipeline = cc_media_factory_create_audio_element (self, &local_error);
+  if (local_error != NULL)
+    {
+      g_propagate_error (error, g_steal_pointer (&local_error));
+      return FALSE;
+    }
 
   if (video_pipeline == NULL && audio_pipeline == NULL)
-    g_error ("CcMediaFactory: Error creating the media encoding pipeline, no video or audio pipeline was created.");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "No video or audio stream could be set up for the media pipeline");
+      return FALSE;
+    }
+
+  if (video_pipeline != NULL)
+    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (video_pipeline)));
+  if (audio_pipeline != NULL)
+    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
 
   switch (cc_media_factory_profiles[self->factory_profile].muxer)
     {
@@ -417,12 +436,20 @@ cc_media_factory_create_element (CcMediaFactory *self)
       g_assert_not_reached ();
     }
 
-  success &= gst_bin_add (bin, muxer);
-
   queue_post_muxer = gst_element_factory_make ("queue", "cc-queue-post-muxer");
-  success &= gst_bin_add (bin, queue_post_muxer);
-
   multisocketsink = gst_element_factory_make ("multisocketsink", "cc-multisocketsink");
+  if (!muxer || !queue_post_muxer || !multisocketsink)
+    {
+      g_clear_pointer (&muxer, gst_object_unref);
+      g_clear_pointer (&queue_post_muxer, gst_object_unref);
+      g_clear_pointer (&multisocketsink, gst_object_unref);
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not create the muxer, queue or multisocketsink element");
+      return FALSE;
+    }
+
+  success &= gst_bin_add (bin, muxer);
+  success &= gst_bin_add (bin, queue_post_muxer);
   success &= gst_bin_add (bin, multisocketsink);
 
   g_object_set (multisocketsink,
@@ -447,9 +474,14 @@ cc_media_factory_create_element (CcMediaFactory *self)
                              "nd-cc-bin");
 
   if (!success)
-    g_error ("CcMediaFactory: Error creating a muxer element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped at \"nd-cc-bin.dot\".");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not link the media pipeline (dumped as \"nd-cc-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return FALSE;
+    }
 
   g_debug ("CcMediaFactory: Successfully created the media pipeline");
+  return TRUE;
 }
 
 /* TODO: pipeline configuration */
@@ -658,12 +690,16 @@ cc_media_factory_gst_bus_message_cb (GstBus *bus, GstMessage *msg, CcMediaFactor
 }
 
 gboolean
-cc_media_factory_create_pipeline (CcMediaFactory *self)
+cc_media_factory_create_pipeline (CcMediaFactory *self, GError **error)
 {
   GstBus *bus;
 
   self->pipeline = gst_pipeline_new ("nd-cc-pipeline");
-  cc_media_factory_create_element (self);
+  if (!cc_media_factory_create_element (self, error))
+    {
+      gst_clear_object (&self->pipeline);
+      return FALSE;
+    }
 
   bus = gst_element_get_bus (self->pipeline);
   gst_bus_add_signal_watch (bus);
@@ -674,7 +710,14 @@ cc_media_factory_create_pipeline (CcMediaFactory *self)
                     G_CALLBACK (cc_media_factory_gst_bus_message_cb),
                     self);
 
-  return cc_media_factory_set_pipeline_state (self, GST_STATE_READY);
+  if (!cc_media_factory_set_pipeline_state (self, GST_STATE_READY))
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not prepare the media pipeline");
+      return FALSE;
+    }
+
+  return TRUE;
 }
 
 CcMediaFactory *

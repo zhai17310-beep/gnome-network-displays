@@ -134,7 +134,10 @@ serve (gpointer data)
   g_main_context_push_thread_default (f->context);
   f->loop = g_main_loop_new (f->context, FALSE);
   f->server = cc_http_server_new ("127.0.0.1");
-  g_assert_true (cc_http_server_lookup_encoders (f->server, &video, &audio, &muxer));
+  /* The factory lookup also accepts the audio-only fallback, so the test runs
+   * without an H.264 encoder too. */
+  g_assert_true (cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (f->server), PROFILE_LAST,
+                                                   &video, &audio, &muxer));
   g_strfreev (video);
   g_strfreev (audio);
   g_strfreev (muxer);
@@ -450,6 +453,30 @@ normal_request (void)
   fixture_free (f);
 }
 
+/* Without any source to encode, starting the server reports an error instead
+ * of aborting the process. */
+static void
+no_source_fails (void)
+{
+  g_autoptr(CcHttpServer) server = cc_http_server_new ("127.0.0.1");
+  g_autoptr(GError) error = NULL;
+  GStrv video = NULL, audio = NULL, muxer = NULL;
+
+  if (!cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (server), PROFILE_AUDIO_VORBIS,
+                                         &video, &audio, &muxer))
+    {
+      g_strfreev (video);
+      g_strfreev (audio);
+      g_strfreev (muxer);
+      g_test_skip ("No Vorbis/WebM elements installed");
+      return;
+    }
+
+  g_assert_false (cc_http_server_start_server (server, &error));
+  g_assert_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED);
+  g_assert_null (CC_MEDIA_FACTORY (server)->pipeline);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -461,5 +488,6 @@ main (int argc, char **argv)
   g_test_add_func ("/cc-http-lifetime/late-message-safe", late_message);
   g_test_add_func ("/cc-http-lifetime/queued-notification-cancelled", queued_notification);
   g_test_add_func ("/cc-http-lifetime/normal-request", normal_request);
+  g_test_add_func ("/cc-http-lifetime/no-source-fails", no_source_fails);
   return g_test_run ();
 }

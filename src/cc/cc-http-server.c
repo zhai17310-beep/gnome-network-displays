@@ -247,6 +247,7 @@ gboolean
 cc_http_server_start_server (CcHttpServer *self, GError **error)
 {
   g_autoslist (GUri) gslist = NULL;
+  g_autoptr(GError) local_error = NULL;
   GUri *soup_uri = NULL;
 
   CcMediaFactory *factory;
@@ -258,13 +259,13 @@ cc_http_server_start_server (CcHttpServer *self, GError **error)
   g_clear_pointer (&self->context, g_main_context_unref);
   self->context = g_main_context_ref_thread_default ();
 
-  success = cc_media_factory_create_pipeline (factory);
+  success = cc_media_factory_create_pipeline (factory, &local_error);
   if (!success)
     {
       g_set_error (error,
                    CC_ERROR,
                    CC_ERROR_GST_PIPELINE_CREATION_FAILED,
-                   "Unable to create the pipeline.");
+                   "Unable to create the pipeline: %s", local_error->message);
       return FALSE;
     }
 
@@ -279,13 +280,13 @@ cc_http_server_start_server (CcHttpServer *self, GError **error)
                                   "simple-httpd ",
                                   NULL);
 
-  success = soup_server_listen_all (self->server, 0, 0, error);
+  success = soup_server_listen_all (self->server, 0, 0, &local_error);
   if (!success)
     {
       g_set_error (error,
                    CC_ERROR,
                    CC_ERROR_HTTP_SERVER_LISTEN_FAILED,
-                   "Failed to start the HTTP server");
+                   "Failed to start the HTTP server: %s", local_error->message);
       return FALSE;
     }
 
@@ -354,11 +355,25 @@ cc_http_server_lookup_encoders (CcHttpServer *self,
                                 GStrv        *missing_audio,
                                 GStrv        *missing_muxer)
 {
-  return cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (self),
-                                           PROFILE_LAST,
-                                           missing_video,
-                                           missing_audio,
-                                           missing_muxer);
+  if (!cc_media_factory_lookup_encoders (CC_MEDIA_FACTORY (self),
+                                         PROFILE_LAST,
+                                         missing_video,
+                                         missing_audio,
+                                         missing_muxer))
+    return FALSE;
+
+  /* Casting the screen needs video: an audio-only fallback means a missing
+   * video encoder, not a working profile. */
+  if (cc_media_factory_profiles[CC_MEDIA_FACTORY (self)->factory_profile].video_encoder == ELEMENT_VIDEO_NONE)
+    {
+      const gchar *missing[] = { "x264enc", NULL };
+
+      g_strfreev (*missing_video);
+      *missing_video = g_strdupv ((gchar **) missing);
+      return FALSE;
+    }
+
+  return TRUE;
 }
 
 static void

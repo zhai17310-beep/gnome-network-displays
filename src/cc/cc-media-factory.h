@@ -146,7 +146,8 @@ gboolean cc_media_factory_lookup_encoders (CcMediaFactory *self,
 
 gboolean cc_media_factory_set_pipeline_state (CcMediaFactory *self,
                                               GstState        state);
-gboolean cc_media_factory_create_pipeline (CcMediaFactory *self);
+gboolean cc_media_factory_create_pipeline (CcMediaFactory *self,
+                                           GError        **error);
 
 /* Apply an output resolution: before the pipeline exists it configures
  * the initial caps; afterwards it updates the running pipeline. */
