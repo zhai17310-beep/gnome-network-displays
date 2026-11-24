@@ -25,7 +25,7 @@ static void cc_comm_close_connection (CcComm *comm,
 /* DEBUG HEX DUMP */
 
 static void
-cc_comm_dump_message (gchar *msg_head, GByteArray *arr)
+cc_comm_dump_message (const gchar *msg_head, const guint8 *data, gsize len)
 {
 #if 0
   g_autoptr(GString) line = NULL;
@@ -34,9 +34,9 @@ cc_comm_dump_message (gchar *msg_head, GByteArray *arr)
 
   line = g_string_new ("");
   /* Dump the buffer. */
-  for (gint i = 0; i < arr->len; i++)
+  for (gsize i = 0; i < len; i++)
     {
-      g_string_append_printf (line, "%02x ", arr->data[i]);
+      g_string_append_printf (line, "%02x ", data[i]);
       if ((i + 1) % 16 == 0)
         {
           g_debug ("%s", line->str);
@@ -160,7 +160,7 @@ on_read_bytes (GPollableInputStream *istream, CcComm *comm)
         g_byte_array_append (message, read_buf->data + 4, message_size);
         g_byte_array_remove_range (read_buf, 0, 4 + message_size);
 
-        cc_comm_dump_message ("Received message bytes:", message);
+        cc_comm_dump_message ("Received message bytes:", message->data, message->len);
         cc_comm_parse_received_data (comm, message);
         /* Dispatch may finish the connection or replace it reentrantly. The
          * retained buffer makes its identity an unambiguous session fence. */
@@ -353,7 +353,7 @@ cc_comm_tls_send (CcComm  * comm,
       return FALSE;
     }
 
-  cc_comm_dump_message ("Sending message bytes:", g_byte_array_new_take (message, size));
+  cc_comm_dump_message ("Sending message bytes:", message, size);
 
   ostream = g_io_stream_get_output_stream (G_IO_STREAM (comm->con));
 
