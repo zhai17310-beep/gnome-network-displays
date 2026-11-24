@@ -1458,7 +1458,19 @@ cc_ctrl_finish (CcCtrl *ctrl)
     }
 
   if (ctrl->state == CC_CTRL_STATE_DISCONNECTED)
-    return;
+    {
+      /* A connection whose TLS handshake is still running has not left
+       * DISCONNECTED yet: cancel the handshake and drop the transport. */
+      if (ctrl->cancellable != NULL || ctrl->comm.con != NULL)
+        {
+          g_cancellable_cancel (ctrl->cancellable);
+          g_clear_object (&ctrl->cancellable);
+          ctrl->comm.cancellable = NULL;
+          cc_comm_finish (&ctrl->comm);
+          g_clear_pointer (&ctrl->comm.closure, g_free);
+        }
+      return;
+    }
 
   g_debug ("CcCtrl: Finishing");
   ctrl->finishing = TRUE;

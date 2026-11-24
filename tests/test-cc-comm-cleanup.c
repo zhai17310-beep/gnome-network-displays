@@ -324,6 +324,30 @@ replaced_watch (void)
   g_main_context_pop_thread_default (context);
 }
 
+/* Stop while the TLS handshake still runs: the controller is still
+ * DISCONNECTED, but the handshake must be cancelled and the transport dropped. */
+static void
+finish_during_handshake (void)
+{
+  g_autoptr(GInputStream) input = g_memory_input_stream_new ();
+  g_autoptr(GOutputStream) output = g_memory_output_stream_new_resizable ();
+  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
+  CcCtrl ctrl = {0};
+
+  ctrl.state = CC_CTRL_STATE_DISCONNECTED;
+  ctrl.cancellable = g_object_ref (cancellable);
+  ctrl.comm.cancellable = ctrl.cancellable;
+  ctrl.comm.con = g_simple_io_stream_new (input, output);
+  ctrl.comm.closure = g_new0 (CcCommClosure, 1);
+
+  cc_ctrl_finish (&ctrl);
+  g_assert_true (g_cancellable_is_cancelled (cancellable));
+  g_assert_null (ctrl.cancellable);
+  g_assert_null (ctrl.comm.cancellable);
+  g_assert_null (ctrl.comm.con);
+  g_assert_null (ctrl.comm.closure);
+}
+
 static guint loss_ended, loss_errors;
 static void
 loss_ended_cb (gpointer data, GError *error)
@@ -436,6 +460,7 @@ main (int argc, char **argv)
   g_test_add_func ("/cc-comm/coalesced-split-messages", coalesced_messages);
   g_test_add_func ("/cc-comm/read-budget", read_budget);
   g_test_add_func ("/cc-comm/replaced-watch", replaced_watch);
+  g_test_add_func ("/cc-comm/finish-during-handshake", finish_during_handshake);
   g_test_add_func ("/cc-comm/stop-after-channel-loss", stop_after_channel_loss);
   g_test_add_func ("/cc-ctrl/volume-echo", volume_echo);
   return g_test_run ();

@@ -204,24 +204,41 @@ get_local_address_from_connection (GSocket *socket, GError **error)
   return g_inet_address_to_string (inet_addr);
 }
 
+/* The object embedding a CcComm can be dropped while its handshake runs, so
+ * the callback reaches the comm only while that object is alive. */
+typedef struct
+{
+  CcComm  *comm;
+  GWeakRef owner;
+  gboolean has_owner;
+} HandshakeData;
+
 static void
 tls_handshake_cb (GObject      *source_object,
                   GAsyncResult *res,
                   gpointer      user_data)
 {
   g_autoptr(GError) error = NULL;
+  HandshakeData *data = user_data;
+  g_autoptr(GObject) owner = g_weak_ref_get (&data->owner);
+  gboolean owner_gone = data->has_owner && owner == NULL;
+  CcComm *comm = data->comm;
   GInputStream *istream;
   gboolean success;
-  CcComm *comm;
 
   GTlsConnection *tls_conn = G_TLS_CONNECTION (source_object);
 
+  g_weak_ref_clear (&data->owner);
+  g_free (data);
+
   success = g_tls_connection_handshake_finish (tls_conn, res, &error);
 
-  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+  if (owner_gone || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     return;
 
-  comm = (CcComm *) user_data;
+  /* Stopped, and maybe started again, while the handshake ran. */
+  if (comm->con != G_IO_STREAM (tls_conn))
+    return;
 
   if (!success)
     {
@@ -305,11 +322,18 @@ cc_comm_make_connection (CcComm *comm, gchar *remote_address, GError **error)
   g_debug ("CcComm: Connecting to: %s", remote_address);
   g_debug ("CcComm: Starting TLS handshake async...");
 
-  g_tls_connection_handshake_async (G_TLS_CONNECTION (tls_conn),
-                                    G_PRIORITY_DEFAULT,
-                                    comm->cancellable,
-                                    tls_handshake_cb,
-                                    comm);
+  {
+    HandshakeData *data = g_new0 (HandshakeData, 1);
+
+    data->comm = comm;
+    data->has_owner = comm->owner != NULL;
+    g_weak_ref_init (&data->owner, comm->owner);
+    g_tls_connection_handshake_async (G_TLS_CONNECTION (tls_conn),
+                                      G_PRIORITY_DEFAULT,
+                                      comm->cancellable,
+                                      tls_handshake_cb,
+                                      data);
+  }
 
   /* Local address should be available regardless of the handshake */
   comm->local_address = get_local_address_from_connection (socket, error);
