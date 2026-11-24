@@ -318,10 +318,11 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
           gst_element_add_pad (encoder, gst_ghost_pad_new ("sink", encoder_sink_pad));
         }
-        gst_element_add_pad (encoder,
-                             gst_ghost_pad_new ("src",
-                                                gst_element_get_static_pad (vaapi_encoder,
-                                                                            "src")));
+        {
+          g_autoptr(GstPad) encoder_src_pad = gst_element_get_static_pad (vaapi_encoder, "src");
+
+          gst_element_add_pad (encoder, gst_ghost_pad_new ("src", encoder_src_pad));
+        }
 
         success &= gst_bin_add (bin, encoder);
         break;
@@ -502,10 +503,11 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   success &= gst_element_link (audioencoder, audioparse);
   success &= gst_element_link_filtered (audioparse, queue_mpegmux_audio, encoded_caps);
 
-  gst_element_add_pad (GST_ELEMENT (audio_pipeline),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_mpegmux_audio,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_mpegmux_audio, "src");
+
+    gst_element_add_pad (GST_ELEMENT (audio_pipeline), gst_ghost_pad_new ("src", src_pad));
+  }
 
   if (!success)
     {

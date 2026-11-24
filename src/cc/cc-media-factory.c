@@ -243,10 +243,11 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                                       queue_post_encoder,
                                       NULL);
 
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_post_encoder,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_post_encoder, "src");
+
+    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", src_pad));
+  }
 
   GST_DEBUG_BIN_TO_DOT_FILE (bin,
                              GST_DEBUG_GRAPH_SHOW_ALL,
@@ -344,10 +345,11 @@ cc_media_factory_create_audio_element (CcMediaFactory *self)
                                     queue_post_encoder,
                                     NULL);
 
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_post_encoder,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_post_encoder, "src");
+
+    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", src_pad));
+  }
 
   if (!success)
     {
