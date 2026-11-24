@@ -509,6 +509,8 @@ cc_comm_close_connection (CcComm *comm, GError *error)
 {
   if (comm->closure)
     comm->closure->error_close_connection_cb (comm->closure->userdata, error);
+  else
+    g_clear_error (&error);
 }
 
 void

@@ -30,11 +30,10 @@
 
 struct _NdCCSink
 {
-  GObject        parent_instance;
+  GObject     parent_instance;
 
-  NdSinkState    state;
+  NdSinkState state;
 
-  GCancellable  *cancellable;
 
   GtkStringList *missing_video_codec;
   GtkStringList *missing_audio_codec;
@@ -796,9 +795,9 @@ nd_cc_sink_sink_start_stream (NdSink *sink)
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");
 
-  self->cancellable = g_cancellable_new ();
-  self->ctrl.cancellable = self->cancellable;
-  self->ctrl.comm.cancellable = self->cancellable;
+  /* The controller owns the cancellable; cc_ctrl_finish drops it. */
+  self->ctrl.cancellable = g_cancellable_new ();
+  self->ctrl.comm.cancellable = self->ctrl.cancellable;
 
   g_debug ("NdCCSink: Attempting connection to Chromecast %s at IP %s", self->name, self->ip);
   if (!cc_ctrl_connection_init (&self->ctrl, self->ip))

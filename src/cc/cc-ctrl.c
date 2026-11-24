@@ -1489,6 +1489,7 @@ cc_ctrl_finish (CcCtrl *ctrl)
 
   g_cancellable_cancel (ctrl->cancellable);
   g_clear_object (&ctrl->cancellable);
+  ctrl->comm.cancellable = NULL;
 
   /* cleanup comm */
   cc_comm_finish (&ctrl->comm);
