@@ -206,6 +206,17 @@ if build_daemon
     dependencies: gnome_nd_client_deps,
     install: true
   )
+
+  # The client window against a fake Manager on a private bus. It #includes the
+  # unit it tests, and skips without a display.
+  client_lifetime_test = executable('test-client-lifetime',
+    '../tests/test-client-lifetime.c', 'nd-ui-helpers.c', 'nd-display-store.c', 'nd-wol.c',
+    gnome_nd_dbus_manager_sources, gnome_nd_client_resources,
+    include_directories: include_directories('.', 'client'),
+    dependencies: gnome_nd_client_deps,
+    build_by_default: false,
+  )
+  test('client-lifetime', client_lifetime_test, timeout: 60)
 endif
 
 if build_app
