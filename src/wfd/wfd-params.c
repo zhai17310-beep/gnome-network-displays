@@ -8,23 +8,6 @@ static const gchar * params_m3_mandatory[] = {
   "wfd_video_formats",
 };
 
-static const gchar * params_m3_optional[] = {
-  "wfd_3d_video_formats",
-  "wfd_display_edid",
-  "wfd_coupled_sink",
-  "wfd_I2C",
-  "wfd_standby_resume_capability",
-  "wfd_connector_type",
-  "wfd_uibc_capability",
-  "wfd2_audio_codecs",
-  "wfd2_video_codecs",
-  "wfd2_aux_stream_formats",
-  "wfd2_buffer_length",
-  "wfd2_audio_playback_status",
-  "wfd2_video_playback_status",
-  "wfd2_cta_datablock_collection",
-};
-
 static const gchar *params_m3_query_extra[] = {
   "wfd_display_edid",
   "wfd_idr_request_capability",
