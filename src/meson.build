@@ -57,7 +57,7 @@ gnome_nd_common_sources += enum_sources
 gnome_nd_common_deps = [
   # cbrt() for the PipeWire volume curve in nd-pw-sink.c
   meson.get_compiler('c').find_library('m', required: false),
-  dependency('gio-2.0', version: '>= 2.50'),
+  dependency('gio-2.0', version: '>= 2.74'),
   dependency('gstreamer-1.0', version: '>= 1.18'),
   dependency('gstreamer-app-1.0', version: '>= 1.18'),
   dependency('gstreamer-pbutils-1.0', version: '>= 1.18'),
