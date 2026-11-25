@@ -123,6 +123,7 @@ nd_wfd_mice_provider_set_property (GObject      *object,
 
 static void cancel_resolve_retries (NdWFDMiceProvider *provider);
 static void cancel_pending_resolvers (NdWFDMiceProvider *provider);
+static void stop_signalling_server (NdWFDMiceProvider *provider);
 
 static void
 nd_wfd_mice_provider_dispose (GObject *object)
@@ -132,13 +133,7 @@ nd_wfd_mice_provider_dispose (GObject *object)
   cancel_pending_resolvers (provider);
   cancel_resolve_retries (provider);
 
-  /* Stop and release the signalling server to free the socket */
-  if (provider->signalling_server)
-    {
-      g_socket_service_stop (provider->signalling_server);
-      g_socket_listener_close (G_SOCKET_LISTENER (provider->signalling_server));
-      g_clear_object (&provider->signalling_server);
-    }
+  stop_signalling_server (provider);
 
   g_clear_object (&provider->browser);
   g_clear_object (&provider->avahi_client);
@@ -660,25 +655,18 @@ signalling_incoming_cb (GSocketService    *service,
                              data);
 }
 
+/* The sinks' signalling port is open only while MICE is in use (browsing). */
 static void
-nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
+start_signalling_server (NdWFDMiceProvider *provider)
 {
   g_autoptr(GError) error = NULL;
-  GSocketService * server;
+  g_autoptr(GSocketService) server = NULL;
 
-  provider->discover = TRUE;
-  provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
-  provider->resolve_retries = g_ptr_array_new ();
-  provider->resolvers = g_ptr_array_new_with_free_func (g_object_unref);
-  provider->deferred_removal = nd_deferred_removal_new (G_OBJECT (provider),
-                                                        provider->sinks);
+  if (provider->signalling_server)
+    return;
+
   server = g_socket_service_new ();
-
-  g_socket_listener_add_inet_port ((GSocketListener *) server,
-                                   7250,
-                                   NULL,
-                                   &error);
-  if (error != NULL)
+  if (!g_socket_listener_add_inet_port (G_SOCKET_LISTENER (server), 7250, NULL, &error))
     {
       g_warning ("NdWFDMiceProvider: Error starting signal listener: %s", error->message);
       return;
@@ -691,7 +679,29 @@ nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
 
   g_socket_service_start (server);
 
-  provider->signalling_server = server;
+  provider->signalling_server = g_steal_pointer (&server);
+}
+
+static void
+stop_signalling_server (NdWFDMiceProvider *provider)
+{
+  if (!provider->signalling_server)
+    return;
+
+  g_socket_service_stop (provider->signalling_server);
+  g_socket_listener_close (G_SOCKET_LISTENER (provider->signalling_server));
+  g_clear_object (&provider->signalling_server);
+}
+
+static void
+nd_wfd_mice_provider_init (NdWFDMiceProvider *provider)
+{
+  provider->discover = TRUE;
+  provider->sinks = g_ptr_array_new_with_free_func (g_object_unref);
+  provider->resolve_retries = g_ptr_array_new ();
+  provider->resolvers = g_ptr_array_new_with_free_func (g_object_unref);
+  provider->deferred_removal = nd_deferred_removal_new (G_OBJECT (provider),
+                                                        provider->sinks);
 }
 
 /******************************************************************
@@ -856,6 +866,8 @@ nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider, GError **error)
       return FALSE;
     }
 
+  start_signalling_server (provider);
+
   g_debug ("NdWFDMiceProvider: Started browsing for MICE devices");
   return TRUE;
 }
@@ -892,4 +904,6 @@ nd_wfd_mice_provider_stop_browsing (NdWFDMiceProvider *provider)
 
   /* Clear pending removals */
   nd_deferred_removal_cancel_all (provider->deferred_removal);
+
+  stop_signalling_server (provider);
 }
