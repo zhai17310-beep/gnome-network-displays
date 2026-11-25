@@ -43,6 +43,9 @@ enum {
 
 static guint signals[NR_SIGNALS];
 
+/* How long mpegtsmux waits for every pad; it adds to the pipeline latency. */
+#define WFD_MUX_LATENCY (200 * GST_MSECOND)
+
 static void
 encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
 {
@@ -547,7 +550,7 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   success &= gst_bin_add (bin, mpegmux);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
-                "latency", 200 * GST_MSECOND, /* Wait for all pads to have caps/data before outputting */
+                "latency", WFD_MUX_LATENCY, /* Wait for all pads to have caps/data before outputting */
                 NULL);
 
 
@@ -605,20 +608,20 @@ wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *m
 
   /* The RTSP server's RTP udpsink runs with sync=TRUE, so the configured
    * latency directly paces the outgoing packets and becomes glass-to-glass
-   * delay: keep it as low as the selected encoder allows. The hardware and
-   * x264 (zerolatency, bounded at construction time in
-   * wfd_media_factory_create_video_element) paths stay well under 250 ms.
+   * delay: keep it as low as the mux wait plus the selected encoder allow.
+   * The hardware and x264 (zerolatency, bounded at construction time in
+   * wfd_media_factory_create_video_element) encoders take a frame or two.
    * openh264 needs more headroom: after e.g. scene changes its latency
    * spikes for short periods without being reported in its minimum, and a
    * budget below that causes further issues downstream. */
   switch (wfd_media_factory_profiles[self->factory_profile].video_encoder)
     {
     case ELEMENT_OPENH264:
-      latency = 500 * GST_MSECOND;
+      latency = WFD_MUX_LATENCY + 300 * GST_MSECOND;
       break;
 
     default:
-      latency = 250 * GST_MSECOND;
+      latency = WFD_MUX_LATENCY + 50 * GST_MSECOND;
       break;
     }
   gst_pipeline_set_latency (GST_PIPELINE (pipeline), latency);
