@@ -16,7 +16,10 @@ const ManagerInterface = `
     <property name="Displays" type="aa{sv}" access="read"/>
     <property name="HasProviders" type="b" access="read"/>
     <property name="WfdP2pEnabled" type="b" access="readwrite"/>
-    <property name="Discovering" type="b" access="readwrite"/>
+    <property name="Discovering" type="b" access="read"/>
+    <method name="RequestDiscovery">
+      <arg name="requested" type="b" direction="in"/>
+    </method>
     <method name="StartStream">
       <arg name="sink_uuid" type="s" direction="in"/>
       <arg name="width" type="u" direction="in"/>
@@ -110,11 +113,21 @@ export const DisplayManager = GObject.registerClass({
         return this.available && this._proxy.WfdP2pEnabled;
     }
 
-    setDiscovering(discovering) {
+    /* Whether displays are being looked for on some client's request. */
+    get discovering() {
+        return this.available && this._proxy.Discovering;
+    }
+
+    /* The daemon keeps this request per client, and drops it when the shell
+     * leaves the bus. */
+    requestDiscovery(requested) {
         if (!this.available)
             return;
 
-        this._proxy.Discovering = discovering;
+        this._proxy.RequestDiscoveryRemote(requested, (returnValue, error) => {
+            if (error && !error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                console.error(`Network Displays: could not request discovery: ${error.message}`);
+        }, this._cancellable);
     }
 
     startStream(uuid) {

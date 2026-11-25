@@ -2267,6 +2267,14 @@ on_client_protocol_order_changed (const gint *order, gsize n_order, gpointer use
 /* ------------------------------------------------------------
  * Window focus changed - enable/disable discovery
  * ------------------------------------------------------------ */
+
+/* No reply wanted: the daemon also drops the request when this client leaves. */
+static void
+nd_client_request_discovery (NdDBusManager *manager, gboolean requested)
+{
+  nd_dbus_manager_call_request_discovery (manager, requested, NULL, NULL, NULL);
+}
+
 static void
 on_window_active_changed (NdClient *self, GParamSpec *pspec, gpointer user_data)
 {
@@ -2278,8 +2286,8 @@ on_window_active_changed (NdClient *self, GParamSpec *pspec, gpointer user_data)
 
   /* Only discover when window is visible AND focused */
   gboolean should_discover = is_active && is_visible;
-  nd_dbus_manager_set_discovering (self->manager, should_discover);
-  g_debug ("NdClient: Window active=%s visible=%s, set discovery = %s",
+  nd_client_request_discovery (self->manager, should_discover);
+  g_debug ("NdClient: Window active=%s visible=%s, request discovery = %s",
            is_active ? "true" : "false",
            is_visible ? "true" : "false",
            should_discover ? "true" : "false");
@@ -2597,8 +2605,8 @@ on_manager_ready (GObject      *source,
   gboolean is_active = gtk_window_is_active (GTK_WINDOW (self));
   gboolean is_visible = gtk_widget_get_visible (GTK_WIDGET (self));
   gboolean should_discover = is_active && is_visible;
-  nd_dbus_manager_set_discovering (mgr, should_discover);
-  g_debug ("NdClient: Set discovery = %s (active=%s, visible=%s)",
+  nd_client_request_discovery (mgr, should_discover);
+  g_debug ("NdClient: Request discovery = %s (active=%s, visible=%s)",
            should_discover ? "true" : "false",
            is_active ? "true" : "false",
            is_visible ? "true" : "false");
@@ -2685,8 +2693,8 @@ nd_client_dispose (GObject *object)
   /* Only while still shown: hiding the window already turned discovery off. */
   if (self->manager && gtk_widget_get_visible (GTK_WIDGET (self)))
     {
-      nd_dbus_manager_set_discovering (self->manager, FALSE);
-      g_debug ("NdClient: Disabled discovery");
+      nd_client_request_discovery (self->manager, FALSE);
+      g_debug ("NdClient: Withdrew the discovery request");
     }
   nd_client_reset_manager (self);
 

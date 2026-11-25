@@ -35,7 +35,7 @@ pump (guint ms)
 
 /* ------------------------------------------------------------
  * Fake Manager: properties are handled here (not by GDBus), so replies to
- * GetAll and Set can be held back while signals keep flowing.
+ * GetAll, Set and StopStream can be held back while signals keep flowing.
  * ------------------------------------------------------------ */
 typedef struct
 {
@@ -43,10 +43,11 @@ typedef struct
   guint            registration_id;
   GHashTable      *props;            /* name → GVariant */
   guint            getall_delay_ms;
-  guint            set_delay_ms;
+  guint            call_delay_ms;
   guint            n_pending;        /* delayed replies not yet sent */
   guint            n_getall;
-  guint            n_discovering_sets;
+  guint            n_discovery_requests;
+  guint            n_stop_stream;
   guint            n_provide_pin;
 } FakeManager;
 
@@ -158,15 +159,13 @@ fake_method_call (GDBusConnection       *conn,
           g_autoptr(GVariant) value = NULL;
 
           g_variant_get (params, "(&s&sv)", NULL, &name, &value);
-          if (g_str_equal (name, "Discovering"))
-            fake->n_discovering_sets++;
           fake_set (fake, name, value);
 
           /* Changes go out before the reply, and one more after it: the
            * client's proxy is kept alive by the pending call meanwhile. */
           fake_emit_changed (fake, name);
           fake_emit_changed (fake, "Displays");
-          fake_reply (fake, invocation, NULL, fake->set_delay_ms, TRUE);
+          fake_reply (fake, invocation, NULL, fake->call_delay_ms, TRUE);
         }
       return;
     }
@@ -179,7 +178,17 @@ fake_method_call (GDBusConnection       *conn,
       fake_reply (fake, invocation, NULL, 0, FALSE);
     }
   else if (g_str_equal (method, "StopStream"))
-    fake_reply (fake, invocation, NULL, 0, FALSE);
+    {
+      /* As for Set: the pending call keeps the client's proxy alive. */
+      fake->n_stop_stream++;
+      fake_emit_changed (fake, "Displays");
+      fake_reply (fake, invocation, NULL, fake->call_delay_ms, TRUE);
+    }
+  else if (g_str_equal (method, "RequestDiscovery"))
+    {
+      fake->n_discovery_requests++;
+      fake_reply (fake, invocation, NULL, 0, FALSE);
+    }
   else
     fake_reply (fake, invocation, g_variant_new ("(b)", TRUE), 0, FALSE);
 }
@@ -187,7 +196,7 @@ fake_method_call (GDBusConnection       *conn,
 static const GDBusInterfaceVTable fake_vtable = { fake_method_call, NULL, NULL };
 
 static FakeManager *
-fake_start (guint getall_delay_ms, guint set_delay_ms)
+fake_start (guint getall_delay_ms, guint call_delay_ms, gboolean streaming)
 {
   FakeManager *fake = g_new0 (FakeManager, 1);
   GVariantBuilder displays, display;
@@ -197,7 +206,7 @@ fake_start (guint getall_delay_ms, guint set_delay_ms)
   guint32 result = 0;
 
   fake->getall_delay_ms = getall_delay_ms;
-  fake->set_delay_ms = set_delay_ms;
+  fake->call_delay_ms = call_delay_ms;
   fake->props = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
                                        (GDestroyNotify) g_variant_unref);
 
@@ -205,7 +214,11 @@ fake_start (guint getall_delay_ms, guint set_delay_ms)
   g_variant_builder_init (&display, G_VARIANT_TYPE ("a{sv}"));
   g_variant_builder_add (&display, "{sv}", "uuid", g_variant_new_string ("uuid-1"));
   g_variant_builder_add (&display, "{sv}", "display-name", g_variant_new_string ("TV"));
-  g_variant_builder_add (&display, "{sv}", "state", g_variant_new_uint32 (0));
+  g_variant_builder_add (&display, "{sv}", "state",
+                         g_variant_new_uint32 (streaming ? ND_SINK_STATE_STREAMING : 0));
+  if (streaming)
+    g_variant_builder_add (&display, "{sv}", "stream-unit-name",
+                           g_variant_new_string ("nd-test-stream.service"));
   g_variant_builder_add (&display, "{sv}", "protocol", g_variant_new_uint32 (ND_SINK_PROTOCOL_CC));
   g_variant_builder_add_value (&displays, g_variant_builder_end (&display));
   fake_set (fake, "Displays", g_variant_builder_end (&displays));
@@ -241,8 +254,7 @@ fake_start (guint getall_delay_ms, guint set_delay_ms)
   return fake;
 }
 
-/* Wait out the Discovering writes that showing or focusing the window set off:
- * the generated proxy warns about one that is in flight when the daemon exits. */
+/* Wait out the discovery requests that showing or focusing the window set off. */
 static void
 fake_settle (FakeManager *fake)
 {
@@ -250,10 +262,10 @@ fake_settle (FakeManager *fake)
 
   do
     {
-      seen = fake->n_discovering_sets;
+      seen = fake->n_discovery_requests;
       pump (200);
     }
-  while (fake->n_discovering_sets != seen);
+  while (fake->n_discovery_requests != seen);
 }
 
 /* The daemon exits: its connection, and with it the name, goes away. */
@@ -357,30 +369,37 @@ editor_first_protocol (NdClient *client)
  * Tests
  * ------------------------------------------------------------ */
 
-/* Change notifications that arrive while the window's last property write is
- * still pending must not reach the closed window, and closing a hidden window
- * sends no further Discovering write. */
+/* Change notifications that arrive while a call of the window's is still
+ * pending (and holds the proxy) must not reach the closed window, and closing
+ * a hidden window sends no further discovery request. */
 static void
-test_close_with_write_pending (void)
+test_close_with_call_pending (void)
 {
-  FakeManager *fake = fake_start (0, 300);
+  FakeManager *fake = fake_start (0, 300, TRUE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
-  guint sets;
+  NdDisplayEntry *entry;
+  guint requests;
 
   WAIT_FOR (client->manager && g_hash_table_size (client->displays) == 1, 3000);
+  entry = g_hash_table_lookup (client->displays, "uuid-1");
+  WAIT_FOR (entry->stream_unit_name != NULL, 3000);
 
-  /* Hiding turns discovery off (focus changes may follow, each with a write of
-   * its own); the replies are held back. */
-  sets = fake->n_discovering_sets;
+  /* Hiding withdraws the discovery request (focus changes may follow, each
+   * with a request of its own). */
+  requests = fake->n_discovery_requests;
   gtk_widget_set_visible (GTK_WIDGET (client), FALSE);
-  WAIT_FOR (fake->n_discovering_sets > sets, 3000);
+  WAIT_FOR (fake->n_discovery_requests > requests, 3000);
   fake_settle (fake);
-  sets = fake->n_discovering_sets;
+  requests = fake->n_discovery_requests;
+
+  /* StopStream's reply is held back. */
+  nd_client_toggle_stream (client, entry);
+  WAIT_FOR (fake->n_stop_stream == 1, 3000);
 
   client_destroy (client, &finalized);
   pump (500);
-  g_assert_cmpuint (fake->n_discovering_sets, ==, sets);
+  g_assert_cmpuint (fake->n_discovery_requests, ==, requests);
 
   fake_free (fake);
 }
@@ -389,14 +408,14 @@ test_close_with_write_pending (void)
 static void
 test_close_during_construction (void)
 {
-  FakeManager *fake = fake_start (300, 0);
+  FakeManager *fake = fake_start (300, 0, FALSE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
 
   WAIT_FOR (fake->n_getall == 1, 3000);
   client_destroy (client, &finalized);
   pump (500);
-  g_assert_cmpuint (fake->n_discovering_sets, ==, 0);
+  g_assert_cmpuint (fake->n_discovery_requests, ==, 0);
 
   fake_free (fake);
 }
@@ -405,7 +424,7 @@ test_close_during_construction (void)
 static void
 test_daemon_restart (void)
 {
-  FakeManager *first = fake_start (0, 0);
+  FakeManager *first = fake_start (0, 0, FALSE);
   FakeManager *second;
   gboolean finalized;
   NdClient *client = client_new (&finalized);
@@ -418,7 +437,7 @@ test_daemon_restart (void)
   WAIT_FOR (client->manager == NULL, 3000);
   g_assert_cmpuint (g_hash_table_size (client->displays), ==, 0);
 
-  second = fake_start (0, 0);
+  second = fake_start (0, 0, FALSE);
   WAIT_FOR (client_owner_is (client, second->conn), 3000);
   WAIT_FOR (g_hash_table_size (client->displays) == 1, 3000);
 
@@ -438,7 +457,7 @@ fake_request_pin (FakeManager *fake)
 static void
 test_close_with_pin_prompt (void)
 {
-  FakeManager *fake = fake_start (0, 0);
+  FakeManager *fake = fake_start (0, 0, FALSE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
 
@@ -455,7 +474,7 @@ test_close_with_pin_prompt (void)
 static void
 test_pin_prompt_daemon_gone (void)
 {
-  FakeManager *fake = fake_start (0, 0);
+  FakeManager *fake = fake_start (0, 0, FALSE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
 
@@ -499,7 +518,7 @@ fake_set_awaiting_pin (FakeManager *fake, gboolean awaiting)
 static void
 test_pin_prompt_dismissed (void)
 {
-  FakeManager *fake = fake_start (0, 0);
+  FakeManager *fake = fake_start (0, 0, TRUE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
 
@@ -535,7 +554,7 @@ test_pin_prompt_dismissed (void)
 static void
 test_settings_dialog_display_gone (void)
 {
-  FakeManager *fake = fake_start (0, 0);
+  FakeManager *fake = fake_start (0, 0, FALSE);
   gboolean finalized;
   NdClient *client = client_new (&finalized);
   NdDisplayEntry *entry;
@@ -565,7 +584,7 @@ test_preferences_follow_daemon (void)
 {
   const gint32 order[] = { ND_SINK_PROTOCOL_CC, ND_SINK_PROTOCOL_AIRPLAY,
                            ND_SINK_PROTOCOL_WFD_MICE, ND_SINK_PROTOCOL_WFD_P2P };
-  FakeManager *fake = fake_start (0, 0);
+  FakeManager *fake = fake_start (0, 0, FALSE);
   FakeManager *second;
   gboolean finalized;
   NdClient *client = client_new (&finalized);
@@ -590,7 +609,7 @@ test_preferences_follow_daemon (void)
   WAIT_FOR (client->manager == NULL, 3000);
   g_assert_false (gtk_widget_get_sensitive (client->protocol_editor));
 
-  second = fake_start (0, 0);
+  second = fake_start (0, 0, FALSE);
   WAIT_FOR (client->manager != NULL, 3000);
   g_assert_true (gtk_widget_get_sensitive (client->protocol_editor));
   g_assert_true (editor_switch_active (client, ND_SINK_PROTOCOL_CC));
@@ -648,7 +667,7 @@ main (int argc, char **argv)
   adw_init ();
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
 
-  g_test_add_func ("/client/close-with-write-pending", test_close_with_write_pending);
+  g_test_add_func ("/client/close-with-call-pending", test_close_with_call_pending);
   g_test_add_func ("/client/close-during-construction", test_close_during_construction);
   g_test_add_func ("/client/daemon-restart", test_daemon_restart);
   g_test_add_func ("/client/close-with-pin-prompt", test_close_with_pin_prompt);

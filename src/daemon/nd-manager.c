@@ -36,7 +36,8 @@ struct _NdManager
   gboolean                             wfd_mice_enabled;
   gboolean                             cc_enabled;
   gboolean                             ap_enabled;
-  gboolean                             discovering; /* Standing client request, not radio phase. */
+  gboolean                             discovering; /* Some client requests discovery. */
+  GHashTable                          *discovery_requests; /* client unique name → name watch id */
   guint                                pending_starts;
 
   GDBusConnection                     *bus;
@@ -76,6 +77,16 @@ nd_manager_update_discovery (NdManager *manager)
     g_object_set (manager->meta_provider, "discover", discover, NULL);
   if (manager->nm_device_registry)
     nd_nm_device_registry_set_wfd_p2p_discover (manager->nm_device_registry, discover);
+
+  /* What the clients show as searching: requested, and something looks for
+   * displays: Wi-Fi P2P, or a protocol that browses all the time. */
+  gboolean searching = manager->discovering &&
+                       (discover || manager->cc_enabled || manager->ap_enabled ||
+                        manager->wfd_mice_enabled);
+
+  if (manager->manager_proxy &&
+      nd_dbus_manager_get_discovering (manager->manager_proxy) != searching)
+    nd_dbus_manager_set_discovering (manager->manager_proxy, searching);
 }
 
 static void
@@ -1676,6 +1687,7 @@ on_cc_enabled_changed (NdDBusManager *proxy,
     }
 #endif
 
+  nd_manager_update_discovery (manager);
   nd_manager_resync_displays (manager);
 }
 
@@ -1703,6 +1715,7 @@ on_ap_enabled_changed (NdDBusManager *proxy,
                                          "AirPlay");
 #endif
 
+  nd_manager_update_discovery (manager);
   nd_manager_resync_displays (manager);
 }
 
@@ -1767,27 +1780,23 @@ on_wfd_mice_enabled_changed (NdDBusManager *proxy,
 #endif
     }
 
+  nd_manager_update_discovery (manager);
   nd_manager_resync_displays (manager);
 }
 
-/* Discovering is the client's standing request to scan, never a report of
- * whether the radio happens to be scanning this instant. The Wi-Fi P2P
- * provider duty-cycles its scan (a few seconds on, twice as long off); echoing
- * that phase back onto this property would make a client's "stop" arrive while
- * the property already reads false, and a set to the value it already holds is
- * dropped before it reaches here — so the scan would run on forever. */
+/* Discovery is requested per client, and a request is dropped when its client
+ * leaves the bus: discovery runs while any client wants it, so one client
+ * cannot stop it under another, and a crashed one cannot leave it on. */
 static void
-on_discovering_changed (NdDBusManager *proxy,
-                        GParamSpec    *pspec,
-                        NdManager     *manager)
+nd_manager_requests_changed (NdManager *manager)
 {
-  gboolean discovering = nd_dbus_manager_get_discovering (proxy);
+  gboolean discovering = g_hash_table_size (manager->discovery_requests) > 0;
 
   if (manager->discovering == discovering)
     return;
 
   manager->discovering = discovering;
-  g_debug ("NdManager: Discovering set to %s", discovering ? "true" : "false");
+  g_debug ("NdManager: Discovery %s", discovering ? "requested" : "no longer requested");
 
   /* A unit that died unnoticed (its death watch lost, say) would keep
    * inhibiting discovery: re-check them now that discovery is wanted. */
@@ -1797,6 +1806,59 @@ on_discovering_changed (NdDBusManager *proxy,
 
   /* Propagate the effective state, including future provider insertion. */
   nd_manager_update_discovery (manager);
+}
+
+static void
+on_discovery_client_vanished (GDBusConnection *connection,
+                              const gchar     *name,
+                              gpointer         user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+
+  g_debug ("NdManager: %s left the bus, dropping its discovery request", name);
+  g_hash_table_remove (manager->discovery_requests, name);
+  nd_manager_requests_changed (manager);
+}
+
+static void
+unwatch_discovery_client (gpointer watch_id)
+{
+  g_bus_unwatch_name (GPOINTER_TO_UINT (watch_id));
+}
+
+static gboolean
+handle_request_discovery_cb (NdDBusManager         *manager_proxy,
+                             GDBusMethodInvocation *invocation,
+                             gboolean               requested,
+                             gpointer               user_data)
+{
+  NdManager *manager = ND_MANAGER (user_data);
+  const gchar *sender = g_dbus_method_invocation_get_sender (invocation);
+
+  if (!sender)
+    {
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_NOT_SUPPORTED,
+                                                     "Discovery requests need a bus name");
+      return TRUE;
+    }
+
+  if (!requested)
+    g_hash_table_remove (manager->discovery_requests, sender);
+  else if (!g_hash_table_contains (manager->discovery_requests, sender))
+    g_hash_table_insert (manager->discovery_requests, g_strdup (sender),
+                         GUINT_TO_POINTER (g_bus_watch_name_on_connection (
+                                             g_dbus_method_invocation_get_connection (invocation),
+                                             sender,
+                                             G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                             NULL,
+                                             on_discovery_client_vanished,
+                                             manager,
+                                             NULL)));
+
+  nd_manager_requests_changed (manager);
+  nd_dbus_manager_complete_request_discovery (manager_proxy, invocation);
+  return TRUE;
 }
 
 static void
@@ -1956,12 +2018,12 @@ on_bus_acquired (GDBusConnection *connection,
                     manager);
 
   g_signal_connect (manager_proxy,
-                    "notify::discovering",
-                    G_CALLBACK (on_discovering_changed),
+                    "handle-request-discovery",
+                    G_CALLBACK (handle_request_discovery_cb),
                     manager);
 
-  /* Set initial discovering state (enabled by default) */
-  nd_dbus_manager_set_discovering (manager_proxy, manager->discovering);
+  /* Publish the initial discovering state */
+  nd_manager_update_discovery (manager);
 
   /* Update the Displays property from the current provider */
   if (manager->provider)
@@ -2031,6 +2093,8 @@ nd_manager_finalize (GObject *object)
       g_signal_handlers_disconnect_by_data (self->live_provider, self);
     }
 
+  g_clear_pointer (&self->discovery_requests, g_hash_table_unref);
+
   if (self->bus_name_owner_id)
     g_bus_unown_name (self->bus_name_owner_id);
 
@@ -2090,6 +2154,8 @@ nd_manager_init (NdManager *manager)
 
   /* Discovery disabled by default - client enables when opened */
   manager->discovering = FALSE;
+  manager->discovery_requests = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+                                                       unwatch_discovery_client);
 }
 
 /* ---------------------------------------------------------------------- */

@@ -310,15 +310,29 @@
     </property>
 
     <!--
-        Discovering:
-        @short_description: Whether active discovery (Wi-Fi P2P scanning) is enabled
+        RequestDiscovery:
+        @short_description: Ask for discovery, or stop asking for it
+        @requested: whether this client wants displays to be discovered
 
-        When true, the Wi-Fi P2P provider actively scans for Miracast devices.
-        The UI should show a spinner when this is true to indicate scanning is in progress.
-        This is separate from protocol enable/disable - discovery can be paused while
-        keeping the protocol enabled.
+        Each client's request is kept separately and dropped when the client
+        leaves the bus. Discovery (Wi-Fi P2P scanning for Miracast devices)
+        runs while any client requests it, unless a stream holds the radio.
     -->
-    <property name="Discovering" type="b" access="readwrite">
+    <method name="RequestDiscovery">
+      <arg name="requested" type="b" direction="in" />
+    </method>
+
+    <!--
+        Discovering:
+        @short_description: Whether displays are being looked for
+
+        True while some client requests discovery and displays are being
+        looked for: Wi-Fi P2P is scanning, or a protocol that always browses
+        (Chromecast, AirPlay, Miracast over the network) is enabled. It is
+        false while only Wi-Fi P2P is enabled and a stream holds the radio.
+        The UI should show its searching indication while this is true.
+    -->
+    <property name="Discovering" type="b" access="read">
       <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
     </property>
 

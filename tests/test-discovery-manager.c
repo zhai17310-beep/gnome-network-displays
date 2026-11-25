@@ -495,7 +495,23 @@ set_property (NdManager *m, const gchar *property, gboolean value)
 static void
 set_request (NdManager *m, gboolean value)
 {
-  set_property (m, "Discovering", value);
+  g_autoptr(GVariant) r = call_manager (m, "RequestDiscovery", g_variant_new ("(b)", value), TRUE);
+
+  pump (30);
+}
+
+static GDBusConnection *
+connect_client (void)
+{
+  g_autoptr(GError) error = NULL;
+  GDBusConnection *connection =
+    g_dbus_connection_new_for_address_sync (service.address,
+                                            G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                            G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+                                            NULL, NULL, &error);
+
+  g_assert_no_error (error);
+  return connection;
 }
 /* The display (meta sink) that holds a live sink, if any. */
 static gchar *
@@ -581,7 +597,7 @@ test_manager_discovery (void)
   g_test_message ("Connecting/active unit stays inhibited through focus changes and a second client");
   set_property (m, "WfdP2pEnabled", FALSE);
   set_property (m, "WfdP2pEnabled", TRUE);
-  g_assert_true (nd_dbus_manager_get_discovering (m->manager_proxy));
+  g_assert_true (m->discovering);
   wait_radio (FALSE);
   g_autoptr(NdDummyProvider) hotplug = nd_dummy_provider_new ();
   nd_meta_provider_add_provider (meta, ND_PROVIDER (hotplug));
@@ -799,6 +815,45 @@ test_manager_discovery (void)
   wait_radio (TRUE);
   g_free (ua);
   g_test_message ("A stream found again after a daemon restart blocks a duplicate");
+
+  /* Requests are counted per client: one client cannot stop discovery under
+   * another, and a client that leaves the bus takes its request with it. */
+  wait_radio (TRUE);
+  GDBusConnection *main_client = client_bus;
+  client_bus = connect_client ();
+  set_request (m, TRUE);
+  GDBusConnection *other_client = client_bus;
+  client_bus = main_client;
+  set_request (m, FALSE);
+  wait_radio (TRUE);
+  g_dbus_connection_close_sync (other_client, NULL, NULL);
+  g_object_unref (other_client);
+  wait_radio (FALSE);
+  g_assert_false (m->discovering);
+  set_request (m, TRUE);
+  wait_radio (TRUE);
+  g_test_message ("Discovery requests are per client");
+
+  /* Discovering says whether displays are looked for: not while a stream
+   * holds the radio of the only protocol enabled, Wi-Fi P2P. */
+  set_property (m, "CcEnabled", FALSE);
+  set_property (m, "ApEnabled", FALSE);
+  set_property (m, "WfdMiceEnabled", FALSE);
+  g_assert_true (nd_dbus_manager_get_discovering (m->manager_proxy));
+  ua = start (m, again, TRUE);
+  wait_radio (FALSE);
+  g_assert_false (nd_dbus_manager_get_discovering (m->manager_proxy));
+  set_property (m, "CcEnabled", TRUE);
+  g_assert_true (nd_dbus_manager_get_discovering (m->manager_proxy));
+  set_property (m, "CcEnabled", FALSE);
+  remove_unit (ua);
+  wait_radio (TRUE);
+  g_assert_true (nd_dbus_manager_get_discovering (m->manager_proxy));
+  g_free (ua);
+  set_property (m, "CcEnabled", TRUE);
+  set_property (m, "ApEnabled", TRUE);
+  set_property (m, "WfdMiceEnabled", TRUE);
+  g_test_message ("Discovering reports whether displays are looked for");
 
   g_assert_cmpuint (unsafe_starts, ==, 0);
   g_object_unref (m);

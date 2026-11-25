@@ -60,7 +60,7 @@ class NetworkDisplaysToggle extends QuickSettings.QuickMenuToggle {
         /* Discovery is a daemon-side scan the menu asked for; leaving it on
          * would keep Wi-Fi P2P scanning with nothing left to show it in. */
         if (this._discovering)
-            this._manager.setDiscovering(false);
+            this._manager.requestDiscovery(false);
         this._discovering = false;
 
         /* The menu comes from QuickSettingsItem, which never destroys it, and
@@ -79,7 +79,7 @@ class NetworkDisplaysToggle extends QuickSettings.QuickMenuToggle {
     _syncState() {
         this._syncVisibility();
         this._syncDiscovering();
-        this._setSpinning(this._discovering && this._manager.wfdP2pEnabled);
+        this._setSpinning(this._discovering && this._manager.discovering);
     }
 
     /* The whole point of the tile: with no daemon there is nothing to show, so
@@ -104,12 +104,12 @@ class NetworkDisplaysToggle extends QuickSettings.QuickMenuToggle {
             return;
 
         this._discovering = discovering;
-        this._manager.setDiscovering(discovering);
+        this._manager.requestDiscovery(discovering);
     }
 
-    /* Driven by the scan the menu asked for rather than by the daemon's
-     * Discovering property: the Wi-Fi P2P provider duty-cycles that on and off
-     * every few seconds, which would read as a blinking spinner. */
+    /* While the menu asks for discovery and the daemon's Discovering says
+     * displays are being looked for: not while a stream holds the radio that
+     * Miracast would scan on. */
     _setSpinning(spinning) {
         if (spinning === this._spinning)
             return;
