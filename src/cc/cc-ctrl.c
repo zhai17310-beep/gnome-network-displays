@@ -87,7 +87,7 @@ cc_ctrl_send_connect (CcCtrl *ctrl, gchar *destination_id)
   gchar *platform = "Wayland; Linux x86_64";
 #endif
   g_autofree gchar *user_agent = g_strdup_printf ("GND/%s (%s)", PACKAGE_VERSION, platform);
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "CONNECT",
     "userAgent", CC_JSON_TYPE_STRING, user_agent,
     "connType", CC_JSON_TYPE_INT, 0,
@@ -122,7 +122,7 @@ static gboolean
 cc_ctrl_send_disconnect (CcCtrl *ctrl, gchar *destination_id)
 {
   g_debug ("CcCtrl: Sending DISCONNECT to %s", destination_id);
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "CLOSE",
     NULL);
 
@@ -153,7 +153,7 @@ cc_ctrl_send_ping (CcCtrl *ctrl)
     }
 
   g_debug ("CcCtrl: Sending PING");
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "PING",
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
     NULL);
@@ -191,7 +191,7 @@ static gboolean
 cc_ctrl_send_get_status (CcCtrl *ctrl, gchar *destination_id)
 {
   g_debug ("CcCtrl: Sending GET_STATUS to %s", destination_id);
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "GET_STATUS",
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
     NULL);
@@ -487,7 +487,7 @@ cc_ctrl_send_get_app_availability (CcCtrl              *ctrl,
       g_array_append_val (appIds, id);
     }
 
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "GET_APP_AVAILABILITY",
     "appId", CC_JSON_TYPE_ARRAY_STRING, appIds,
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
@@ -539,7 +539,7 @@ cc_ctrl_send_launch_app (CcCtrl *ctrl, gchar *appId)
 {
   g_debug ("CcCtrl: Sending LAUNCH for app %s", appId);
   g_autofree gchar *language = cc_ctrl_language_tag ();
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "LAUNCH",
     "language", CC_JSON_TYPE_STRING, language,
     "appId", CC_JSON_TYPE_STRING, appId,
@@ -566,7 +566,7 @@ static gboolean
 cc_ctrl_send_close_app (CcCtrl *ctrl, gchar *sessionId)
 {
   g_debug ("CcCtrl: Sending STOP for session %s", sessionId);
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "STOP",
     "sessionId", CC_JSON_TYPE_STRING, sessionId,
     "requestId", CC_JSON_TYPE_INT, ctrl->request_id++,
@@ -613,7 +613,7 @@ cc_ctrl_send_load (CcCtrl *ctrl, gchar *sessionId)
   g_autofree gchar *content_url = g_strdup_printf ("http://%s:%d/",
                                                    ctrl->comm.local_address,
                                                    port);
-  gchar *json = cc_json_helper_build_string (
+  g_autofree gchar *json = cc_json_helper_build_string (
     "type", CC_JSON_TYPE_STRING, "LOAD",
     "media", CC_JSON_TYPE_OBJECT, cc_json_helper_build_node (
       "contentUrl", CC_JSON_TYPE_STRING, content_url,
@@ -1181,6 +1181,7 @@ cc_ctrl_close_connection (CcCtrl *ctrl, GError *error)
   if (ctrl->state == CC_CTRL_STATE_ERROR)
     {
       g_debug ("CcCtrl: close_connection called but already in ERROR state");
+      g_clear_error (&error);
       return;
     }
 

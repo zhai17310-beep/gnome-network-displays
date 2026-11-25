@@ -303,6 +303,15 @@ end_stream_callback (gpointer userdata, GError *error)
   g_object_notify (G_OBJECT (self), "state");
 }
 
+/* The controller's end_stream hands over its error; end_stream_callback also
+ * serves the factories' "end-stream" signal, whose emitter keeps it. */
+static void
+ctrl_end_stream_callback (gpointer userdata, GError *error)
+{
+  end_stream_callback (userdata, error);
+  g_clear_error (&error);
+}
+
 static void
 nd_cc_sink_sink_stop_stream_int (NdCCSink *self)
 {
@@ -397,7 +406,7 @@ nd_cc_sink_init (NdCCSink *self)
 
   closure = (CcCtrlClosure *) g_malloc (sizeof (CcCtrlClosure));
   closure->userdata = self;
-  closure->end_stream = end_stream_callback;
+  closure->end_stream = ctrl_end_stream_callback;
   closure->mirror_encoders_present = nd_cc_sink_mirror_encoders_present_cb;
   closure->build_media_path = nd_cc_sink_build_media_path_cb;
   closure->volume_changed = nd_cc_sink_volume_changed_cb;

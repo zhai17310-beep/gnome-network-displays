@@ -71,6 +71,7 @@ typedef struct
 struct _CcCtrlClosure
 {
   gpointer userdata;
+  /* Takes ownership of @error (NULL for a normal end of stream). */
   void     (*end_stream) (gpointer userdata,
                           GError  *error);
 
