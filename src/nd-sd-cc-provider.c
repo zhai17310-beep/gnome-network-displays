@@ -449,9 +449,9 @@ resolve_sink_cb (GObject      *source,
            name_copy, display_name ? display_name : name_copy, ip);
 
   sink = nd_cc_sink_new (self->signalling_client,
-                         g_strdup (name_copy),
-                         g_strdup (ip),
-                         g_strdup (display_name ? display_name : name_copy),
+                         name_copy,
+                         ip,
+                         display_name ? display_name : name_copy,
                          ifindex_copy,
                          NULL);
 
