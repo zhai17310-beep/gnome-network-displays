@@ -130,14 +130,18 @@ handle_start_stream_cb (NdDBusManager         *manager_proxy,
   if (!sink)
     {
       g_warning ("NdManager: StartStream called for unknown sink %s", sink_uuid);
-      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_NOT_FOUND,
+                                                     "Unknown display");
       return TRUE;
     }
 
   if (!manager->systemd_proxy)
     {
       g_warning ("NdManager: StartStream called but no systemd proxy");
-      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_NOT_INITIALIZED,
+                                                     "The service manager is unavailable");
       return TRUE;
     }
 
@@ -189,7 +193,9 @@ handle_start_stream_cb (NdDBusManager         *manager_proxy,
       manager->pending_starts--;
       nd_manager_update_discovery (manager);
       g_warning ("NdManager: Failed to create live sink for %s", sink_uuid);
-      nd_dbus_manager_complete_start_stream (manager_proxy, invocation, "");
+      g_dbus_method_invocation_return_error_literal (invocation, G_IO_ERROR,
+                                                     G_IO_ERROR_HOST_UNREACHABLE,
+                                                     "The display cannot be reached");
       return TRUE;
     }
 

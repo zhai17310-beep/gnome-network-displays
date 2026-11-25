@@ -557,8 +557,8 @@ test_manager_discovery (void)
   gchar *a = NULL, *b = NULL;
   g_object_get (sinks->data, "uuid", &a, NULL);
   g_object_get (sinks->next->data, "uuid", &b, NULL);
-  g_autofree gchar *unknown = start (m, "unknown-fixture", TRUE);
-  g_assert_cmpstr (unknown, ==, "");
+  g_autofree gchar *unknown = start (m, "unknown-fixture", FALSE);
+  g_assert_null (unknown);
   wait_radio (TRUE);
   gchar *ua = start (m, a, TRUE);
   wait_radio (FALSE);

@@ -103,6 +103,9 @@
         @height: Desired height (0 for auto)
         @frequency: Desired refresh rate (0 for auto)
         @stream_unit_name: Name of the resulting transient service
+
+        Fails if the display is unknown, unreachable or already streaming, or
+        no stream could be started.
     -->
     <method name="StartStream">
       <arg name="sink_uuid" type="s" direction="in" />
