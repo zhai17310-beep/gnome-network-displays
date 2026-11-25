@@ -553,14 +553,14 @@ nd_window_screencast_get_source (NdWindow *self)
 
   if (!self->session)
     {
-      g_error ("XDP session not found!");
+      g_warning ("XDP session not found!");
       return NULL;
     }
 
   streams = xdp_session_get_streams (self->session);
   if (streams == NULL)
     {
-      g_error ("XDP session streams not found!");
+      g_warning ("XDP session streams not found!");
       return NULL;
     }
 
@@ -580,13 +580,14 @@ nd_window_screencast_get_source (NdWindow *self)
       break;
 
     default:
-      g_assert_not_reached ();
+      g_warning ("Unknown screencast source type %u", screencast_type);
+      return NULL;
     }
 
   src = gst_element_factory_make ("pipewiresrc", "portal-pipewire-source");
   if (src == NULL)
     {
-      g_error ("GStreamer element \"pipewiresrc\" could not be created!");
+      g_warning ("GStreamer element \"pipewiresrc\" could not be created!");
       return NULL;
     }
 
@@ -609,21 +610,21 @@ sink_create_source_cb (NdWindow *self, NdSink *sink)
   GstBin *bin;
   GstElement *src, *filter, *dst, *res;
 
-  bin = GST_BIN (gst_bin_new ("screencast source bin"));
   src = nd_window_screencast_get_source (self);
-
   if (!src)
     {
-      g_error ("Error creating video source element, likely a missing dependency!");
+      g_warning ("Error creating video source element, likely a missing dependency!");
       return NULL;
     }
 
+  bin = GST_BIN (gst_bin_new ("screencast source bin"));
   gst_bin_add (bin, src);
 
   dst = gst_element_factory_make ("intervideosink", "inter video sink");
   if (!dst)
     {
-      g_error ("Error creating intervideosink, missing dependency!");
+      g_warning ("Error creating intervideosink, missing dependency!");
+      gst_object_unref (gst_object_ref_sink (bin));
       return NULL;
     }
   g_object_set (dst,
@@ -1149,6 +1150,10 @@ nd_screencast_started_cb (GObject      *source_object,
       if (self->streaming_entry && self->streaming_entry->stream_sink)
         nd_sink_stop_stream (self->streaming_entry->stream_sink);
 
+      /* Never started: the next activation asks for a fresh one. */
+      xdp_session_close (session);
+      if (self->session == session)
+        g_clear_object (&self->session);
       return;
     }
   g_debug ("NdWindow: Screencast session started");
