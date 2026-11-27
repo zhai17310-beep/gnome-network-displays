@@ -52,6 +52,11 @@ struct _NdWindow
   NdScreenCastSourceType screencast_type;
   gboolean               use_x11;
 
+  /* Inhibit idle/suspend while a stream is active. */
+  int                    inhibit_id;
+  gboolean               inhibit_pending;
+  gboolean               inhibit_wanted;
+
   NdPulseaudio          *pulse;
 
   GCancellable          *cancellable;
@@ -224,6 +229,76 @@ sink_create_audio_source_cb (NdWindow * self, NdSink * sink)
 }
 
 static void
+window_inhibit_finished_cb (GObject      *source_object,
+                            GAsyncResult *result,
+                            gpointer      user_data)
+{
+  NdWindow *self = ND_WINDOW (user_data);
+  g_autoptr(GError) error = NULL;
+  int id;
+
+  self->inhibit_pending = FALSE;
+
+  id = xdp_portal_session_inhibit_finish (XDP_PORTAL (source_object), result, &error);
+  if (id < 0)
+    {
+      if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning ("NdWindow: Failed to inhibit idle/suspend: %s", error->message);
+      g_object_unref (self);
+      return;
+    }
+
+  if (!self->inhibit_wanted)
+    {
+      if (self->portal)
+        xdp_portal_session_uninhibit (self->portal, id);
+    }
+  else
+    {
+      self->inhibit_id = id;
+      g_debug ("NdWindow: Inhibiting idle/suspend while streaming (id %d)", id);
+    }
+
+  g_object_unref (self);
+}
+
+static void
+window_inhibit (NdWindow *self)
+{
+  XdpParent *parent = NULL;
+
+  self->inhibit_wanted = TRUE;
+
+  if (self->inhibit_id >= 0 || self->inhibit_pending || !self->portal)
+    return;
+
+  self->inhibit_pending = TRUE;
+  parent = xdp_parent_new_gtk (GTK_WINDOW (self));
+  xdp_portal_session_inhibit (self->portal,
+                              parent,
+                              _("Screencasting to a wireless display"),
+                              XDP_INHIBIT_FLAG_IDLE | XDP_INHIBIT_FLAG_SUSPEND,
+                              self->cancellable,
+                              window_inhibit_finished_cb,
+                              g_object_ref (self));
+  xdp_parent_free (parent);
+}
+
+static void
+window_uninhibit (NdWindow *self)
+{
+  self->inhibit_wanted = FALSE;
+
+  if (self->inhibit_id < 0)
+    return;
+
+  g_debug ("NdWindow: Releasing idle/suspend inhibitor (id %d)", self->inhibit_id);
+  if (self->portal)
+    xdp_portal_session_uninhibit (self->portal, self->inhibit_id);
+  self->inhibit_id = -1;
+}
+
+static void
 sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
 {
   NdSinkState state;
@@ -263,6 +338,8 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       break;
 
     case ND_SINK_STATE_STREAMING:
+      window_inhibit (self);
+
       g_list_store_remove_all (self->connect_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
@@ -273,6 +350,8 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       break;
 
     case ND_SINK_STATE_ERROR:
+      window_uninhibit (self);
+
       g_list_store_remove_all (self->connect_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
@@ -283,6 +362,8 @@ sink_notify_state_cb (NdWindow *self, GParamSpec *pspec, NdSink *sink)
       break;
 
     case ND_SINK_STATE_DISCONNECTED:
+      window_uninhibit (self);
+
       g_list_store_remove_all (self->connect_sink_list_model);
       g_list_store_remove_all (self->stream_sink_list_model);
       g_list_store_remove_all (self->error_sink_list_model);
@@ -526,6 +607,8 @@ gnome_nd_window_finalize (GObject *obj)
 {
   NdWindow *self = ND_WINDOW (obj);
 
+  window_uninhibit (self);
+
   g_cancellable_cancel (self->cancellable);
   g_clear_object (&self->cancellable);
   nd_pulseaudio_unload (self->pulse);
@@ -687,6 +770,7 @@ gnome_nd_window_init (NdWindow *self)
                            G_CONNECT_SWAPPED);
 
   self->cancellable = g_cancellable_new ();
+  self->inhibit_id = -1;
 
   /* All of these buttons just stop the stream, which will return us
    * to the DISCONNECTED state and the selection page. */
