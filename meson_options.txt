@@ -8,6 +8,11 @@ option('build_daemon',
        value: true,
        description: 'Build a headless client daemon')
 
+option('build_pw_sink',
+       type: 'boolean',
+       value: true,
+       description: 'Build a pipewire sink')
+
 option('build_app',
        type: 'boolean',
        value: true,
