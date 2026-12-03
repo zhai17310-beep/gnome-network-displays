@@ -31,13 +31,15 @@ G_BEGIN_DECLS
 /* all G-N-D applications have this prefix for sender id */
 #define CC_DEFAULT_SENDER_ID "sender-gnd"
 #define CC_DEFAULT_RECEIVER_ID "receiver-0"
-#define CC_APP_ID "CC1AD845"
+#define CC_APP_ID "CC1AD845"          /* Default Media Receiver (HTTP-muxed path) */
+#define CC_MIRROR_APP_ID "0F5096E8"   /* A/V mirroring (Cast Streaming) */
 
 #define CC_NAMESPACE_AUTH "urn:x-cast:com.google.cast.tp.deviceauth"
 #define CC_NAMESPACE_CONNECTION "urn:x-cast:com.google.cast.tp.connection"
 #define CC_NAMESPACE_HEARTBEAT "urn:x-cast:com.google.cast.tp.heartbeat"
 #define CC_NAMESPACE_RECEIVER "urn:x-cast:com.google.cast.receiver"
 #define CC_NAMESPACE_MEDIA "urn:x-cast:com.google.cast.media"
+#define CC_NAMESPACE_WEBRTC "urn:x-cast:com.google.cast.webrtc"   /* OFFER/ANSWER for mirroring */
 
 #define CC_ERROR 1
 
@@ -68,6 +70,8 @@ typedef enum {
   CC_REC_MSG_TYPE_LOAD_FAILED,
   CC_REC_MSG_TYPE_RECEIVER_STATUS,
   CC_REC_MSG_TYPE_MEDIA_STATUS,
+  CC_REC_MSG_TYPE_ANSWER,                /* Cast mirroring OFFER -> ANSWER (webrtc ns) */
+  CC_REC_MSG_TYPE_CAPABILITIES_RESPONSE, /* Cast mirroring GET_CAPABILITIES response */
   CC_REC_MSG_TYPE_PING,
   CC_REC_MSG_TYPE_PONG,
   CC_REC_MSG_TYPE_CLOSE,
@@ -84,6 +88,8 @@ static const char * const CcReceivedMessageTypeStrings[] =
   [CC_REC_MSG_TYPE_LOAD_FAILED] = "LOAD_FAILED",
   [CC_REC_MSG_TYPE_RECEIVER_STATUS] = "RECEIVER_STATUS",
   [CC_REC_MSG_TYPE_MEDIA_STATUS] = "MEDIA_STATUS",
+  [CC_REC_MSG_TYPE_ANSWER] = "ANSWER",
+  [CC_REC_MSG_TYPE_CAPABILITIES_RESPONSE] = "CAPABILITIES_RESPONSE",
   [CC_REC_MSG_TYPE_PING] = "PING",
   [CC_REC_MSG_TYPE_PONG] = "PONG",
   [CC_REC_MSG_TYPE_CLOSE] = "CLOSE",

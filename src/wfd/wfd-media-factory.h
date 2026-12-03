@@ -30,6 +30,7 @@ typedef enum {
   ELEMENT_VIDEO_NONE,
 
   ELEMENT_AAC_FDK,
+  ELEMENT_AAC_VO,
   ELEMENT_AAC_AVENC,
   ELEMENT_AAC_FAAC,
   ELEMENT_AUDIO_NONE,
@@ -51,18 +52,22 @@ typedef struct
 static const WfdMediaFactoryProfile wfd_media_factory_profiles[] = {
   /* video + audio profiles */
   {PROFILE_HIGH_H264,    ELEMENT_VAH264,     ELEMENT_AAC_FDK,    ELEMENT_MPEGTS},
+  {PROFILE_HIGH_H264,    ELEMENT_VAH264,     ELEMENT_AAC_VO,     ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAH264,     ELEMENT_AAC_AVENC,  ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAH264,     ELEMENT_AAC_FAAC,   ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAH264,     ELEMENT_AUDIO_NONE, ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAAPIH264,  ELEMENT_AAC_FDK,    ELEMENT_MPEGTS},
+  {PROFILE_HIGH_H264,    ELEMENT_VAAPIH264,  ELEMENT_AAC_VO,     ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAAPIH264,  ELEMENT_AAC_AVENC,  ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAAPIH264,  ELEMENT_AAC_FAAC,   ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_VAAPIH264,  ELEMENT_AUDIO_NONE, ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_X264,       ELEMENT_AAC_FDK,    ELEMENT_MPEGTS},
+  {PROFILE_HIGH_H264,    ELEMENT_X264,       ELEMENT_AAC_VO,     ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_X264,       ELEMENT_AAC_AVENC,  ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_X264,       ELEMENT_AAC_FAAC,   ELEMENT_MPEGTS},
   {PROFILE_HIGH_H264,    ELEMENT_X264,       ELEMENT_AUDIO_NONE, ELEMENT_MPEGTS},
   {PROFILE_BASE_H264,    ELEMENT_OPENH264,   ELEMENT_AAC_FDK,    ELEMENT_MPEGTS},
+  {PROFILE_BASE_H264,    ELEMENT_OPENH264,   ELEMENT_AAC_VO,     ELEMENT_MPEGTS},
   {PROFILE_BASE_H264,    ELEMENT_OPENH264,   ELEMENT_AAC_AVENC,  ELEMENT_MPEGTS},
   {PROFILE_BASE_H264,    ELEMENT_OPENH264,   ELEMENT_AAC_FAAC,   ELEMENT_MPEGTS},
   {PROFILE_BASE_H264,    ELEMENT_OPENH264,   ELEMENT_AUDIO_NONE, ELEMENT_MPEGTS},
@@ -83,7 +88,8 @@ WfdMediaFactory * wfd_media_factory_new (void);
 gboolean wfd_media_factory_lookup_encoders (WfdMediaFactory *self,
                                             WfdMediaProfile  media_profile,
                                             GStrv           *missing_video,
-                                            GStrv           *missing_audio);
+                                            GStrv           *missing_audio,
+                                            GStrv           *missing_muxer);
 
 /* Just because it is convenient to have next to the pipeline creation code */
 GstElement * wfd_media_factory_create_element (GstRTSPMediaFactory *factory,

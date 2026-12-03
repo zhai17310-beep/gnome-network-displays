@@ -8,20 +8,36 @@ G_BEGIN_DECLS
 
 #define WFD_TYPE_PARAMS (wfd_params_get_type ())
 
+typedef enum {
+  WFD_LATENCY_MODE_UNKNOWN = 0,
+  WFD_LATENCY_MODE_LOW,
+  WFD_LATENCY_MODE_NORMAL,
+  WFD_LATENCY_MODE_HIGH,
+} WfdLatencyMode;
+
 struct _WfdParams
 {
   /*< public >*/
-  gchar         *profile;
-  guint16        primary_rtp_port;
-  guint16        secondary_rtp_port;
-  gboolean       rtcp_port_invalid;
-  GByteArray    *edid;
+  gchar      *profile;
+  guint16     primary_rtp_port;
+  guint16     secondary_rtp_port;
+  gboolean    secondary_rtp_port_invalid;
+  GByteArray *edid;
 
-  gboolean       idr_request_capability;
-  gboolean       ms_cursor_capability;
-  guint16        ms_cursor_width;
-  guint16        ms_cursor_height;
-  guint16        ms_cursor_port;
+  gboolean    idr_request_capability;
+  gboolean    ms_cursor_capability;
+  guint16     ms_cursor_width;
+  guint16     ms_cursor_height;
+  guint16     ms_cursor_port;
+
+  /* Microsoft Protocol Extensions (MS-WFDPE) */
+  gboolean       ms_latency_management_capability;
+  WfdLatencyMode ms_latency_mode;
+  gboolean       ms_rtcp_capability;
+  guint32        ms_max_bitrate;
+  gboolean       ms_audio_mute_capability;
+  gboolean       ms_audio_muted;
+  guint64        ms_video_formats;
 
   WfdVideoCodec *selected_codec;
   WfdResolution *selected_resolution;

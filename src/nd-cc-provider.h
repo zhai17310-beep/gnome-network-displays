@@ -34,7 +34,20 @@ GaClient * nd_cc_provider_get_client (NdCCProvider *provider);
 
 GSocketClient * nd_cc_provider_get_signalling_client (NdCCProvider *provider);
 
-gboolean nd_cc_provider_browse (NdCCProvider * provider,
-                                GError       * error);
+gboolean nd_cc_provider_browse (NdCCProvider *provider,
+                                GError      **error);
+
+void nd_cc_provider_stop_browsing (NdCCProvider *provider);
+
+gboolean nd_cc_provider_is_browsing (NdCCProvider *provider);
+
+/* Inject a sink for a known receiver without mDNS discovery. Returns the
+ * existing sink if one with the same IP is already known. */
+NdSink * nd_cc_provider_add_manual_sink (NdCCProvider *provider,
+                                         const gchar  *name,
+                                         const gchar  *ip);
+
+gboolean nd_cc_provider_remove_manual_sink (NdCCProvider *provider,
+                                            NdSink       *sink);
 
 G_END_DECLS

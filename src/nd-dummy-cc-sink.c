@@ -33,9 +33,11 @@ struct _NdDummyCCSink
 
   GtkStringList *missing_video_codec;
   GtkStringList *missing_audio_codec;
+  GtkStringList *missing_muxer_codec;
   char          *missing_firewall_zone;
 
   CcHttpServer  *http_server;
+  guint          start_server_id;
 };
 
 enum {
@@ -51,6 +53,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -114,6 +117,10 @@ nd_dummy_cc_sink_get_property (GObject    *object,
       g_value_set_object (value, sink->missing_video_codec);
       break;
 
+    case PROP_MISSING_MUXER_CODEC:
+      g_value_set_object (value, sink->missing_muxer_codec);
+      break;
+
     case PROP_MISSING_AUDIO_CODEC:
       g_value_set_object (value, sink->missing_audio_codec);
       break;
@@ -137,7 +144,10 @@ nd_dummy_cc_sink_finalize (GObject *object)
 
   g_clear_object (&self->missing_video_codec);
   g_clear_object (&self->missing_audio_codec);
+  g_clear_object (&self->missing_muxer_codec);
   g_clear_pointer (&self->missing_firewall_zone, g_free);
+
+  g_clear_pointer (&self->uuid, g_free);
 
   G_OBJECT_CLASS (nd_dummy_cc_sink_parent_class)->finalize (object);
 }
@@ -158,6 +168,7 @@ nd_dummy_cc_sink_class_init (NdDummyCCSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 }
 
@@ -234,11 +245,14 @@ start_server (NdDummyCCSink *self)
   g_autoptr(GError) error = NULL;
   guint port;
 
+  self->start_server_id = 0;
+
   if (!cc_http_server_start_server (self->http_server, &error))
     {
       g_warning ("Error starting http server: %s", error->message);
       self->state = ND_SINK_STATE_ERROR;
       g_object_notify (G_OBJECT (self), "state");
+      return G_SOURCE_REMOVE;
     }
 
   g_object_get (self->http_server, "port", &port, NULL);
@@ -252,7 +266,10 @@ nd_dummy_cc_sink_sink_start_stream (NdSink *sink)
 {
   NdDummyCCSink *self = ND_DUMMY_CC_SINK (sink);
   gboolean have_cc_codecs;
-  GStrv missing_video = NULL, missing_audio = NULL;
+
+  g_auto(GStrv) missing_video = NULL;
+  g_auto(GStrv) missing_audio = NULL;
+  g_auto(GStrv) missing_muxer = NULL;
 
   g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
 
@@ -261,15 +278,19 @@ nd_dummy_cc_sink_sink_start_stream (NdSink *sink)
 
   have_cc_codecs = cc_http_server_lookup_encoders (self->http_server,
                                                    &missing_video,
-                                                   &missing_audio);
+                                                   &missing_audio,
+                                                   &missing_muxer);
   g_clear_object (&self->missing_video_codec);
   g_clear_object (&self->missing_audio_codec);
+  g_clear_object (&self->missing_muxer_codec);
 
   self->missing_video_codec = gtk_string_list_new ((const char *const *) missing_video);
   self->missing_audio_codec = gtk_string_list_new ((const char *const *) missing_audio);
+  self->missing_muxer_codec = gtk_string_list_new ((const char *const *) missing_muxer);
 
   g_object_notify (G_OBJECT (self), "missing-video-codec");
   g_object_notify (G_OBJECT (self), "missing-audio-codec");
+  g_object_notify (G_OBJECT (self), "missing-muxer-codec");
 
   if (!have_cc_codecs)
     {
@@ -304,7 +325,8 @@ nd_dummy_cc_sink_sink_start_stream (NdSink *sink)
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");
 
-  g_idle_add (G_SOURCE_FUNC (start_server), self);
+  /* Removed again by stop_stream, which finalize runs too. */
+  self->start_server_id = g_idle_add (G_SOURCE_FUNC (start_server), self);
 
   return g_object_ref (sink);
 
@@ -321,11 +343,8 @@ nd_dummy_cc_sink_sink_stop_stream (NdSink *sink)
 {
   NdDummyCCSink *self = ND_DUMMY_CC_SINK (sink);
 
-  if (self->http_server)
-    {
-      cc_http_server_finalize (G_OBJECT (self->http_server));
-      self->http_server = NULL;
-    }
+  g_clear_handle_id (&self->start_server_id, g_source_remove);
+  g_clear_object (&self->http_server);
 
   self->state = ND_SINK_STATE_DISCONNECTED;
   g_object_notify (G_OBJECT (self), "state");

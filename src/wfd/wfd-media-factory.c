@@ -1,5 +1,6 @@
 #include "gnome-network-displays-config.h"
 #include "wfd-media-factory.h"
+#include "../nd-media-encoders.h"
 #include "wfd-media.h"
 
 static const gchar * wfd_gst_elements[ELEMENT_NONE + 1] = {
@@ -10,6 +11,7 @@ static const gchar * wfd_gst_elements[ELEMENT_NONE + 1] = {
   [ELEMENT_VIDEO_NONE] = NULL,
 
   [ELEMENT_AAC_FDK] = "fdkaacenc",
+  [ELEMENT_AAC_VO] = "voaacenc",
   [ELEMENT_AAC_AVENC] = "avenc_aac",
   [ELEMENT_AAC_FAAC] = "faac",
   [ELEMENT_AUDIO_NONE] = NULL,
@@ -40,6 +42,9 @@ enum {
 };
 
 static guint signals[NR_SIGNALS];
+
+/* How long mpegtsmux waits for every pad; it adds to the pipeline latency. */
+#define WFD_MUX_LATENCY (200 * GST_MSECOND)
 
 static void
 encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
@@ -147,13 +152,22 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
   scale = gst_element_factory_make ("videoscale", "wfd-scale");
   g_object_set (scale,
                 "qos", TRUE,
+                /* Preserve aspect ratio (letterbox) rather than stretch when the
+                 * source aspect changes, e.g. after a monitor rotation. */
+                "add-borders", TRUE,
                 NULL);
   success &= gst_bin_add (bin, scale);
 
+  /* Pin square pixels: with the size fixed but the pixel-aspect-ratio left
+   * open, videoscale satisfies an aspect mismatch (e.g. a portrait phone
+   * panel into a 16:9 stream) by going anamorphic instead of adding the
+   * borders requested above — and receivers assume square pixels, so the
+   * picture arrives stretched. */
   caps = gst_caps_new_simple ("video/x-raw",
                               "framerate", GST_TYPE_FRACTION, 30, 1,
                               "width", G_TYPE_INT, 1920,
                               "height", G_TYPE_INT, 1080,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
@@ -216,31 +230,59 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
       success &= gst_bin_add (bin, encoder);
 
       gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
+      /* Bound the encoder's reported latency already at construction time.
+       * wfd_configure_media_element () sets these again later, but the
+       * pipeline's latency can be negotiated before it runs, and x264enc's
+       * defaults (40-frame rc-lookahead plus frame threads) report a minimum
+       * latency of over 2 s. That exceeds the mpegtsmux queues' bound and
+       * makes the aggregator fail latency negotiation (min > max), producing
+       * clock errors during streaming. */
+      g_object_set (encoder,
+                    "tune", 0x4, /* zero latency */
+                    "speed-preset", 1, /* ultrafast */
+                    "rc-lookahead", 0,
+                    "sync-lookahead", 0,
+                    "b-adapt", FALSE,
+                    "bframes", (guint) 0,
+                    "sliced-threads", FALSE,
+                    "threads", 1,
+                    NULL);
       break;
 
     case ELEMENT_VAH264:
-      encoder = gst_element_factory_make ("vah264enc", "wfd-encoder");
-      encoder_elem = encoder;
-      success &= gst_bin_add (bin, encoder);
-      g_object_set (encoder,
-                    "qos", TRUE,
-                    "key-int-max", 30,
-                    "num-slices", 1,
-                    "cabac", FALSE,
-                    "dct8x8", FALSE,
-                    NULL);
+      {
+        NdMediaRateControl rate_control;
 
-      break;
+        encoder = gst_element_factory_make ("vah264enc", "wfd-encoder");
+        encoder_elem = encoder;
+        success &= gst_bin_add (bin, encoder);
+        g_object_set (encoder,
+                      "qos", TRUE,
+                      "key-int-max", 30,
+                      "num-slices", 1,
+                      "cabac", FALSE,
+                      "dct8x8", FALSE,
+                      NULL);
+
+        rate_control = nd_media_encoder_apply_rate_control (encoder);
+        g_object_set_data (G_OBJECT (encoder),
+                           "wfd-rate-control-cqp",
+                           GINT_TO_POINTER (!nd_media_rate_control_uses_bitrate (rate_control)));
+
+        break;
+      }
 
     case ELEMENT_VAAPIH264:
       {
         GstElement *vaapi_encoder;
         GstElement *vaapi_convert;
+        GstElement *encoder_sink;
 
         encoder = gst_bin_new ("wfd-encoder-bin");
 
         vaapi_convert = gst_element_factory_make ("vaapipostproc", "wfd-vaapi-convert");
-        success &= gst_bin_add (GST_BIN (encoder), vaapi_convert);
+        if (vaapi_convert)
+          success &= gst_bin_add (GST_BIN (encoder), vaapi_convert);
 
         vaapi_encoder = gst_element_factory_make ("vaapih264enc", "wfd-encoder");
         encoder_elem = vaapi_encoder;
@@ -248,7 +290,6 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
         g_object_set (vaapi_encoder,
                       "qos", TRUE,
-                      "rate-control", 2, /* constant bitrate */
                       "keyframe-period", 30,
                       "max-bframes", 0,
                       "refs", 1,
@@ -258,17 +299,33 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                       "compliance-mode", 0, /* strict */
                       NULL);
 
-        gst_element_link (vaapi_convert, vaapi_encoder);
+        /* The gstreamer-vaapi rate-control enum is not filtered by driver
+         * support, so probing it cannot detect what actually works (see
+         * nd_media_encoder_apply_rate_control). Deliberately leave the
+         * element on its CQP default — the only mode every driver
+         * implements. */
+        g_object_set_data (G_OBJECT (vaapi_encoder),
+                           "wfd-rate-control-cqp",
+                           GINT_TO_POINTER (TRUE));
 
+        if (vaapi_convert)
+          {
+            success &= gst_element_link (vaapi_convert, vaapi_encoder);
+            encoder_sink = vaapi_convert;
+          }
+        else
+          encoder_sink = vaapi_encoder;
 
-        gst_element_add_pad (encoder,
-                             gst_ghost_pad_new ("sink",
-                                                gst_element_get_static_pad (vaapi_convert,
-                                                                            "sink")));
-        gst_element_add_pad (encoder,
-                             gst_ghost_pad_new ("src",
-                                                gst_element_get_static_pad (vaapi_encoder,
-                                                                            "src")));
+        {
+          g_autoptr(GstPad) encoder_sink_pad = gst_element_get_static_pad (encoder_sink, "sink");
+
+          gst_element_add_pad (encoder, gst_ghost_pad_new ("sink", encoder_sink_pad));
+        }
+        {
+          g_autoptr(GstPad) encoder_src_pad = gst_element_get_static_pad (vaapi_encoder, "src");
+
+          gst_element_add_pad (encoder, gst_ghost_pad_new ("src", encoder_src_pad));
+        }
 
         success &= gst_bin_add (bin, encoder);
         break;
@@ -311,9 +368,13 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
   queue_mpegmux_video = gst_element_factory_make ("queue", "wfd-mpegmux-video-queue");
   success &= gst_bin_add (bin, queue_mpegmux_video);
+  /* Generous max-size-time: a queue's time bound caps the pipeline's maximum
+   * latency, and if a transient encoder latency spike pushes the minimum
+   * above it the mpegtsmux aggregator fails latency negotiation (min > max).
+   * The queue only fills as needed, so the headroom adds no delay. */
   g_object_set (queue_mpegmux_video,
                 "max-size-buffers", (guint) 1000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", (guint64) 3000 * GST_MSECOND,
                 NULL);
 
   success &= gst_element_link_many (source,
@@ -353,10 +414,12 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   if (!audio_source)
     return NULL;
 
-  g_autoptr(GstCaps) caps = NULL;
+  g_autoptr(GstCaps) raw_caps = NULL;
+  g_autoptr(GstCaps) encoded_caps = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
 
   GstElement *audioencoder;
+  GstElement *audioparse;
   GstElement *audioresample;
   GstElement *audioconvert;
   GstElement *queue_mpegmux_audio;
@@ -378,6 +441,16 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
     {
     case ELEMENT_AAC_FDK:
       audioencoder = gst_element_factory_make ("fdkaacenc", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
+      break;
+
+    case ELEMENT_AAC_VO:
+      audioencoder = gst_element_factory_make ("voaacenc", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
       break;
 
     case ELEMENT_AAC_FAAC:
@@ -386,6 +459,9 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
 
     case ELEMENT_AAC_AVENC:
       audioencoder = gst_element_factory_make ("avenc_aac", "wfd-audio-aac-enc");
+      g_object_set (audioencoder,
+                    "bitrate", (gint) 128000,
+                    NULL);
       break;
 
     default:
@@ -393,28 +469,48 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
     }
   success &= gst_bin_add (audio_pipeline, audioencoder);
 
+  /* Some sinks freeze on the first frame if the AAC stream is not cleanly
+   * framed; reparse the encoder output rather than passing it through. */
+  audioparse = gst_element_factory_make ("aacparse", "wfd-audio-aac-parse");
+  g_object_set (audioparse,
+                "disable-passthrough", TRUE,
+                NULL);
+  success &= gst_bin_add (audio_pipeline, audioparse);
+
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
+  /* max-size-time bounds the maximum latency; see the video mpegmux queue. */
   g_object_set (queue_mpegmux_audio,
                 "max-size-buffers", (guint) 100000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", (guint64) 3000 * GST_MSECOND,
                 "leaky", 0,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
 
-  caps = gst_caps_new_simple ("audio/mpeg",
-                              "channels", G_TYPE_INT, 2,
-                              "rate", G_TYPE_INT, 48000,
-                              NULL);
+  raw_caps = gst_caps_new_simple ("audio/x-raw",
+                                  "channels", G_TYPE_INT, 2,
+                                  "rate", G_TYPE_INT, 48000,
+                                  NULL);
+
+  /* Pin the exact stream layout going into the muxer: bare audio/mpeg caps
+   * leave the AAC framing ambiguous, which freezes picky sinks. */
+  encoded_caps = gst_caps_new_simple ("audio/mpeg",
+                                      "mpegversion", G_TYPE_INT, 4,
+                                      "stream-format", G_TYPE_STRING, "raw",
+                                      "framed", G_TYPE_BOOLEAN, TRUE,
+                                      "channels", G_TYPE_INT, 2,
+                                      "rate", G_TYPE_INT, 48000,
+                                      NULL);
 
   success &= gst_element_link_many (audio_source, audioresample, audioconvert, NULL);
-  success &= gst_element_link (audioconvert, audioencoder);
-  success &= gst_element_link_filtered (audioencoder, queue_mpegmux_audio, caps);
-  g_clear_pointer (&caps, gst_caps_unref);
+  success &= gst_element_link_filtered (audioconvert, audioencoder, raw_caps);
+  success &= gst_element_link (audioencoder, audioparse);
+  success &= gst_element_link_filtered (audioparse, queue_mpegmux_audio, encoded_caps);
 
-  gst_element_add_pad (GST_ELEMENT (audio_pipeline),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_mpegmux_audio,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_mpegmux_audio, "src");
+
+    gst_element_add_pad (GST_ELEMENT (audio_pipeline), gst_ghost_pad_new ("src", src_pad));
+  }
 
   if (!success)
     {
@@ -454,6 +550,7 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   success &= gst_bin_add (bin, mpegmux);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
+                "latency", WFD_MUX_LATENCY, /* Wait for all pads to have caps/data before outputting */
                 NULL);
 
 
@@ -503,14 +600,31 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
 static GstElement *
 wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *media)
 {
+  WfdMediaFactory *self = WFD_MEDIA_FACTORY (factory);
+  GstClockTime latency;
   GstElement *pipeline;
 
   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
 
-  /* We need a high latency for the openh264 encoder at least when the
-   * usage-type is set to "screen". After e.g. scene changes the latency will
-   * be very high for short periods of time, and this prevents further issues. */
-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 500 * GST_MSECOND);
+  /* The RTSP server's RTP udpsink runs with sync=TRUE, so the configured
+   * latency directly paces the outgoing packets and becomes glass-to-glass
+   * delay: keep it as low as the mux wait plus the selected encoder allow.
+   * The hardware and x264 (zerolatency, bounded at construction time in
+   * wfd_media_factory_create_video_element) encoders take a frame or two.
+   * openh264 needs more headroom: after e.g. scene changes its latency
+   * spikes for short periods without being reported in its minimum, and a
+   * budget below that causes further issues downstream. */
+  switch (wfd_media_factory_profiles[self->factory_profile].video_encoder)
+    {
+    case ELEMENT_OPENH264:
+      latency = WFD_MUX_LATENCY + 300 * GST_MSECOND;
+      break;
+
+    default:
+      latency = WFD_MUX_LATENCY + 50 * GST_MSECOND;
+      break;
+    }
+  gst_pipeline_set_latency (GST_PIPELINE (pipeline), latency);
 
   return pipeline;
 }
@@ -533,10 +647,34 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   guint gop_size = resolution->refresh_rate;
   guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
 
-  /* Limit initial video bitrate to 512kBit/s to ensure we don't
-   * saturate the wifi link.
-   * This is a rather bad method, but it kind of works. */
-  bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
+  /* If the sink provided a maximum bitrate via MS-WFDPE, use that.
+   * Otherwise fall back to the shared resolution-based bitrate ladder so we
+   * don't saturate the wifi link. */
+  if (params->ms_max_bitrate > 0)
+    {
+      /* Not below 1 Mbit/s: a smaller cap would make the stream unusable. */
+      guint32 ms_bitrate_kbit = MAX (params->ms_max_bitrate / 1000, 1000);
+      bitrate_kbit = MIN (bitrate_kbit, ms_bitrate_kbit);
+      g_debug ("WfdMediaFactory: Using MS-WFDPE max bitrate: %u kbit/s", bitrate_kbit);
+    }
+  else
+    {
+      guint ladder_kbit = nd_media_video_bitrate_for_size (resolution->width, resolution->height) / 1000;
+      guint fallback_cap_kbit;
+
+      /* Budget the stream from the shared ladder, like the Chromecast and
+       * AirPlay protocol paths do (8 Mbit at 1080p-class areas, 12 for 1440p-class
+       * incl. tall phone panels, 4 at 720p) — except 4K-class modes, which
+       * keep this branch's historical 30 Mbit headroom instead of the
+       * ladder's 20 so the picture is not starved. Still bounded by the
+       * codec's level-derived maximum above. */
+      if (ladder_kbit >= 20 * 1000)
+        fallback_cap_kbit = 30 * 1000;
+      else
+        fallback_cap_kbit = ladder_kbit;
+
+      bitrate_kbit = MIN (bitrate_kbit, fallback_cap_kbit);
+    }
 
   if (resolution->interlaced)
     g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");
@@ -547,11 +685,13 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   if (encoder_impl == ELEMENT_VAAPIH264)
     quirks = WFD_QUIRK_NO_IDR;
 
-  if (params->rtcp_port_invalid)
+  if (params->secondary_rtp_port_invalid && !params->ms_rtcp_capability)
     {
-      g_debug ("WfdMediaFactory: Detected potential RTCP port issue, disabling keep-alive");
+      g_debug ("WfdMediaFactory: Sink sent a nonsensical secondary RTP port; disabling keep-alive");
       quirks |= WFD_QUIRK_NO_KEEPALIVE;
     }
+  else if (params->ms_rtcp_capability)
+    g_debug ("WfdMediaFactory: Sink supports MS-WFDPE RTCP capability");
 
   /* Decrease the number of keyframes if the device is able to request
    * IDRs by itself.
@@ -574,10 +714,13 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_clear_pointer (&caps, gst_caps_unref);
     }
 
+  /* Square pixels, so an aspect mismatch is padded, not stretched (see
+   * wfd_media_factory_create_video_element). */
   caps = gst_caps_new_simple ("video/x-raw",
                               "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
                               "width", G_TYPE_INT, resolution->width,
                               "height", G_TYPE_INT, resolution->height,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
                               NULL);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
@@ -612,14 +755,16 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
           gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
         }
 
+      /* Note: x264enc's pass=4 is "quant" (constant quantizer), despite the
+       * old comment here claiming constant bitrate; it silently disabled the
+       * "bitrate" property below. The default pass=0 is the actual CBR mode. */
       g_object_set (encoder,
                     "qos", TRUE,
-                    "pass", 4, /* constant bit rate encoding */
+                    "pass", 0, /* constant bit rate encoding */
                     "tune", 0x4, /* zero latency */
                     "speed-preset", 1, /* ultrafast */
-                    "rc-lookahead", 1,
                     "threads", 1,
-                    "vbv-buf-capacity", 50,
+                    "vbv-buf-capacity", 250, /* sized to the pipeline's low-latency budget */
                     "dct8x8", FALSE,
                     "ref", 1,
                     "cabac", FALSE,
@@ -641,10 +786,19 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       else
         profile = WFD_H264_PROFILE_BASE;
 
-      g_object_set (encoder,
-                    "key-int-max", (guint) gop_size,
-                    "bitrate",  bitrate_kbit,
-                    NULL);
+      if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (encoder), "wfd-rate-control-cqp")))
+        {
+          g_object_set (encoder,
+                        "key-int-max", (guint) gop_size,
+                        NULL);
+        }
+      else
+        {
+          g_object_set (encoder,
+                        "key-int-max", (guint) gop_size,
+                        "bitrate", bitrate_kbit,
+                        NULL);
+        }
       break;
 
     case ELEMENT_VAAPIH264:
@@ -653,10 +807,19 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       else
         profile = WFD_H264_PROFILE_BASE;
 
-      g_object_set (encoder,
-                    "keyframe-period", (guint) gop_size,
-                    "bitrate",  bitrate_kbit,
-                    NULL);
+      if (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (encoder), "wfd-rate-control-cqp")))
+        {
+          g_object_set (encoder,
+                        "keyframe-period", (guint) gop_size,
+                        NULL);
+        }
+      else
+        {
+          g_object_set (encoder,
+                        "keyframe-period", (guint) gop_size,
+                        "bitrate", bitrate_kbit,
+                        NULL);
+        }
       break;
 
     default:
@@ -770,31 +933,10 @@ wfd_media_factory_class_init (WfdMediaFactoryClass *klass)
 static gboolean
 wfd_gst_element_present (WfdGstElement element)
 {
-  g_autoptr(GstElementFactory) encoder_factory = NULL;
-
-  /* -1 = not found
-   *  0 = not checked
-   *  1 = found
-   */
-  static gint8 found_elements[ELEMENT_NONE] = {0};
-
   if (element == ELEMENT_VIDEO_NONE || element == ELEMENT_AUDIO_NONE)
     return TRUE; /* is "nothing" found? yes! */
 
-  if (found_elements[element] != 0)
-    return found_elements[element] == 1;
-
-  encoder_factory = gst_element_factory_find (wfd_gst_elements[element]);
-
-  if (encoder_factory != NULL)
-    {
-      g_debug ("WfdMediaFactory: Found %s gst element.", wfd_gst_elements[element]);
-      found_elements[element] = 1;
-      return TRUE;
-    }
-
-  found_elements[element] = -1;
-  return FALSE;
+  return nd_media_element_present (wfd_gst_elements[element]);
 }
 
 static gint
@@ -812,9 +954,16 @@ wfd_gst_media_profile_present (WfdMediaProfile media_profile)
       if (wfd_media_factory_profiles[factory_profile].media_profile == media_profile &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].video_encoder) &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].audio_encoder) &&
+          /* The audio chain also needs aacparse (see create_audio_element);
+           * without it, fall through to the AUDIO_NONE rows. */
+          (wfd_media_factory_profiles[factory_profile].audio_encoder == ELEMENT_AUDIO_NONE ||
+           nd_media_element_present ("aacparse")) &&
           wfd_gst_element_present (wfd_media_factory_profiles[factory_profile].muxer))
         {
-          g_debug ("WfdMediaFactory: Found elements for media profile: %d", media_profile);
+          g_debug ("WfdMediaFactory: Found elements for media profile: %d using video=%s audio=%s",
+                   media_profile,
+                   wfd_gst_elements[wfd_media_factory_profiles[factory_profile].video_encoder] ? : "none",
+                   wfd_gst_elements[wfd_media_factory_profiles[factory_profile].audio_encoder] ? : "none");
           return factory_profile;
         }
     }
@@ -826,12 +975,14 @@ gboolean
 wfd_media_factory_lookup_encoders (WfdMediaFactory *self,
                                    WfdMediaProfile  media_profile,
                                    GStrv           *missing_video,
-                                   GStrv           *missing_audio)
+                                   GStrv           *missing_audio,
+                                   GStrv           *missing_muxer)
 {
   gint factory_profile;
 
   *missing_video = NULL;
   *missing_audio = NULL;
+  *missing_muxer = NULL;
 
   /* check for particular profile */
   if (media_profile != PROFILE_LAST)
@@ -875,11 +1026,10 @@ missing_elements:
                                 NULL };
           *missing_video = (GStrv) g_strdupv (missing);
         }
-      /* use missing_video for muxer as well (legacy reasons) */
       else if (!wfd_gst_element_present (ELEMENT_MPEGTS))
         {
           gchar *missing[2] = { (gchar *) wfd_gst_elements[ELEMENT_MPEGTS], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;
@@ -895,11 +1045,10 @@ missing_elements:
                                 NULL };
           *missing_video = (GStrv) g_strdupv (missing);
         }
-      /* use missing_video for muxer as well (legacy reasons) */
       else if (!wfd_gst_element_present (ELEMENT_MPEGTS))
         {
           gchar *missing[2] = { (gchar *) wfd_gst_elements[ELEMENT_MPEGTS], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;
@@ -909,10 +1058,12 @@ missing_elements:
     }
 
   if (!wfd_gst_element_present (ELEMENT_AAC_FDK) &&
+      !wfd_gst_element_present (ELEMENT_AAC_VO) &&
       !wfd_gst_element_present (ELEMENT_AAC_AVENC) &&
       !wfd_gst_element_present (ELEMENT_AAC_FAAC))
     {
-      gchar *missing[4] = { (gchar *) wfd_gst_elements[ELEMENT_AAC_FDK],
+      gchar *missing[5] = { (gchar *) wfd_gst_elements[ELEMENT_AAC_FDK],
+                            (gchar *) wfd_gst_elements[ELEMENT_AAC_VO],
                             (gchar *) wfd_gst_elements[ELEMENT_AAC_AVENC],
                             (gchar *) wfd_gst_elements[ELEMENT_AAC_FAAC],
                             NULL };

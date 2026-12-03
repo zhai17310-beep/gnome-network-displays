@@ -8,7 +8,7 @@
         "--device=dri",
         "--share=ipc",
         "--share=network",
-        "--socket=pulseaudio",
+        "--filesystem=xdg-run/pipewire-0",
         "--socket=wayland",
         "--socket=fallback-x11",
         "--system-talk-name=org.freedesktop.Avahi",
@@ -24,11 +24,14 @@
         "files/libprotobuf-c/libprotobuf-c.json",
         "files/NetworkManager/NetworkManager.json",
         "files/libportal/libportal.json",
+        "files/libplist/libplist.json",
         {
             "name": "gnome-network-displays",
             "buildsystem": "meson",
             "config-opts": [
-                "-Dfirewalld_zone=false"
+                "-Dfirewalld_zone=false",
+                "-Dbuild_daemon=false",
+                "-Dbuild_extension=false"
             ],
             "sources": [
                 {

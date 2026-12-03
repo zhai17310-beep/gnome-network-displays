@@ -1,4 +1,4 @@
-/* nd-daemon.c
+/* daemon/main.c
  *
  * Copyright 2023 Pedro Sader Azevedo <pedro.saderazevedo@proton.me>
  *
@@ -16,6 +16,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <locale.h>
+#include <glib/gi18n.h>
 #include <gst/gst.h>
 #include <glib-object.h>
 #include <gio/gio.h>
@@ -27,7 +29,7 @@ terminate_received_cb (GAction  *action,
                        GVariant *parameter,
                        NdDaemon *daemon)
 {
-  g_application_release (G_APPLICATION (daemon));
+  g_application_quit (G_APPLICATION (daemon));
 }
 
 static void
@@ -46,6 +48,12 @@ main (int   argc,
 {
   g_autoptr(NdDaemon) daemon = NULL;
 
+  /* The display state and protocol names it publishes are translated. */
+  setlocale (LC_ALL, "");
+  bindtextdomain (GETTEXT_PACKAGE, LOCALEDIR);
+  bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
+  textdomain (GETTEXT_PACKAGE);
+
   gst_init (&argc, &argv);
 
   daemon = g_object_new (ND_TYPE_DAEMON,
@@ -55,7 +63,7 @@ main (int   argc,
 
   add_actions (G_APPLICATION (daemon));
 
-  g_set_application_name ("GNOME Network Displays daemon");
+  g_set_application_name ("Network Displays daemon");
 
   return g_application_run (G_APPLICATION (daemon), argc, argv);
 }

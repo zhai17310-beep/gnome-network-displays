@@ -54,11 +54,18 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   g_autoptr(GPtrArray) sink_matches = NULL;
   g_autoptr(GPtrArray) meta_sinks = NULL;
   NdMetaSink *meta_sink;
+  gchar *sink_name = NULL;
 
-  g_debug ("NdMetaProvider: Provider sink added cb");
+  g_object_get (sink, "display-name", &sink_name, NULL);
+  g_debug ("NdMetaProvider: Provider sink added cb for '%s' (%s)",
+           sink_name ? sink_name : "(null)", G_OBJECT_TYPE_NAME (sink));
+  g_free (sink_name);
 
   g_object_get (sink, "matches", &sink_matches, NULL);
   g_assert (sink_matches != NULL);
+
+  g_debug ("NdMetaProvider: Sink has %u matches, checking against %u existing meta_sinks",
+           sink_matches->len, meta_provider->sinks->len);
 
   meta_sinks = g_ptr_array_new ();
 
@@ -72,12 +79,17 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   if (meta_sinks->len > 0)
     {
       meta_sink = g_ptr_array_remove_index (meta_sinks, 0);
+      g_debug ("NdMetaProvider: Found matching meta_sink, merging sink into it");
 
       while (meta_sinks->len > 0)
         {
-          NdMetaSink *merge_meta;
+          /* meta_sinks borrows (no free func); hold our own ref across the merge
+           * because removing merge_meta from meta_provider->sinks drops the ref
+           * that array owns, which would otherwise free it mid-use. */
+          g_autoptr(NdMetaSink) merge_meta = g_object_ref (g_ptr_array_index (meta_sinks, 0));
           NdSink *merge_sink;
-          merge_meta = g_ptr_array_remove_index_fast (meta_sinks, 0);
+
+          g_ptr_array_remove_index_fast (meta_sinks, 0);
           g_debug ("NdMetaProvider: Removing previous meta sink from internal list");
           if (!g_ptr_array_remove (meta_provider->sinks, merge_meta))
             g_warning ("NdMetaProvider: Could not remove previous meta sink from internal list!");
@@ -85,8 +97,9 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
 
           while ((merge_sink = nd_meta_sink_get_sink (merge_meta)))
             {
-              nd_meta_sink_remove_sink (merge_meta, merge_sink);
-              nd_meta_sink_add_sink (meta_sink, merge_sink);
+              g_autoptr(NdSink) held = g_object_ref (merge_sink);
+              nd_meta_sink_remove_sink (merge_meta, held);
+              nd_meta_sink_add_sink (meta_sink, held);
             }
         }
 
@@ -106,11 +119,37 @@ provider_sink_added_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider 
   g_signal_emit_by_name (meta_provider, "sink-added", meta_sink);
 }
 
+/* A manual sink only stands in for a protocol of a display found by another
+ * one: once no discovered sink is left, the display is gone. */
+static void
+drop_orphaned_manual_sinks (NdMetaProvider *meta_provider, NdMetaSink *meta_sink)
+{
+  g_autoptr(GPtrArray) children = NULL;
+  g_autoptr(GPtrArray) manual = g_ptr_array_new_with_free_func (g_object_unref);
+
+  g_object_get (meta_sink, "sinks", &children, NULL);
+  for (guint i = 0; children != NULL && i < children->len; i++)
+    {
+      NdSink *child = g_ptr_array_index (children, i);
+
+      if (!g_object_get_data (G_OBJECT (child), ND_SINK_MANUAL_KEY))
+        return;
+      g_ptr_array_add (manual, g_object_ref (child));
+    }
+
+  /* Removal re-enters provider_sink_removed_cb and mutates the live list. */
+  for (guint i = 0; i < manual->len; i++)
+    for (guint j = 0; j < meta_provider->providers->len; j++)
+      if (nd_provider_remove_manual_sink (g_ptr_array_index (meta_provider->providers, j),
+                                          g_ptr_array_index (manual, i)))
+        break;
+}
+
 static void
 provider_sink_removed_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvider *provider)
 {
   g_autoptr(GPtrArray) sink_matches = NULL;
-  NdMetaSink *meta_sink = NULL;
+  g_autoptr(NdMetaSink) meta_sink = NULL;
   guint idx = 0;
 
   g_debug ("NdMetaProvider: provider sink removed cb");
@@ -143,6 +182,8 @@ provider_sink_removed_cb (NdMetaProvider *meta_provider, NdSink *sink, NdProvide
 
   /* update the meta sink list */
   g_signal_emit_by_name (meta_provider, "sink-removed", NULL);
+
+  drop_orphaned_manual_sinks (meta_provider, meta_sink);
 }
 
 static void
@@ -344,6 +385,9 @@ nd_meta_provider_remove_provider (NdMetaProvider *meta_provider,
   GList *item;
 
   g_assert (provider);
+
+  /* Stop discovery before removing */
+  g_object_set (provider, "discover", FALSE, NULL);
 
   g_signal_handlers_disconnect_by_data (provider, meta_provider);
 

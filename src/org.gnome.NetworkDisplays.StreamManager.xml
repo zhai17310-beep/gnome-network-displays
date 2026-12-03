@@ -1,0 +1,39 @@
+<!DOCTYPE node PUBLIC
+'-//freedesktop//DTD D-BUS Object Introspection 1.0//EN'
+'http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd'>
+<node>
+  <interface name="org.gnome.NetworkDisplays.StreamManager">
+
+    <!--
+        ListStreams:
+        @streams: Array of object paths to active Stream objects.
+
+        Returns the current list of active streams as object paths to
+        org.gnome.NetworkDisplays.Stream objects.
+    -->
+    <method name="ListStreams">
+      <arg name="streams" type="ao" direction="out"/>
+    </method>
+
+    <!--
+        StreamAdded:
+        @stream: Object path of the new Stream.
+
+        Emitted whenever a new Stream object becomes active.
+    -->
+    <signal name="StreamAdded">
+      <arg name="stream" type="o"/>
+    </signal>
+
+    <!--
+        StreamRemoved:
+        @stream: Object path of the removed Stream.
+
+        Emitted whenever a Stream object is removed (e.g. stop, crash).
+    -->
+    <signal name="StreamRemoved">
+      <arg name="stream" type="o"/>
+    </signal>
+
+  </interface>
+</node>

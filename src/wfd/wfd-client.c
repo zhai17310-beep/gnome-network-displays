@@ -5,6 +5,7 @@
 #include "wfd-media-factory.h"
 #include "wfd-media.h"
 #include "wfd-params.h"
+#include "../nd-resolution.h"
 
 typedef enum {
   INIT_STATE_M0_INVALID = 0,
@@ -34,6 +35,14 @@ struct _WfdClient
   WfdParams         *params;
 
   WfdMediaQuirks     media_quirks;
+
+  /* Requested output resolution (0 = automatic), set by the WfdServer */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
+
+  /* MS-WFDPE: Display Source Identification (section 2.5) */
+  gchar *connection_id;
 };
 
 G_DEFINE_TYPE (WfdClient, wfd_client, GST_TYPE_RTSP_CLIENT)
@@ -65,12 +74,26 @@ wfd_client_finalize (GObject *object)
   g_debug ("WfdClient: Finalize");
 
   g_clear_pointer (&self->params, wfd_params_free);
+  g_clear_pointer (&self->connection_id, g_free);
 
   if (self->keep_alive_source_id)
     g_source_remove (self->keep_alive_source_id);
   self->keep_alive_source_id = 0;
 
   G_OBJECT_CLASS (wfd_client_parent_class)->finalize (object);
+}
+
+void
+wfd_client_set_requested_resolution (WfdClient *self,
+                                     guint      width,
+                                     guint      height,
+                                     gdouble    refresh_rate)
+{
+  g_return_if_fail (WFD_IS_CLIENT (self));
+
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_refresh_rate = refresh_rate;
 }
 
 gchar *
@@ -93,6 +116,7 @@ wfd_client_check_requirements (GstRTSPClient *client, GstRTSPContext *ctx, gchar
   if (!unsupported)
     return g_strdup ("");
 
+  g_ptr_array_add (unsupported, NULL);   /* g_strjoinv needs a NULL-terminated vector */
   res = g_strjoinv (", ", (GStrv) unsupported->pdata);
   g_warning ("WfdClient: Cannot support the following requested features: %s", res);
 
@@ -110,6 +134,27 @@ compare_resolutions (gconstpointer a, gconstpointer b)
   a_weight = res_a->width * res_a->height * 100 + res_a->refresh_rate / (res_a->interlaced ? 2 : 1) - res_a->interlaced;
   b_weight = res_b->width * res_b->height * 100 + res_b->refresh_rate / (res_b->interlaced ? 2 : 1) - res_b->interlaced;
   return a_weight - b_weight;
+}
+
+/* The best progressive mode the sink lists, up to 1080p, or NULL if it lists
+ * none. */
+static WfdResolution *
+best_listed_resolution (WfdVideoCodec *codec)
+{
+  g_autoptr(GList) resolutions = wfd_video_codec_get_resolutions (codec);
+  WfdResolution *best = NULL;
+
+  for (GList *l = resolutions; l; l = l->next)
+    {
+      WfdResolution *resolution = l->data;
+
+      if (resolution->interlaced || resolution->width * resolution->height > 1920 * 1080)
+        continue;
+      if (!best || compare_resolutions (resolution, best) > 0)
+        best = resolution;
+    }
+
+  return best;
 }
 
 void
@@ -136,38 +181,141 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
   if (codec)
     self->params->selected_codec = wfd_video_codec_ref (codec);
   else
-    g_warning ("No codec/resolution could be found, falling back to defaults!");
-
-#if 0
-  /* The native resolution reported by some devices is just useless */
-  if (codec->native)
-    self->params->selected_resolution = wfd_resolution_copy (codec->native);
-  else
     {
-      /* Find a good resolution. */
-      g_autoptr(GList) resolutions = NULL;
-      GList *last;
+      /* Should not happen: WfdParams guarantees at least the baseline
+       * codec. Bail out instead of dereferencing NULL below; the sink
+       * will fail to configure and the stream errors out cleanly. */
+      g_warning ("No codec/resolution could be found, cannot select a resolution!");
+      return;
+    }
 
-      resolutions = wfd_video_codec_get_resolutions (codec);
-      resolutions = g_list_sort (resolutions, compare_resolutions);
-      last = g_list_last (resolutions);
-      if (last)
-        self->params->selected_resolution = wfd_resolution_copy ((WfdResolution *) last->data);
+  WfdResolution *resolution = NULL;
+  WfdResolution *native = codec->native;
+  WfdResolution progressive;
+
+  /* The native field is an index into the CEA table, and index 0 is 640x480p60,
+   * the one mode every sink must support. Sinks that leave the field at 0 (Roku
+   * TVs do) but list larger modes would get a small, inset picture, so use the
+   * best progressive mode they list instead. */
+  if (native && native->width == 640 && native->height == 480)
+    {
+      WfdResolution *best = best_listed_resolution (codec);
+
+      if (best)
+        {
+          g_debug ("WfdClient: Native mode is 640x480, using the best listed mode %dx%d %d%s instead.",
+                   best->width, best->height, best->refresh_rate, best->interlaced ? "i" : "p");
+          native = best;
+        }
+    }
+
+  /* Frames are encoded progressive: an interlaced native mode (its rate is the
+   * field rate) stands for the same size at its frame rate. */
+  if (native && native->interlaced)
+    {
+      progressive = *native;
+      progressive.refresh_rate = native->refresh_rate / 2;
+      progressive.interlaced = FALSE;
+      if (wfd_video_codec_snap_resolution (&progressive))
+        native = &progressive;
+    }
+
+  /* A requested size and/or frame rate (from the daemon or the UI) overrides the
+   * sink's native mode. Size and frame rate are chosen independently, so either
+   * axis may be left unset (0): the shared policy fills an unset axis from the
+   * sink's native mode — size capped at 1080p, frame rate at the native rate or
+   * 30 — while a set size wins uncapped. */
+  if (self->requested_width > 0 || self->requested_height > 0 ||
+      self->requested_refresh_rate > 0.0)
+    {
+      guint eff_w = 0, eff_h = 0;
+      gdouble eff_fps = 0.0;
+      guint nat_w = native ? (guint) native->width : 0;
+      guint nat_h = native ? (guint) native->height : 0;
+      gdouble nat_fps = native ? (gdouble) native->refresh_rate : 0.0;
+
+      nd_resolution_compute_effective (nat_w, nat_h, nat_fps,
+                                       self->requested_width, self->requested_height,
+                                       self->requested_refresh_rate,
+                                       &eff_w, &eff_h, &eff_fps);
+
+      g_debug ("WfdClient: requested %ux%u@%.0f -> effective %ux%u@%.0f",
+               self->requested_width, self->requested_height,
+               self->requested_refresh_rate, eff_w, eff_h, eff_fps);
+
+      resolution = wfd_resolution_new ();
+      resolution->width = eff_w;
+      resolution->height = eff_h;
+      resolution->refresh_rate = (guint) (eff_fps + 0.5);
+      resolution->interlaced = FALSE;
+
+      /* The effective (size, rate) pair need not be a WFD table mode. Snap it
+       * now — the encoder is configured from this very value, so a substitution
+       * made later (when the descriptor is built) would advertise one mode and
+       * send another. */
+      if (!wfd_video_codec_snap_resolution (resolution))
+        {
+          g_warning ("WfdClient: %ux%u is no WFD mode; falling back to 1080p30.",
+                     eff_w, eff_h);
+          resolution->width = 1920;
+          resolution->height = 1080;
+          resolution->refresh_rate = 30;
+          resolution->interlaced = FALSE;
+        }
+    }
+  else if (native)
+    {
+      guint eff_w = 0, eff_h = 0;
+      gdouble eff_fps = 0.0;
+
+      /* Automatic: the shared policy caps the sink's native mode at 1080p. */
+      nd_resolution_compute_effective (native->width, native->height,
+                                       native->refresh_rate,
+                                       0, 0, 0.0,
+                                       &eff_w, &eff_h, &eff_fps);
+
+      if (eff_w == (guint) native->width &&
+          eff_h == (guint) native->height)
+        {
+          /* At or below 1080p: keep the native mode verbatim (its refresh
+           * included), so a sub-1080p sink is never upscaled and the working
+           * 1080p path is unchanged. */
+          g_debug ("WfdClient: Using native resolution.");
+          resolution = wfd_resolution_copy (native);
+        }
       else
         {
-#endif
-  /* Create a standard full HD resolution if everything fails. */
-  g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
-  self->params->selected_resolution = wfd_resolution_new ();
-  self->params->selected_resolution->width = 1920;
-  self->params->selected_resolution->height = 1080;
-  self->params->selected_resolution->refresh_rate = 30;
-  self->params->selected_resolution->interlaced = FALSE;
-#if 0
-}
-}
-#endif
-  g_debug ("selected resolution %i, %i @%i", self->params->selected_resolution->width, self->params->selected_resolution->height, self->params->selected_resolution->refresh_rate);
+          /* Above 1080p (e.g. a 4K sink): cap to Full HD — a legal CEA mode — at
+           * the native refresh rather than driving native 4K by default. */
+          g_debug ("WfdClient: native %dx%d exceeds 1080p, capping to Full HD.",
+                   native->width, native->height);
+          resolution = wfd_resolution_new ();
+          resolution->width = eff_w;
+          resolution->height = eff_h;
+          resolution->refresh_rate = (gint) (eff_fps + 0.5);
+          resolution->interlaced = FALSE;
+          if (!wfd_video_codec_snap_resolution (resolution))
+            resolution->refresh_rate = 30;
+        }
+    }
+  else
+    {
+      g_debug ("WfdClient: No native resolution, using default FullHD resolution.");
+      resolution = wfd_resolution_new ();
+      resolution->width = 1920;
+      resolution->height = 1080;
+      resolution->refresh_rate = 30;
+      resolution->interlaced = FALSE;
+    }
+
+  /* Replace (not leak) any previously selected resolution */
+  g_clear_pointer (&self->params->selected_resolution, wfd_resolution_free);
+  self->params->selected_resolution = resolution;
+
+  g_debug ("WfdClient: Selected resolution %ux%u@%u",
+           self->params->selected_resolution->width,
+           self->params->selected_resolution->height,
+           self->params->selected_resolution->refresh_rate);
 
   /* We currently only support AAC with two channels  */
   for (i = 0; i < self->params->audio_codecs->len; i++)
@@ -385,9 +533,7 @@ wfd_client_timeout_session_filter_func (GstRTSPClient  *client,
 
   res = gst_rtsp_client_send_message (client, sess, &msg);
   if (res != GST_RTSP_OK)
-    {
-      g_debug ("WfdClient: Keep-alive send failed: %d (continuing anyway)", res);
-    }
+    g_debug ("WfdClient: Keep-alive send failed: %d (continuing anyway)", res);
 
   gst_rtsp_message_unset (&msg);
 
@@ -426,7 +572,7 @@ wfd_client_new_session (GstRTSPClient *client, GstRTSPSession *session)
   gst_rtsp_session_set_timeout (session, 30);
   g_object_set (session, "timeout-always-visible", FALSE, NULL);
 
-  if (self->connection_type == CONNECTION_TYPE_WFD && 
+  if (self->connection_type == CONNECTION_TYPE_WFD &&
       self->keep_alive_source_id == 0)
     {
       g_debug ("WfdClient: Enabling keep-alive timer");
@@ -467,10 +613,12 @@ wfd_client_params_set (GstRTSPClient *client, GstRTSPContext *ctx)
       split_line = g_strsplit (*line, ":", 2);
 
       option = g_strstrip (split_line[0]);
+      /* Default to "" (not NULL) so the value-consuming branches below can safely
+       * g_str_equal()/g_strsplit() a SET_PARAMETER line that carried no value. */
       if (split_line[1])
         value = g_strstrip (split_line[1]);
       else
-        value = NULL;
+        value = "";
 
       if (g_str_equal (option, "wfd_idr_request"))
         {
@@ -495,6 +643,69 @@ wfd_client_params_set (GstRTSPClient *client, GstRTSPContext *ctx)
             }
           else
             g_debug ("Cannot force key frame currently, no media!");
+        }
+      /* MS-WFDPE: Latency management SET_PARAMETER (section 2.4) */
+      else if (g_str_equal (option, "microsoft_latency_management_capability"))
+        {
+          if (g_str_equal (value, "low"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_LOW;
+              g_debug ("WfdClient: Latency mode set to LOW");
+            }
+          else if (g_str_equal (value, "normal"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_NORMAL;
+              g_debug ("WfdClient: Latency mode set to NORMAL");
+            }
+          else if (g_str_equal (value, "high"))
+            {
+              self->params->ms_latency_mode = WFD_LATENCY_MODE_HIGH;
+              g_debug ("WfdClient: Latency mode set to HIGH");
+            }
+          else
+            g_warning ("WfdClient: Unknown latency mode: %s", value);
+        }
+      /* MS-WFDPE: Audio mute SET_PARAMETER (section 2.12) */
+      else if (g_str_equal (option, "microsoft_audio_mute"))
+        {
+          if (g_str_equal (value, "1"))
+            {
+              self->params->ms_audio_muted = TRUE;
+              g_debug ("WfdClient: Audio muted by sink request");
+            }
+          else if (g_str_equal (value, "0"))
+            {
+              self->params->ms_audio_muted = FALSE;
+              g_debug ("WfdClient: Audio unmuted by sink request");
+            }
+          else
+            g_warning ("WfdClient: Unknown audio mute value: %s", value);
+        }
+      /* MS-WFDPE: Multi-screen management SET_PARAMETER (section 2.11) */
+      else if (g_str_equal (option, "microsoft_multiscreen_projection"))
+        {
+          g_auto(GStrv) split_value = NULL;
+          split_value = g_strsplit (value, " ", 4);
+
+          if (split_value == NULL || split_value[0] == NULL)
+            g_debug ("WfdClient: Ignoring empty multiscreen projection parameter");
+          else if (g_str_equal (split_value[0], "primary"))
+            g_debug ("WfdClient: Multiscreen projection set to PRIMARY");
+          else if (g_str_equal (split_value[0], "secondary"))
+            {
+              if (g_strv_length (split_value) == 4)
+                {
+                  guint width = g_ascii_strtoull (split_value[1], NULL, 10);
+                  guint height = g_ascii_strtoull (split_value[2], NULL, 10);
+                  guint bitrate = g_ascii_strtoull (split_value[3], NULL, 10);
+                  g_debug ("WfdClient: Multiscreen projection set to SECONDARY "
+                           "(recommended: %ux%u @ %u bps)", width, height, bitrate);
+                }
+              else
+                g_debug ("WfdClient: Multiscreen projection set to SECONDARY");
+            }
+          else
+            g_warning ("WfdClient: Unknown multiscreen projection value: %s", value);
         }
       else
         g_debug ("Ignoring unknown parameter %s", option);
@@ -563,6 +774,7 @@ wfd_client_pre_options_request (GstRTSPClient *client, GstRTSPContext *ctx)
 static void
 wfd_client_send_message (GstRTSPClient *client, GstRTSPContext *ctx, GstRTSPMessage *msg)
 {
+  WfdClient *self = WFD_CLIENT (client);
   gchar *hdr = NULL;
 
   /* Hook for sending a message. */
@@ -577,6 +789,18 @@ wfd_client_send_message (GstRTSPClient *client, GstRTSPContext *ctx, GstRTSPMess
 
       gst_rtsp_message_remove_header (msg, GST_RTSP_HDR_PUBLIC, -1);
       gst_rtsp_message_add_header (msg, GST_RTSP_HDR_PUBLIC, new_hdr);
+
+      /* MS-WFDPE: Add Server header for Display Source Identification (section 2.5),
+       * in place of the RTSP server's own. */
+      gst_rtsp_message_remove_header (msg, GST_RTSP_HDR_SERVER, -1);
+      if (self->connection_id)
+        {
+          g_autofree gchar *server_hdr = NULL;
+          server_hdr = g_strdup_printf ("GNOMENetworkDisplays/1.0 guid/%s", self->connection_id);
+          gst_rtsp_message_add_header (msg, GST_RTSP_HDR_SERVER, server_hdr);
+        }
+      else
+        gst_rtsp_message_add_header (msg, GST_RTSP_HDR_SERVER, "GNOMENetworkDisplays/1.0");
     }
 
   /* Strip away any ;timeout=30 from outgoing messages. This seems to be
@@ -613,6 +837,12 @@ wfd_client_class_init (WfdClientClass *klass)
   client_class->send_message = wfd_client_send_message;
 }
 
+static gchar *
+wfd_client_generate_connection_id (void)
+{
+  return g_uuid_string_random ();
+}
+
 static void
 wfd_client_init (WfdClient *self)
 {
@@ -623,6 +853,7 @@ wfd_client_init (WfdClient *self)
 
   self->init_state = INIT_STATE_M0_INVALID;
   self->params = wfd_params_new ();
+  self->connection_id = wfd_client_generate_connection_id ();
 }
 
 void

@@ -30,6 +30,7 @@ struct _WfdVideoCodec
   guint32        cea_sup;
   guint32        vesa_sup;
   guint32        hh_sup;
+  guint64        ms_sup;
 
   guint32        min_slice_size;
   gint           max_slice_num        : 10;
@@ -43,6 +44,13 @@ WfdVideoCodec     *wfd_video_codec_new (void);
 WfdVideoCodec     *wfd_video_codec_copy (WfdVideoCodec *self);
 WfdVideoCodec     *wfd_video_codec_ref (WfdVideoCodec *self);
 void               wfd_video_codec_unref (WfdVideoCodec *self);
+
+/* Snap @resolution to a mode the WFD tables can express, keeping the size and
+ * using its listed progressive rate nearest the requested one when that rate
+ * is not one for that size. FALSE when the size is no WFD mode at all. Call this where the resolution is
+ * SELECTED — the encoder follows the selection, so a later substitution would
+ * advertise a different mode than it sends. */
+gboolean           wfd_video_codec_snap_resolution (WfdResolution *resolution);
 
 WfdVideoCodec     *wfd_video_codec_new_from_desc (gint         native,
                                                   const gchar *descr);

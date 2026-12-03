@@ -59,10 +59,11 @@ static const WfdResolution vesa_resolutions[] = {
   {1600, 1200, 30, FALSE},
   {1600, 1200, 60, FALSE},
   {1680, 1024, 30, FALSE},
-  {1680, 1024, 30, FALSE},
+  {1680, 1024, 60, FALSE},
   {1680, 1050, 30, FALSE},
   {1680, 1050, 60, FALSE},
   {1920, 1200, 30, FALSE},
+  {1920, 1200, 60, FALSE},
   {2560, 1440, 30, FALSE},
   {2560, 1440, 60, FALSE},
   {2560, 1600, 30, FALSE},
@@ -84,10 +85,36 @@ static const WfdResolution hh_resolutions[] = {
   {848, 480, 60, FALSE},
 };
 
+/* MS-WFDPE section 2.7.1.2.1: microsoft_video_formats resolutions (3:2 aspect ratio) */
+static const WfdResolution ms_resolutions[] = {
+  {1920, 1280, 30, FALSE},  /* Index 0 */
+  {1920, 1280, 60, FALSE},  /* Index 1 */
+  {1920, 1280, 24, FALSE},  /* Index 2 */
+  {2160, 1440, 30, FALSE},  /* Index 3 */
+  {2160, 1440, 60, FALSE},  /* Index 4 */
+  {2160, 1440, 24, FALSE},  /* Index 5 */
+  {2256, 1504, 30, FALSE},  /* Index 6 */
+  {2256, 1504, 60, FALSE},  /* Index 7 */
+  {2256, 1504, 24, FALSE},  /* Index 8 */
+  {2736, 1824, 30, FALSE},  /* Index 9 */
+  {2736, 1824, 60, FALSE},  /* Index 10 */
+  {2736, 1824, 24, FALSE},  /* Index 11 */
+  {3000, 2000, 30, FALSE},  /* Index 12 */
+  {3000, 2000, 60, FALSE},  /* Index 13 */
+  {3000, 2000, 24, FALSE},  /* Index 14 */
+  {3240, 2160, 30, FALSE},  /* Index 15 */
+  {3240, 2160, 60, FALSE},  /* Index 16 */
+  {3240, 2160, 24, FALSE},  /* Index 17 */
+  {4500, 3000, 30, FALSE},  /* Index 18 */
+  {4500, 3000, 60, FALSE},  /* Index 19 */
+  {4500, 3000, 24, FALSE},  /* Index 20 */
+};
+
 enum {
   RESOLUTION_TABLE_CEA   = 0x00,
   RESOLUTION_TABLE_HH    = 0x01,
   RESOLUTION_TABLE_VESA  = 0x02,
+  RESOLUTION_TABLE_MS    = 0x03,
 };
 
 const WfdResolution *
@@ -110,6 +137,11 @@ resolution_table_lookup (gint table, guint offset)
     {
       resolutions = vesa_resolutions;
       length = G_N_ELEMENTS (vesa_resolutions);
+    }
+  else if (table == RESOLUTION_TABLE_MS)
+    {
+      resolutions = ms_resolutions;
+      length = G_N_ELEMENTS (ms_resolutions);
     }
   else
     g_return_val_if_reached (NULL);
@@ -141,6 +173,11 @@ sup_for_resolution (gint table, const WfdResolution *resolution)
       resolutions = vesa_resolutions;
       length = G_N_ELEMENTS (vesa_resolutions);
     }
+  else if (table == RESOLUTION_TABLE_MS)
+    {
+      resolutions = ms_resolutions;
+      length = G_N_ELEMENTS (ms_resolutions);
+    }
   else
     g_return_val_if_reached (0);
 
@@ -155,7 +192,14 @@ sup_for_resolution (gint table, const WfdResolution *resolution)
       if (resolutions[i].interlaced != resolution->interlaced)
         continue;
 
-      return 1 << i;
+      /* Unsigned shift: `1 << i` would be undefined at bit 31 (signed overflow)
+       * and bit 32. Bit >= 32 is not representable in the 32-bit WFD support
+       * field at all (the VESA 2560x1600 entries are that high), so report
+       * "unsupported" and let the caller fall back rather than emit a garbage
+       * bit. */
+      if (i >= 32)
+        return 0;
+      return (guint32) 1U << i;
     }
 
   return 0;
@@ -202,6 +246,14 @@ wfd_video_codec_copy (WfdVideoCodec *self)
   copy->level   = self->level;
   copy->latency = self->latency;
   copy->native = wfd_resolution_copy (self->native);
+  copy->cea_sup = self->cea_sup;
+  copy->vesa_sup = self->vesa_sup;
+  copy->hh_sup = self->hh_sup;
+  copy->ms_sup = self->ms_sup;
+  copy->min_slice_size = self->min_slice_size;
+  copy->max_slice_num = self->max_slice_num;
+  copy->max_slice_size_ratio = self->max_slice_size_ratio;
+  copy->frame_skipping_allowed = self->frame_skipping_allowed;
 
   return copy;
 }
@@ -376,6 +428,7 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
   WfdResolution *resolution;
 
   g_autoptr(GList) res = NULL;
+  guint64 bits64;
   guint32 bits, i;
 
   i = 0;
@@ -420,7 +473,82 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
       i++;
     }
 
+  /* MS-WFDPE section 2.7.1.2: microsoft_video_formats (3:2 aspect ratio resolutions) */
+  i = 0;
+  for (bits64 = self->ms_sup; bits64; bits64 = bits64 >> 1)
+    {
+      if (bits64 & 0x1)
+        {
+          resolution = (gpointer) resolution_table_lookup (RESOLUTION_TABLE_MS, i);
+          if (resolution)
+            res = g_list_append (res, resolution);
+          else
+            g_warning ("Resolution %d not found in table MS, but was in suppliments 0x%" G_GINT64_MODIFIER "X\n", i, self->ms_sup);
+        }
+      i++;
+    }
+
   return g_steal_pointer (&res);
+}
+
+
+static gboolean
+in_any_table (const WfdResolution *resolution)
+{
+  return sup_for_resolution (RESOLUTION_TABLE_CEA, resolution) ||
+         sup_for_resolution (RESOLUTION_TABLE_VESA, resolution) ||
+         sup_for_resolution (RESOLUTION_TABLE_HH, resolution);
+}
+
+/**
+ * wfd_video_codec_snap_resolution:
+ * @resolution: (inout): the resolution to make representable
+ *
+ * Snap @resolution to a mode the WFD tables can actually express, keeping the
+ * SIZE wherever possible. The frame rate is chosen independently of the size, so
+ * the pair need not be a table mode (1440p at 40 Hz, say) — rather than abandon
+ * the size the user asked for, use the progressive rate the tables list for it
+ * that is nearest to the one asked for (the lower one on a tie).
+ *
+ * This must happen where the resolution is SELECTED, not where the descriptor is
+ * built: the encoder is configured from the selected resolution, so substituting
+ * a mode later would advertise one thing and send another.
+ *
+ * Returns: %FALSE when the size is no WFD mode at all (@resolution is untouched).
+ */
+gboolean
+wfd_video_codec_snap_resolution (WfdResolution *resolution)
+{
+  static const gint rates[] = { 24, 25, 30, 50, 60 };
+  WfdResolution candidate;
+  gint best_rate = 0;
+
+  if (!resolution)
+    return FALSE;
+
+  if (in_any_table (resolution))
+    return TRUE;
+
+  candidate = *resolution;
+  candidate.interlaced = FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS (rates); i++)
+    {
+      candidate.refresh_rate = rates[i];
+      if (in_any_table (&candidate) &&
+          (best_rate == 0 ||
+           ABS (rates[i] - resolution->refresh_rate) < ABS (best_rate - resolution->refresh_rate)))
+        best_rate = rates[i];
+    }
+  if (best_rate == 0)
+    return FALSE;
+
+  g_debug ("WfdVideoCodec: %dx%d@%d%s is no WFD mode; using %dx%d@%d instead.",
+           resolution->width, resolution->height, resolution->refresh_rate,
+           resolution->interlaced ? "i" : "p",
+           resolution->width, resolution->height, best_rate);
+  resolution->refresh_rate = best_rate;
+  resolution->interlaced = FALSE;
+  return TRUE;
 }
 
 /**
@@ -436,14 +564,45 @@ wfd_video_codec_get_resolutions (WfdVideoCodec *self)
 gchar *
 wfd_video_codec_get_descriptor_for_resolution (WfdVideoCodec *self, const WfdResolution *resolution)
 {
-  guint16 cae_sup, vesa_sup, hh_sup;
+  guint32 cae_sup, vesa_sup, hh_sup;
   guint32 slice_enc_params;
   guint8 frame_rate_ctrl_sup;
 
-  /* Need to find the resolution in one of the tables. */
+  /* Need to find the resolution in one of the tables. The support bitmaps are
+   * 32-bit on the wire (%08X): 4K CEA modes sit at bit 17+ and 1440p at VESA
+   * bit 30, so a narrower type would truncate them to zero and emit an empty
+   * (and thus rejected) descriptor. */
   cae_sup = sup_for_resolution (RESOLUTION_TABLE_CEA, resolution);
   hh_sup = sup_for_resolution (RESOLUTION_TABLE_HH, resolution);
   vesa_sup = sup_for_resolution (RESOLUTION_TABLE_VESA, resolution);
+
+  if (cae_sup == 0 && vesa_sup == 0 && hh_sup == 0)
+    {
+      /* A safety net only: the resolution is snapped to a table mode when it is
+       * SELECTED (wfd_video_codec_snap_resolution), so reaching here means the
+       * size itself is no WFD mode. Keep the size at a listed rate if it has
+       * one, else fall back to 1080p30 — anything beats an all-zero descriptor,
+       * which the sink rejects and which kills the session. */
+      WfdResolution snapped = *resolution;
+
+      if (!wfd_video_codec_snap_resolution (&snapped))
+        {
+          g_warning ("WfdVideoCodec: %dx%d@%d matches no CEA/VESA/HH mode; "
+                     "falling back to 1080p30.",
+                     resolution->width, resolution->height, resolution->refresh_rate);
+          snapped = (WfdResolution){ 1920, 1080, 30, FALSE };
+        }
+      else
+        {
+          g_warning ("WfdVideoCodec: %dx%d@%d matches no CEA/VESA/HH mode; "
+                     "advertising it at %d Hz.",
+                     resolution->width, resolution->height, resolution->refresh_rate,
+                     snapped.refresh_rate);
+        }
+      cae_sup = sup_for_resolution (RESOLUTION_TABLE_CEA, &snapped);
+      vesa_sup = sup_for_resolution (RESOLUTION_TABLE_VESA, &snapped);
+      hh_sup = sup_for_resolution (RESOLUTION_TABLE_HH, &snapped);
+    }
 
   /* Set dynamic frame rate flag? */
   frame_rate_ctrl_sup = self->frame_skipping_allowed & 0x01;
@@ -453,7 +612,7 @@ wfd_video_codec_get_descriptor_for_resolution (WfdVideoCodec *self, const WfdRes
                           /* static: native, resolution and preferred display mode */
                           self->profile, self->level,
                           cae_sup, vesa_sup, hh_sup,
-                          self->latency, self->min_slice_size,
+                          self->latency, (guint16) 0,
                           slice_enc_params, frame_rate_ctrl_sup
                           /* static: maximum width and height */
                          );

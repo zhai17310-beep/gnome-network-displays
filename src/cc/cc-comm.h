@@ -45,10 +45,16 @@ struct _CcComm
   GCancellable  *cancellable;
   CcCommClosure *closure;
 
+  /* Optional, unowned object enclosing this CcComm. A read dispatch holds a
+   * temporary reference because message callbacks may release its last owner. */
+  GObject *owner;
+
   /*< private >*/
-  gchar   *sender_id;
-  gchar   *local_address;
-  GSource *input_source;
+  gchar      *sender_id;
+  gchar      *local_address;
+  gchar      *remote_address; /* TLS peer host we connected to (Cast mirroring remote IP) */
+  GSource    *input_source;
+  GByteArray *read_buf;       /* length-prefixed frame accumulator (see on_read_bytes) */
 };
 
 typedef struct _CcComm CcComm;
@@ -61,6 +67,7 @@ typedef enum {
   CC_MESSAGE_TYPE_PONG,
   CC_MESSAGE_TYPE_RECEIVER,
   CC_MESSAGE_TYPE_MEDIA,
+  CC_MESSAGE_TYPE_WEBRTC,   /* Cast mirroring OFFER/ANSWER (urn:x-cast:com.google.cast.webrtc) */
 } CcMessageType;
 
 gboolean cc_comm_make_connection (CcComm  *comm,

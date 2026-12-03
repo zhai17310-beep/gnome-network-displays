@@ -20,6 +20,33 @@
 #include "nd-wfd-p2p-provider.h"
 #include "nd-wfd-p2p-sink.h"
 
+#include <string.h>
+
+/* Discovery scan duration (seconds) */
+#define DISCOVERY_SCAN_DURATION 5
+/* Pause between discovery scans (seconds) */
+#define DISCOVERY_PAUSE_DURATION 10
+
+/* WFD IE advertised in our discovery frames: subelement 0 (device info),
+ * device-info 0x0010 (WFD source, session available, P2P preferred, no
+ * content protection), RTSP port 7236, max throughput 50 Mbit/s. Some sinks
+ * only answer sources that carry these IEs in their probe requests. Keep in
+ * sync with the connection-time IEs in nd-wfd-p2p-sink.c. */
+static const guint8 wfd_source_ies[] = {
+  0x00, 0x00, 0x06, 0x00, 0x10, 0x1c, 0x44, 0x00, 0x32
+};
+
+/* WPS device categories to search for. An all-zero OUI + sub-category is a
+ * wildcard matching any device of the category (hostap dev_type_match); an
+ * exact type like Display/TV would hide compliant sinks that advertise
+ * Projector, Monitor or a Multimedia sub-category. */
+static const guint8 wps_display_category[] = {
+  0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+static const guint8 wps_multimedia_category[] = {
+  0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
 struct _NdWFDP2PProvider
 {
   GObject    parent_instance;
@@ -29,17 +56,22 @@ struct _NdWFDP2PProvider
   NMClient  *nm_client;
   NMDevice  *nm_device;
 
-  gboolean   discover;
-  guint      p2p_find_source_id;
+  gboolean   plain_find;     /* NetworkManager rejected the WFD find options */
+  gboolean   discover;       /* Requested discovery state (from manager) */
+  gboolean   discovering;    /* Actual discovery state (TRUE during scan phase) */
+  guint      p2p_find_source_id;   /* Timer for scan duration */
+  guint      p2p_pause_source_id;  /* Timer for pause duration */
 };
 
 enum {
   PROP_CLIENT = 1,
   PROP_DEVICE,
+  PROP_DISCOVERING,
 
+  PROP_LAST,
+
+  /* Override property - not in props array */
   PROP_DISCOVER,
-
-  PROP_LAST = PROP_DISCOVER,
 };
 
 static void nd_wfd_p2p_provider_provider_iface_init (NdProviderIface *iface);
@@ -155,17 +187,19 @@ nd_wfd_p2p_provider_get_property (GObject    *object,
   switch (prop_id)
     {
     case PROP_CLIENT:
-      g_assert (provider->nm_client == NULL);
       g_value_set_object (value, provider->nm_client);
       break;
 
     case PROP_DEVICE:
-      g_assert (provider->nm_device == NULL);
       g_value_set_object (value, provider->nm_device);
       break;
 
     case PROP_DISCOVER:
       g_value_set_boolean (value, provider->discover);
+      break;
+
+    case PROP_DISCOVERING:
+      g_value_set_boolean (value, provider->discovering);
       break;
 
     default:
@@ -174,53 +208,214 @@ nd_wfd_p2p_provider_get_property (GObject    *object,
     }
 }
 
-static void
-log_start_find_error (GObject *source, GAsyncResult *res, gpointer user_data)
+static void start_p2p_find (NdWFDP2PProvider *provider);
+
+/* The find options ask NetworkManager to advertise us as a WFD source
+ * during the scan (WFD IEs in our probe frames; some sinks answer nothing
+ * else) and to search the social channels for Display- and
+ * Multimedia-category devices, like Windows and Android sources do.
+ * NetworkManager without StartFind support for these options rejects
+ * unknown keys, and find_started_cb () then falls back to plain finds. */
+static GVariant *
+build_find_options (NdWFDP2PProvider *provider)
 {
+  GVariantBuilder options;
+
+  g_variant_builder_init (&options, G_VARIANT_TYPE ("a{sv}"));
+  g_variant_builder_add (&options, "{sv}", "timeout",
+                         g_variant_new_int32 (DISCOVERY_SCAN_DURATION));
+
+  if (!provider->plain_find)
+    {
+      GVariantBuilder device_types;
+
+      g_variant_builder_init (&device_types, G_VARIANT_TYPE ("aay"));
+      g_variant_builder_add (&device_types,
+                             "@ay",
+                             g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                                        wps_display_category,
+                                                        G_N_ELEMENTS (wps_display_category),
+                                                        sizeof (guint8)));
+      g_variant_builder_add (&device_types,
+                             "@ay",
+                             g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                                        wps_multimedia_category,
+                                                        G_N_ELEMENTS (wps_multimedia_category),
+                                                        sizeof (guint8)));
+
+      g_variant_builder_add (&options, "{sv}", "wfd-ies",
+                             g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                                        wfd_source_ies,
+                                                        G_N_ELEMENTS (wfd_source_ies),
+                                                        sizeof (guint8)));
+      g_variant_builder_add (&options, "{sv}", "discovery-type",
+                             g_variant_new_string ("social"));
+      g_variant_builder_add (&options, "{sv}", "requested-device-types",
+                             g_variant_builder_end (&device_types));
+    }
+
+  return g_variant_ref_sink (g_variant_builder_end (&options));
+}
+
+static void
+find_started_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  g_autoptr(NdWFDP2PProvider) provider = ND_WFD_P2P_PROVIDER (user_data);
+
   g_autoptr(GError) error = NULL;
   NMDeviceWifiP2P *p2p_dev = NM_DEVICE_WIFI_P2P (source);
 
-  if (!nm_device_wifi_p2p_start_find_finish (p2p_dev, res, &error))
-    g_warning ("WFDP2PProvider: Could not start P2P find: %s", error->message);
-  else
-    g_debug ("WFDP2PProvider: Started P2P discovery");
+  if (nm_device_wifi_p2p_start_find_finish (p2p_dev, res, &error))
+    {
+      g_debug ("WFDP2PProvider: Started %sP2P discovery",
+               provider->plain_find ? "" : "WFD ");
+      return;
+    }
+
+  if (!provider->plain_find &&
+      (g_error_matches (error, NM_DEVICE_ERROR, NM_DEVICE_ERROR_INVALID_ARGUMENT) ||
+       strstr (error->message, "Unsupported options key")))
+    {
+      g_message ("WFDP2PProvider: NetworkManager does not support the WFD find "
+                 "options, using plain P2P discovery (sinks may not see us as a "
+                 "WFD source)");
+      provider->plain_find = TRUE;
+
+      /* Retry within the still-running scan phase. */
+      if (provider->discover && provider->discovering)
+        start_p2p_find (provider);
+      return;
+    }
+
+  g_warning ("WFDP2PProvider: Could not start P2P find: %s", error->message);
 }
 
+static void
+start_p2p_find (NdWFDP2PProvider *provider)
+{
+  g_autoptr(GVariant) options = build_find_options (provider);
+
+  nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device),
+                                 options,
+                                 NULL,
+                                 find_started_cb,
+                                 g_object_ref (provider));
+}
+
+/* Forward declarations for discovery cycling */
+static gboolean discovery_scan_timeout (gpointer user_data);
+static gboolean discovery_pause_timeout (gpointer user_data);
+
+static void
+discovery_stop_all_timers (NdWFDP2PProvider *provider)
+{
+  if (provider->p2p_find_source_id)
+    {
+      g_source_remove (provider->p2p_find_source_id);
+      provider->p2p_find_source_id = 0;
+    }
+  if (provider->p2p_pause_source_id)
+    {
+      g_source_remove (provider->p2p_pause_source_id);
+      provider->p2p_pause_source_id = 0;
+    }
+}
+
+/* Start a scan phase */
+static void
+discovery_start_scan (NdWFDP2PProvider *provider)
+{
+  gboolean was_discovering = provider->discovering;
+
+  g_debug ("WFDP2PProvider: Starting P2P discovery scan (for %d seconds).", DISCOVERY_SCAN_DURATION);
+  start_p2p_find (provider);
+
+  provider->discovering = TRUE;
+
+  /* Schedule end of scan phase */
+  provider->p2p_find_source_id = g_timeout_add_seconds (DISCOVERY_SCAN_DURATION, discovery_scan_timeout, provider);
+
+  if (was_discovering != provider->discovering)
+    {
+      g_debug ("WFDP2PProvider: Discovering changed to TRUE");
+      g_object_notify (G_OBJECT (provider), "discovering");
+    }
+}
+
+/* Called when scan phase ends - stop scanning and start pause */
 static gboolean
-device_restart_find_timeout (gpointer user_data)
+discovery_scan_timeout (gpointer user_data)
+{
+  NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (user_data);
+  gboolean was_discovering = provider->discovering;
+
+  provider->p2p_find_source_id = 0;
+
+  g_debug ("WFDP2PProvider: Stopping P2P discovery scan, pausing for %d seconds.", DISCOVERY_PAUSE_DURATION);
+  nm_device_wifi_p2p_stop_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, NULL);
+
+  provider->discovering = FALSE;
+
+  if (was_discovering != provider->discovering)
+    {
+      g_debug ("WFDP2PProvider: Discovering changed to FALSE");
+      g_object_notify (G_OBJECT (provider), "discovering");
+    }
+
+  /* Schedule next scan if still requested */
+  if (provider->discover)
+    provider->p2p_pause_source_id = g_timeout_add_seconds (DISCOVERY_PAUSE_DURATION, discovery_pause_timeout, provider);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* Called when pause ends - restart scanning */
+static gboolean
+discovery_pause_timeout (gpointer user_data)
 {
   NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (user_data);
 
-  g_debug ("WFDP2PProvider: Restarting P2P discovery");
-  nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, log_start_find_error, NULL);
+  provider->p2p_pause_source_id = 0;
 
-  return G_SOURCE_CONTINUE;
+  /* Only restart if still requested and device is available */
+  if (provider->discover && provider->nm_device)
+    {
+      NMDeviceState state = nm_device_get_state (provider->nm_device);
+      if (state > NM_DEVICE_STATE_UNAVAILABLE)
+        discovery_start_scan (provider);
+    }
+
+  return G_SOURCE_REMOVE;
 }
 
 static void
 discovery_start_stop (NdWFDP2PProvider *provider, NMDeviceState state)
 {
+  gboolean was_discovering = provider->discovering;
+
   if (provider->discover && state > NM_DEVICE_STATE_UNAVAILABLE)
     {
-      g_debug ("WFDP2PProvider: Starting P2P discovery.");
-      nm_device_wifi_p2p_start_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, log_start_find_error, NULL);
-      if (!provider->p2p_find_source_id)
-        provider->p2p_find_source_id = g_timeout_add_seconds (20, device_restart_find_timeout, provider);
+      /* Start discovery cycle if not already running */
+      if (!provider->p2p_find_source_id && !provider->p2p_pause_source_id)
+        discovery_start_scan (provider);
     }
   else
     {
-      if (provider->p2p_find_source_id)
+      /* Stop all discovery activity */
+      discovery_stop_all_timers (provider);
+
+      if (provider->discovering)
         {
           g_debug ("WFDP2PProvider: Stopping P2P discovery.");
-          g_source_remove (provider->p2p_find_source_id);
-          provider->p2p_find_source_id = 0;
-
-          /* FIXME (upstream): Calling stop find for every state changes causes
-           * the connection to fail. While this was never a good idea,
-           * it does mean that something is going wrong elsewhere (likely
-           * in wpa_supplicant).
-           */
           nm_device_wifi_p2p_stop_find (NM_DEVICE_WIFI_P2P (provider->nm_device), NULL, NULL, NULL);
+        }
+
+      provider->discovering = FALSE;
+
+      if (was_discovering != provider->discovering)
+        {
+          g_debug ("WFDP2PProvider: Discovering changed to FALSE");
+          g_object_notify (G_OBJECT (provider), "discovering");
         }
     }
 }
@@ -306,9 +501,7 @@ nd_wfd_p2p_provider_finalize (GObject *object)
 {
   NdWFDP2PProvider *provider = ND_WFD_P2P_PROVIDER (object);
 
-  if (provider->p2p_find_source_id)
-    g_source_remove (provider->p2p_find_source_id);
-  provider->p2p_find_source_id = 0;
+  discovery_stop_all_timers (provider);
 
   g_clear_pointer (&provider->sinks, g_ptr_array_unref);
   g_clear_object (&provider->nm_client);
@@ -337,6 +530,12 @@ nd_wfd_p2p_provider_class_init (NdWFDP2PProviderClass *klass)
                          "The NMDevice the sink was found on.",
                          NM_TYPE_DEVICE,
                          G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
+  props[PROP_DISCOVERING] =
+    g_param_spec_boolean ("discovering", "Discovering",
+                          "Whether P2P discovery is currently active",
+                          FALSE,
+                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
 
   g_object_class_install_properties (object_class, PROP_LAST, props);
 

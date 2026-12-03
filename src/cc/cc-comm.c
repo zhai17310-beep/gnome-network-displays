@@ -25,7 +25,7 @@ static void cc_comm_close_connection (CcComm *comm,
 /* DEBUG HEX DUMP */
 
 static void
-cc_comm_dump_message (gchar *msg_head, GByteArray *arr)
+cc_comm_dump_message (const gchar *msg_head, const guint8 *data, gsize len)
 {
 #if 0
   g_autoptr(GString) line = NULL;
@@ -34,9 +34,9 @@ cc_comm_dump_message (gchar *msg_head, GByteArray *arr)
 
   line = g_string_new ("");
   /* Dump the buffer. */
-  for (gint i = 0; i < arr->len; i++)
+  for (gsize i = 0; i < len; i++)
     {
-      g_string_append_printf (line, "%02x ", arr->data[i]);
+      g_string_append_printf (line, "%02x ", data[i]);
       if ((i + 1) % 16 == 0)
         {
           g_debug ("%s", line->str);
@@ -97,55 +97,95 @@ cc_comm_accept_certificate (GTlsClientConnection *conn,
 static gboolean
 on_read_bytes (GPollableInputStream *istream, CcComm *comm)
 {
-  guint io_bytes;
-  guint8 tmp_buffer[4096]; /* 4 KiB at a time */
-  guint32 header_buffer;
+  g_autoptr(GObject) owner = comm->owner ? g_object_ref (comm->owner) : NULL;
+  guint8 tmp_buffer[4096];
+  gssize io_bytes;   /* signed: read_nonblocking returns -1 on WOULD_BLOCK/error */
 
-  g_autoptr(GByteArray) data = NULL;
   g_autoptr(GError) err = NULL;
 
-  data = g_byte_array_new ();
+  /* Cast messages are length-prefixed (BE32 size + protobuf body) but arrive on
+   * a byte stream: one wakeup can carry a partial header, a partial body, or
+   * SEVERAL messages back-to-back (heartbeat + status). Reads therefore go
+   * through a persistent accumulator and only complete frames are parsed off
+   * its front. Chunked reads sized to one message's remainder would overshoot
+   * into the next message, concatenate the two, and fail the protobuf unpack
+   * for both — losing, among others, the receiver's heartbeat PING. */
+  if (comm->read_buf == NULL)
+    comm->read_buf = g_byte_array_new ();
 
-  io_bytes = g_pollable_input_stream_read_nonblocking (istream, &header_buffer, 4, comm->cancellable, &err);
+  g_autoptr(GByteArray) read_buf = g_byte_array_ref (comm->read_buf);
+
+  /* Drain what is available, but read at most one maximal frame per wakeup:
+   * a peer that keeps sending must not hold the main loop or grow the buffer
+   * without bound. The watch fires again for whatever is left. */
+  io_bytes = 1;
+  while (read_buf->len < 4 + CC_MAX_MSG_SIZE)
+    {
+      io_bytes = g_pollable_input_stream_read_nonblocking (istream, tmp_buffer,
+                                                           sizeof (tmp_buffer),
+                                                           comm->cancellable, &err);
+      if (io_bytes <= 0)
+        break;
+      g_byte_array_append (read_buf, tmp_buffer, (guint) io_bytes);
+    }
 
   if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    return FALSE;
-  else if (io_bytes == 4)
-    {
-      guint32 message_size = GINT_FROM_BE (header_buffer);
-      g_debug ("CcComm: Received message size: %d", message_size);
-      do
-        {
-          io_bytes = g_pollable_input_stream_read_nonblocking (istream, tmp_buffer, sizeof (tmp_buffer), comm->cancellable, &err);
-          if (io_bytes > 0)
-            g_byte_array_append (data, tmp_buffer, io_bytes);
-        }
-      while (io_bytes > 0 && (message_size -= io_bytes) > 0);
-    }
-  else
-    return FALSE;
+    return FALSE;   /* our own shutdown */
 
-  if (data->len == 0 || g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    return FALSE;
-  else if (data->len > 0 || g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+  /* Dispatch every complete frame accumulated so far — also on EOF, so
+   * whatever was fully received still gets handled before the teardown. */
+  while (read_buf->len >= 4)
     {
-      /* no more data to read */
-      cc_comm_dump_message ("Received message bytes:", data);
-      cc_comm_parse_received_data (comm, data);
-      return TRUE;
+      guint32 message_size;
+
+      memcpy (&message_size, read_buf->data, 4);
+      message_size = GUINT32_FROM_BE (message_size);
+
+      if (message_size == 0 || message_size > CC_MAX_MSG_SIZE)
+        {
+          GError *error_ = g_error_new (CC_ERROR, CC_ERROR_TLS_READ_FAILED,
+                                        "Nonsensical cast message size %u — desynced or corrupt stream",
+                                        message_size);
+          g_warning ("CcComm: %s", error_->message);
+          cc_comm_close_connection (comm, error_);
+          return FALSE;
+        }
+
+      if (read_buf->len < 4 + (gsize) message_size)
+        break;   /* incomplete frame: wait for the rest */
+
+      {
+        g_autoptr(GByteArray) message = g_byte_array_sized_new (message_size);
+
+        g_byte_array_append (message, read_buf->data + 4, message_size);
+        g_byte_array_remove_range (read_buf, 0, 4 + message_size);
+
+        cc_comm_dump_message ("Received message bytes:", message->data, message->len);
+        cc_comm_parse_received_data (comm, message);
+        /* Dispatch may finish the connection or replace it reentrantly. The
+         * retained buffer makes its identity an unambiguous session fence. */
+        if (comm->read_buf != read_buf)
+          return FALSE;
+      }
     }
-  else
+
+  /* A closed or reset connection — EOF, or any error other than a transient
+   * WOULD_BLOCK — must surface now. Just dropping the read watch would leave
+   * the session hanging until cc-ctrl's ping watchdog eventually times out.
+   * (CANCELLED is our own shutdown, handled above.) */
+  if (io_bytes == 0 ||
+      (err && !g_error_matches (err, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)))
     {
-      GError *error_ = g_error_new (CC_ERROR,
-                                    CC_ERROR_TLS_READ_FAILED,
-                                    "TLS read error: %s",
-                                    err ? err->message : "none");
-      g_warning ("CcComm: %s", error_->message);
+      GError *error_ = g_error_new (CC_ERROR, CC_ERROR_TLS_READ_FAILED,
+                                    "Cast channel read failed: %s",
+                                    err ? err->message : "connection closed by remote");
+
+      g_debug ("CcComm: %s", error_->message);
       cc_comm_close_connection (comm, error_);
       return FALSE;
     }
 
-  return FALSE;
+  return TRUE;   /* WOULD_BLOCK: keep the watch, wait for more */
 }
 
 static gchar *
@@ -164,24 +204,41 @@ get_local_address_from_connection (GSocket *socket, GError **error)
   return g_inet_address_to_string (inet_addr);
 }
 
+/* The object embedding a CcComm can be dropped while its handshake runs, so
+ * the callback reaches the comm only while that object is alive. */
+typedef struct
+{
+  CcComm  *comm;
+  GWeakRef owner;
+  gboolean has_owner;
+} HandshakeData;
+
 static void
 tls_handshake_cb (GObject      *source_object,
                   GAsyncResult *res,
                   gpointer      user_data)
 {
   g_autoptr(GError) error = NULL;
+  HandshakeData *data = user_data;
+  g_autoptr(GObject) owner = g_weak_ref_get (&data->owner);
+  gboolean owner_gone = data->has_owner && owner == NULL;
+  CcComm *comm = data->comm;
   GInputStream *istream;
   gboolean success;
-  CcComm *comm;
 
   GTlsConnection *tls_conn = G_TLS_CONNECTION (source_object);
 
+  g_weak_ref_clear (&data->owner);
+  g_free (data);
+
   success = g_tls_connection_handshake_finish (tls_conn, res, &error);
 
-  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+  if (owner_gone || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     return;
 
-  comm = (CcComm *) user_data;
+  /* Stopped, and maybe started again, while the handshake ran. */
+  if (comm->con != G_IO_STREAM (tls_conn))
+    return;
 
   if (!success)
     {
@@ -199,6 +256,7 @@ tls_handshake_cb (GObject      *source_object,
                                                               comm->cancellable);
   g_source_set_callback (comm->input_source, (GSourceFunc) on_read_bytes, comm, NULL);
   g_source_attach (comm->input_source, NULL);
+  g_debug ("CcComm: Input source attached for async reads");
 
   comm->closure->handshake_completed (comm->closure->userdata);
 }
@@ -262,12 +320,20 @@ cc_comm_make_connection (CcComm *comm, gchar *remote_address, GError **error)
   comm->con = G_IO_STREAM (tls_conn);
 
   g_debug ("CcComm: Connecting to: %s", remote_address);
+  g_debug ("CcComm: Starting TLS handshake async...");
 
-  g_tls_connection_handshake_async (G_TLS_CONNECTION (tls_conn),
-                                    G_PRIORITY_DEFAULT,
-                                    comm->cancellable,
-                                    tls_handshake_cb,
-                                    comm);
+  {
+    HandshakeData *data = g_new0 (HandshakeData, 1);
+
+    data->comm = comm;
+    data->has_owner = comm->owner != NULL;
+    g_weak_ref_init (&data->owner, comm->owner);
+    g_tls_connection_handshake_async (G_TLS_CONNECTION (tls_conn),
+                                      G_PRIORITY_DEFAULT,
+                                      comm->cancellable,
+                                      tls_handshake_cb,
+                                      data);
+  }
 
   /* Local address should be available regardless of the handshake */
   comm->local_address = get_local_address_from_connection (socket, error);
@@ -277,6 +343,10 @@ cc_comm_make_connection (CcComm *comm, gchar *remote_address, GError **error)
       return FALSE;
     }
   g_debug ("CcComm: Local address: %s", comm->local_address);
+
+  /* remember the peer host so later phases (Cast mirroring) can log/use the
+   * remote RTP endpoint — the receiver IP is not carried in the ANSWER. */
+  comm->remote_address = g_strdup (remote_address);
 
   /* generate a unique sender id */
   comm->sender_id = g_strdup_printf ("%s%d", CC_DEFAULT_SENDER_ID, g_random_int_range (100, 1000));
@@ -307,7 +377,7 @@ cc_comm_tls_send (CcComm  * comm,
       return FALSE;
     }
 
-  cc_comm_dump_message ("Sending message bytes:", g_byte_array_new_take (message, size));
+  cc_comm_dump_message ("Sending message bytes:", message, size);
 
   ostream = g_io_stream_get_output_stream (G_IO_STREAM (comm->con));
 
@@ -318,11 +388,9 @@ cc_comm_tls_send (CcComm  * comm,
 
       if (io_bytes <= 0)
         {
-          GError *error_ = g_error_new (CC_ERROR,
-                                        CC_ERROR_TLS_WRITE_FAILED,
-                                        "Failed to write bytes in the stream: %s",
-                                        err ? err->message : "none");
-          g_warning ("CcComm: %s", error_->message);
+          /* Expected once the remote has closed; the caller reports the failure. */
+          g_debug ("CcComm: Failed to write bytes in the stream: %s",
+                   err ? err->message : "none");
           return FALSE;
         }
 
@@ -369,6 +437,10 @@ cc_comm_build_message (Cast__Channel__CastMessage             *message,
 
     case CC_MESSAGE_TYPE_MEDIA:
       message->namespace_ = CC_NAMESPACE_MEDIA;
+      break;
+
+    case CC_MESSAGE_TYPE_WEBRTC:
+      message->namespace_ = CC_NAMESPACE_WEBRTC;
       break;
 
     default:
@@ -441,9 +513,11 @@ cc_comm_send_request (CcComm       *comm,
   memcpy (sock_buffer, &packed_size_be, 4);
   cast__channel__cast_message__pack (&message, 4 + sock_buffer);
 
+  /* An OFFER (WEBRTC) carries the media keys. */
   if (message_type != CC_MESSAGE_TYPE_PING &&
       message_type != CC_MESSAGE_TYPE_PONG &&
-      message_type != CC_MESSAGE_TYPE_AUTH)
+      message_type != CC_MESSAGE_TYPE_AUTH &&
+      message_type != CC_MESSAGE_TYPE_WEBRTC)
     {
       g_debug ("CcComm: Sending message:");
       cc_json_helper_dump_message (&message, FALSE);
@@ -459,6 +533,8 @@ cc_comm_close_connection (CcComm *comm, GError *error)
 {
   if (comm->closure)
     comm->closure->error_close_connection_cb (comm->closure->userdata, error);
+  else
+    g_clear_error (&error);
 }
 
 void
@@ -469,7 +545,17 @@ cc_comm_finish (CcComm *comm)
 
   g_clear_pointer (&comm->sender_id, g_free);
   g_clear_pointer (&comm->local_address, g_free);
-  g_source_destroy (comm->input_source);
+  g_clear_pointer (&comm->remote_address, g_free);
+  if (comm->read_buf)
+    {
+      g_byte_array_unref (comm->read_buf);
+      comm->read_buf = NULL;
+    }
+  if (comm->input_source)
+    {
+      g_source_destroy (comm->input_source);
+      g_clear_pointer (&comm->input_source, g_source_unref);
+    }
 
   /* close the socket connection */
   if (comm->con != NULL)

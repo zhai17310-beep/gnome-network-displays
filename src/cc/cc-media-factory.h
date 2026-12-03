@@ -127,6 +127,11 @@ struct _CcMediaFactory
 
   GstElement *pipeline;
   gint        factory_profile;
+
+  /* Requested output resolution (0 = automatic) */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_framerate;
 };
 
 typedef struct _CcMediaFactory CcMediaFactory;
@@ -136,11 +141,20 @@ CcMediaFactory * cc_media_factory_new (void);
 gboolean cc_media_factory_lookup_encoders (CcMediaFactory *self,
                                            CcMediaProfile  media_profile,
                                            GStrv          *missing_video,
-                                           GStrv          *missing_audio);
+                                           GStrv          *missing_audio,
+                                           GStrv          *missing_muxer);
 
 gboolean cc_media_factory_set_pipeline_state (CcMediaFactory *self,
                                               GstState        state);
-gboolean cc_media_factory_create_pipeline (CcMediaFactory *self);
+gboolean cc_media_factory_create_pipeline (CcMediaFactory *self,
+                                           GError        **error);
+
+/* Apply an output resolution: before the pipeline exists it configures
+ * the initial caps; afterwards it updates the running pipeline. */
+gboolean cc_media_factory_set_resolution (CcMediaFactory *self,
+                                          guint           width,
+                                          guint           height,
+                                          gdouble         framerate);
 /* TODO: do this in the renegotiation step or if there are plans for on-the-fly changes (unlikely) */
 /* void cc_configure_media_element (GstBin *bin, CcParams *params); */
 void cc_media_factory_finalize (GObject *object);

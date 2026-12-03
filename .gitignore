@@ -4,3 +4,5 @@ _build
 builddir
 build
 /po/*.pot
+__pycache__/
+*.pyc

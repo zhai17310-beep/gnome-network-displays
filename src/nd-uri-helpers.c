@@ -19,6 +19,7 @@
 #include <glib-object.h>
 #include "nd-uri-helpers.h"
 
+#include "nd-ap-sink.h"
 #include "nd-cc-sink.h"
 #include "nd-dummy-cc-sink.h"
 #include "nd-dummy-wfd-sink.h"
@@ -171,6 +172,10 @@ nd_uri_helpers_uri_to_sink (gchar *uri)
 
     case ND_SINK_PROTOCOL_CC:
       sink = ND_SINK (nd_cc_sink_from_uri (uri));
+      break;
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      sink = ND_SINK (nd_ap_sink_from_uri (uri));
       break;
     }
 

@@ -32,6 +32,19 @@ NdWFDMiceProvider * nd_wfd_mice_provider_new (GaClient * client);
 GaClient *  nd_wfd_mice_provider_get_client (NdWFDMiceProvider *provider);
 
 gboolean nd_wfd_mice_provider_browse (NdWFDMiceProvider *provider,
-                                      GError           * error);
+                                      GError           **error);
+
+void nd_wfd_mice_provider_stop_browsing (NdWFDMiceProvider *provider);
+
+gboolean nd_wfd_mice_provider_is_browsing (NdWFDMiceProvider *provider);
+
+/* Inject a sink for a known receiver without mDNS discovery. Returns the
+ * existing sink if one with the same IP is already known. */
+NdSink * nd_wfd_mice_provider_add_manual_sink (NdWFDMiceProvider *provider,
+                                               const gchar       *name,
+                                               const gchar       *ip);
+
+gboolean nd_wfd_mice_provider_remove_manual_sink (NdWFDMiceProvider *provider,
+                                                  NdSink            *sink);
 
 G_END_DECLS

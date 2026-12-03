@@ -1,5 +1,6 @@
 #include "gnome-network-displays-config.h"
 #include "cc-media-factory.h"
+#include "../nd-media-encoders.h"
 
 G_DEFINE_TYPE (CcMediaFactory, cc_media_factory, G_TYPE_OBJECT)
 
@@ -41,8 +42,8 @@ enum {
 
 static guint signals[NR_SIGNALS];
 
-GstBin *
-cc_media_factory_create_video_element (CcMediaFactory *self)
+static GstBin *
+cc_media_factory_create_video_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstBin) bin = NULL;
   g_autoptr(GstCaps) caps = NULL;
@@ -73,16 +74,32 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
   success &= gst_bin_add (bin, source);
 
   scale = gst_element_factory_make ("videoscale", "cc-scale");
+  /* Preserve aspect ratio (letterbox) rather than stretch when the source
+   * aspect changes, e.g. after a monitor rotation. */
+  g_object_set (scale, "add-borders", TRUE, NULL);
   success &= gst_bin_add (bin, scale);
 
   /* TODO: this is the initial config, change it once the info is
    * available from the source in gst bus events
    */
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30, 1,
-                              "width", G_TYPE_INT, 1920,
-                              "height", G_TYPE_INT, 1080,
-                              NULL);
+  {
+    guint width = self->requested_width ? self->requested_width : 1920;
+    guint height = self->requested_height ? self->requested_height : 1080;
+    gint framerate = self->requested_framerate > 0.0 ?
+                     (gint) (self->requested_framerate + 0.5) : 30;
+
+    /* Pin square pixels: with the size fixed but the pixel-aspect-ratio
+     * left open, videoscale satisfies an aspect mismatch (e.g. a portrait
+     * phone panel into a 16:9 stream) by going anamorphic instead of adding
+     * the borders requested above — and receivers assume square pixels, so
+     * the picture arrives stretched. */
+    caps = gst_caps_new_simple ("video/x-raw",
+                                "framerate", GST_TYPE_FRACTION, framerate, 1,
+                                "width", G_TYPE_INT, width,
+                                "height", G_TYPE_INT, height,
+                                "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                                NULL);
+  }
   sinkfilter = gst_element_factory_make ("capsfilter", "cc-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -97,17 +114,35 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
   /* TODO: play with the queue max buffers */
   success &= gst_bin_add (bin, queue_pre_encoder);
 
+  /* Bound the GOP to ~1 s (as the WFD and AirPlay protocol factories do). Without this
+   * the encoders keep their large default keyframe interval (x264 defaults to
+   * ~250 frames ≈ 8 s), and because multisocketsink serves a newly-connected
+   * Chromecast from the latest keyframe, that whole GOP becomes baked-in
+   * playback latency for the session (upstream #359). */
+  guint gop = self->requested_framerate > 0.0 ?
+              (guint) (self->requested_framerate + 0.5) : 30;
+
   switch (cc_media_factory_profiles[self->factory_profile].video_encoder)
     {
     case ELEMENT_X264:
       encoder = gst_element_factory_make ("x264enc", "cc-video-encoder");
       gst_preset_load_preset (GST_PRESET (encoder), "Zero Latency");
       gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
-      g_object_set (encoder,
-                    "ref", (guint) 5,
-                    "speed-preset", (guint) 1,
-                    "tune", 0x00000004,
-                    NULL);
+      {
+        /* x264enc defaults to 2048 kbps, which starves 1080p; budget the
+         * stream like the mirror path does (default "pass" is already CBR,
+         * so "bitrate" takes effect). */
+        guint width = self->requested_width ? self->requested_width : 1920;
+        guint height = self->requested_height ? self->requested_height : 1080;
+
+        g_object_set (encoder,
+                      "ref", (guint) 5,
+                      "speed-preset", (guint) 1,
+                      "tune", 0x00000004,
+                      "key-int-max", gop,
+                      "bitrate", (guint) (nd_media_video_bitrate_for_size (width, height) / 1000), /* kbps */
+                      NULL);
+      }
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -115,9 +150,8 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAH264:
       encoder = gst_element_factory_make ("vah264enc", "cc-video-encoder");
-      g_object_set (encoder,
-                    "rate-control", 2,
-                    NULL);
+      nd_media_encoder_apply_rate_control (encoder);
+      g_object_set (encoder, "key-int-max", gop, NULL);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
       caps = gst_caps_from_string ("video/x-h264,stream-format=avc,alignment=au,profile=high");
@@ -125,10 +159,15 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
 
     case ELEMENT_VAAPIH264:
       encoder = gst_element_factory_make ("vaapih264enc", "cc-video-encoder");
+      /* The gstreamer-vaapi rate-control enum is not filtered by driver
+       * support, so probing it cannot detect what actually works (see
+       * nd_media_encoder_apply_rate_control). Deliberately leave the
+       * element on its CQP default — the only mode every driver
+       * implements. */
       g_object_set (encoder,
                     "prediction-type", 1,
-                    "rate-control", 2,
                     "compliance-mode", 0,
+                    "keyframe-period", gop,
                     NULL);
 
       parser = gst_element_factory_make ("h264parse", "cc-h264parse");
@@ -146,7 +185,8 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                     "auto-alt-ref", TRUE, /* Automatically generate AltRef frames */
                     "cpu-used", -16, /* CPU used: maximum quality */
                     "end-usage", 1, /* Rate control mode: Constant Bit Rate (CBR) */
-                    "keyframe-mode", 1, /* Keyframe placement: disabled */
+                    "keyframe-mode", 1, /* Keyframe placement: auto (bounded below) */
+                    "keyframe-max-dist", (gint) gop, /* ~1 s GOP for low latency */
                     "static-threshold", 100, /* Motion detection threshold for screen sharing: 100 */
                     "target-bitrate", 3000000, /* Target bitrate: 3 Mbps */
                     /* TODO: this is not working, looks like a bug in gstreamer
@@ -203,22 +243,27 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
                                       queue_post_encoder,
                                       NULL);
 
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_post_encoder,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_post_encoder, "src");
+
+    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", src_pad));
+  }
 
   GST_DEBUG_BIN_TO_DOT_FILE (bin,
                              GST_DEBUG_GRAPH_SHOW_ALL,
                              "cc-video-encoder-bin");
   if (!success)
-    g_error ("CcMediaFactory: Error creating a video element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped as \"cc-video-encoder-bin\".");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not build the video encoding pipeline (dumped as \"cc-video-encoder-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return NULL;
+    }
 
   return (GstBin *) g_steal_pointer (&bin);
 }
 
-GstBin *
-cc_media_factory_create_audio_element (CcMediaFactory *self)
+static GstBin *
+cc_media_factory_create_audio_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstElement) audio_source = NULL;
   g_autoptr(GstCaps) caps = NULL;
@@ -304,27 +349,31 @@ cc_media_factory_create_audio_element (CcMediaFactory *self)
                                     queue_post_encoder,
                                     NULL);
 
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (queue_post_encoder,
-                                                                      "src")));
+  {
+    g_autoptr(GstPad) src_pad = gst_element_get_static_pad (queue_post_encoder, "src");
+
+    gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", src_pad));
+  }
 
   if (!success)
     {
       GST_DEBUG_BIN_TO_DOT_FILE (bin,
                                  GST_DEBUG_GRAPH_SHOW_ALL,
                                  "cc-audio-encoder-bin");
-      g_error ("CcMediaFactory: Error creating an audio element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped at \"cc-audio-encoder-bin\".");
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not build the audio encoding pipeline (dumped as \"cc-audio-encoder-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return NULL;
     }
 
   return (GstBin *) g_steal_pointer (&bin);
 }
 
-static void
-cc_media_factory_create_element (CcMediaFactory *self)
+static gboolean
+cc_media_factory_create_element (CcMediaFactory *self, GError **error)
 {
   g_autoptr(GstBin) video_pipeline = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
+  g_autoptr(GError) local_error = NULL;
 
   GstBin *bin;
 
@@ -336,16 +385,28 @@ cc_media_factory_create_element (CcMediaFactory *self)
 
   bin = GST_BIN (self->pipeline);
 
-  video_pipeline = cc_media_factory_create_video_element (self);
-  if (video_pipeline != NULL)
-    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (video_pipeline)));
-
-  audio_pipeline = cc_media_factory_create_audio_element (self);
-  if (audio_pipeline != NULL)
-    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
+  /* A NULL bin without an error means the profile or the source provides no
+   * such stream. */
+  video_pipeline = cc_media_factory_create_video_element (self, &local_error);
+  if (local_error == NULL)
+    audio_pipeline = cc_media_factory_create_audio_element (self, &local_error);
+  if (local_error != NULL)
+    {
+      g_propagate_error (error, g_steal_pointer (&local_error));
+      return FALSE;
+    }
 
   if (video_pipeline == NULL && audio_pipeline == NULL)
-    g_error ("CcMediaFactory: Error creating the media encoding pipeline, no video or audio pipeline was created.");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "No video or audio stream could be set up for the media pipeline");
+      return FALSE;
+    }
+
+  if (video_pipeline != NULL)
+    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (video_pipeline)));
+  if (audio_pipeline != NULL)
+    success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
 
   switch (cc_media_factory_profiles[self->factory_profile].muxer)
     {
@@ -375,12 +436,20 @@ cc_media_factory_create_element (CcMediaFactory *self)
       g_assert_not_reached ();
     }
 
-  success &= gst_bin_add (bin, muxer);
-
   queue_post_muxer = gst_element_factory_make ("queue", "cc-queue-post-muxer");
-  success &= gst_bin_add (bin, queue_post_muxer);
-
   multisocketsink = gst_element_factory_make ("multisocketsink", "cc-multisocketsink");
+  if (!muxer || !queue_post_muxer || !multisocketsink)
+    {
+      g_clear_pointer (&muxer, gst_object_unref);
+      g_clear_pointer (&queue_post_muxer, gst_object_unref);
+      g_clear_pointer (&multisocketsink, gst_object_unref);
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not create the muxer, queue or multisocketsink element");
+      return FALSE;
+    }
+
+  success &= gst_bin_add (bin, muxer);
+  success &= gst_bin_add (bin, queue_post_muxer);
   success &= gst_bin_add (bin, multisocketsink);
 
   g_object_set (multisocketsink,
@@ -405,12 +474,79 @@ cc_media_factory_create_element (CcMediaFactory *self)
                              "nd-cc-bin");
 
   if (!success)
-    g_error ("CcMediaFactory: Error creating a muxer element for the media encoding pipeline. If gstreamer is compiled with debugging and GST_DEBUG_DUMP_DOT_DIR is set, then the pipeline will have been dumped at \"nd-cc-bin.dot\".");
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not link the media pipeline (dumped as \"nd-cc-bin\" if GST_DEBUG_DUMP_DOT_DIR is set)");
+      return FALSE;
+    }
 
   g_debug ("CcMediaFactory: Successfully created the media pipeline");
+  return TRUE;
 }
 
 /* TODO: pipeline configuration */
+
+gboolean
+cc_media_factory_set_resolution (CcMediaFactory *self,
+                                 guint           width,
+                                 guint           height,
+                                 gdouble         framerate)
+{
+  g_autoptr(GstCaps) caps = NULL;
+  g_autoptr(GstElement) sinkfilter = NULL;
+  g_autoptr(GstElement) encoder = NULL;
+  guint caps_width = width ? width : 1920;
+  guint caps_height = height ? height : 1080;
+  gint caps_framerate = framerate > 0.0 ? (gint) (framerate + 0.5) : 30;
+
+  /* Remember for (re)creation of the pipeline */
+  self->requested_width = width;
+  self->requested_height = height;
+  self->requested_framerate = framerate;
+
+  if (!self->pipeline)
+    {
+      g_debug ("CcMediaFactory: No pipeline yet, resolution %ux%u@%.2f stored",
+               width, height, framerate);
+      return TRUE;
+    }
+
+  sinkfilter = gst_bin_get_by_name (GST_BIN (self->pipeline), "cc-sinkfilter");
+  if (!sinkfilter)
+    {
+      g_warning ("CcMediaFactory: cc-sinkfilter not found when applying resolution");
+      return FALSE;
+    }
+
+  /* Square pixels, so an aspect mismatch is padded, not stretched. */
+  caps = gst_caps_new_simple ("video/x-raw",
+                              "framerate", GST_TYPE_FRACTION, caps_framerate, 1,
+                              "width", G_TYPE_INT, caps_width,
+                              "height", G_TYPE_INT, caps_height,
+                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                              NULL);
+  g_object_set (sinkfilter, "caps", caps, NULL);
+
+  /* Trigger renegotiation so the new caps take effect */
+  encoder = gst_bin_get_by_name (GST_BIN (self->pipeline), "cc-video-encoder");
+  if (encoder)
+    {
+      /* Keep the x264 fallback's bitrate budget in step with the new height
+       * (x264enc's bitrate is mutable while playing; the VA/VAAPI/VP8
+       * profiles do not use the ladder here). */
+      if (cc_media_factory_profiles[self->factory_profile].video_encoder == ELEMENT_X264)
+        g_object_set (encoder,
+                      "bitrate", (guint) (nd_media_video_bitrate_for_size (caps_width, caps_height) / 1000), /* kbps */
+                      NULL);
+
+      gst_element_send_event (encoder, gst_event_new_reconfigure ());
+    }
+
+  g_debug ("CcMediaFactory: applied resolution %ux%u@%d",
+           caps_width, caps_height, caps_framerate);
+
+  return TRUE;
+}
 
 gboolean
 cc_media_factory_set_pipeline_state (CcMediaFactory *self, GstState state)
@@ -554,12 +690,16 @@ cc_media_factory_gst_bus_message_cb (GstBus *bus, GstMessage *msg, CcMediaFactor
 }
 
 gboolean
-cc_media_factory_create_pipeline (CcMediaFactory *self)
+cc_media_factory_create_pipeline (CcMediaFactory *self, GError **error)
 {
   GstBus *bus;
 
   self->pipeline = gst_pipeline_new ("nd-cc-pipeline");
-  cc_media_factory_create_element (self);
+  if (!cc_media_factory_create_element (self, error))
+    {
+      gst_clear_object (&self->pipeline);
+      return FALSE;
+    }
 
   bus = gst_element_get_bus (self->pipeline);
   gst_bus_add_signal_watch (bus);
@@ -570,7 +710,14 @@ cc_media_factory_create_pipeline (CcMediaFactory *self)
                     G_CALLBACK (cc_media_factory_gst_bus_message_cb),
                     self);
 
-  return cc_media_factory_set_pipeline_state (self, GST_STATE_READY);
+  if (!cc_media_factory_set_pipeline_state (self, GST_STATE_READY))
+    {
+      g_set_error (error, CC_ERROR, CC_ERROR_GST_PIPELINE_CREATION_FAILED,
+                   "Could not prepare the media pipeline");
+      return FALSE;
+    }
+
+  return TRUE;
 }
 
 CcMediaFactory *
@@ -609,31 +756,10 @@ cc_media_factory_finalize (GObject *object)
 static gboolean
 cc_gst_element_present (CcGstElement element)
 {
-  g_autoptr(GstElementFactory) encoder_factory = NULL;
-
-  /* -1 = not found
-   *  0 = not checked
-   *  1 = found
-   */
-  static gint8 found_elements[ELEMENT_NONE] = {0};
-
   if (element == ELEMENT_VIDEO_NONE || element == ELEMENT_AUDIO_NONE)
     return TRUE; /* is "nothing" found? yes! */
 
-  if (found_elements[element] != 0)
-    return found_elements[element] == 1;
-
-  encoder_factory = gst_element_factory_find (cc_gst_elements[element]);
-
-  if (encoder_factory != NULL)
-    {
-      g_debug ("CcMediaFactory: Found %s gst element.", cc_gst_elements[element]);
-      found_elements[element] = 1;
-      return TRUE;
-    }
-
-  found_elements[element] = -1;
-  return FALSE;
+  return nd_media_element_present (cc_gst_elements[element]);
 }
 
 static gint
@@ -662,9 +788,12 @@ gboolean
 cc_media_factory_lookup_encoders (CcMediaFactory *self,
                                   CcMediaProfile  media_profile,
                                   GStrv          *missing_video,
-                                  GStrv          *missing_audio)
+                                  GStrv          *missing_audio,
+                                  GStrv          *missing_muxer)
 {
   gint factory_profile;
+
+  *missing_muxer = NULL;
 
   /* check for particular profile */
   if (media_profile != PROFILE_LAST)
@@ -731,7 +860,7 @@ missing_elements:
       else if (!cc_gst_element_present (ELEMENT_MATROSKA))
         {
           gchar *missing[2] = { (gchar *) cc_gst_elements[ELEMENT_MATROSKA], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;
@@ -745,7 +874,7 @@ missing_elements:
       else if (!cc_gst_element_present (ELEMENT_WEBM))
         {
           gchar *missing[2] = { (gchar *) cc_gst_elements[ELEMENT_WEBM], NULL };
-          *missing_video = (GStrv) g_strdupv (missing);
+          *missing_muxer = (GStrv) g_strdupv (missing);
         }
 
       break;

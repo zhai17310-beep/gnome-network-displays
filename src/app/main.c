@@ -67,6 +67,21 @@ main (int   argc,
 
   g_set_application_name (_("GNOME Network Displays"));
 
+  /* Standard shortcuts, per the HIG's reference table. */
+  {
+    static const struct { const gchar *action;
+                          const gchar *accels[2];
+    } accels[] = {
+      { "win.preferences", { "<Ctrl>comma", NULL } },
+      { "window.close",    { "<Ctrl>w",     NULL } },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS (accels); i++)
+      gtk_application_set_accels_for_action (GTK_APPLICATION (app),
+                                             accels[i].action,
+                                             accels[i].accels);
+  }
+
   /*
    * We connect to the activate signal to create a window when the application
    * has been launched. Additionally, this signal notifies us when the user

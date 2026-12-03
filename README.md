@@ -1,209 +1,382 @@
-This is an experimental implementation of Wi-Fi Display (aka Miracast).
+# GNOME Network Displays
 
-The application will stream the selected monitor if the mutter screencast
-portal is available. If it is unavailable, a fallback to X11 based frame
-grabbing will happen. As such, it should work fine in almost all setups.
+GNOME Network Displays enables wireless screen mirroring to external displays. It supports:
 
-To get audio streaming, you need to change the audio output in pulseaudio
-to use the created "Network-Displays" sink.
+- **Wi-Fi Display (Miracast P2P)** – P2P wireless display streaming over Wi-Fi Direct
+- **MICE (Miracast over Infrastructure)** – Miracast streaming on the local network
+- **Chromecast** – Streaming to Google Cast-enabled devices on the local network
+- **AirPlay protocol** – Mirroring to AirPlay 2 receivers (Apple TV and compatible devices) on the local network
 
-To use it, you will need:
- * openh264 or x264
- * For audio supporting using AAC one of fdkaacenc, faac or avenc_aac
- * NetworkManager version > 1.15.2
+The application streams your selected monitor using the mutter screencast portal.
 
-Build
-=====
+## Deployment Models
 
-To build it locally:
+GNOME Network Displays offers two deployment models:
 
-- Install build dependencies (e.g. on Fedora with `dnf build-dep gnome-network-displays`, on Ubuntu based system with `apt install libgstrtspserver-1.0-dev libgstreamer-plugins-base1.0-dev libavahi-client-dev libavahi-gobject-dev libgtk-3-dev libnm-dev libpulse-dev libprotobuf-c-dev libjson-glib-dev libsoup-3.0-dev libportal-gtk4-dev libgtk-4-dev libadwaita-1-dev`)
-- Install `meson`
-- Clone the repository
-- `cd gnome-network-displays`
-- `meson build`
-- `cd build`
-- `meson install`
+### Standalone Application
 
-Devices
-=======
+The classic `gnome-network-displays` application provides an all-in-one solution for discovering and streaming to network displays. It's also what's run when using the flatpak. Install it from Flathub: https://flathub.org/apps/org.gnome.NetworkDisplays.
 
-The following devices have been tested:
- * Measy "Miracast Receiver" Model A2W
-   - Announces itself as EZMirror/EZCast
-   - Only supports uncompressed audio (LPCM) which is not supported yet
- * Microsoft 4K Wireless Display Adapter
- * LG WebOS TV
- * MontoView (Software Revision 2.18.02)
- * MiraScreen
- * Clayton TV (model CL43UHD19BSW)
- * HP Elite x3 Lap Dock
- * Samsung M7 43" Smart Monitor (model LS43AM700UUXEN)
- * Hisense AE7000
+### Daemon/Client/Stream Architecture
 
-Testing
-=======
+For tighter desktop integration, GNOME Network Displays can run as a set of cooperating components:
 
-For testing purposes you can run with `NETWORK_DISPLAYS_DUMMY=1` set. In that case, a dummy
-sink will be provided that allows connecting on localhost using any RTSP capable
-client to test WFD streaming.
+- **`network-displays-daemon`** – A background service that discovers displays on the network and manages streaming sessions. Exposes the D-Bus (`org.gnome.NetworkDisplays.Manager`) API. Runs as `network-displays-daemon.service` systemd user service.
+- **`network-displays-client`** – The `org.gnome.NetworkDisplays.Client` app. A lightweight GTK4 UI that communicates with the daemon
+- **`network-displays-stream`** – A helper process (in `libexec`) that handles the actual media streaming for a session. Instances are created by the daemon as systemd transient services.
 
-You can connect to `rtsp://localhost:7236/wfd1.0` then.
+This architecture enables the `network-displays@gnome.org` GNOME Shell Extension to add network display controls directly to the GNOME quick settings panel.
 
-Debugging
-=========
+On Fedora:
+```shell
+# Install with GNOME Shell extension (recommended for GNOME users)
+dnf install gnome-network-displays-extension
 
-Codecs
-------
+# On non-GNOME desktops, skip the extension
+dnf install --setopt install_weak_deps=False gnome-network-displays
 
-Appropriate video/audio encoders will be selected automatically. You should
-also get a notification if codecs are missing and an offer to automatically
-install these. To debug the codecs themselves, you can modify the default
-choice by setting the `NETWORK_DISPLAYS_H264_ENC` and `NETWORK_DISPLAYS_AAC_ENC`
-environment variables and specifying the gstreamer element to use (if
-supported and detected). Run with `G_MESSAGES_DEBUG=all` to see the selection
-at work during connection establishment.
+# Enable daemon user service
+systemctl --user enable --now network-displays-daemon.service
+```
 
-Connection issues
------------------
+## Requirements
 
-P2P WiFi/WiFi Direct and the mechanism to establish a connection is a relatively
-complicated process that can fail in a number of different ways and stages.
+- **GLib 2.74+**
+- **GStreamer 1.18+** with RTSP server support (mpegtsmux with aggregator latency)
+- **NetworkManager 1.15.2+** with `wpa_supplicant` (for P2P/Miracast)
+- **GTK4 4.13+** and **libadwaita 1.6+**
+- **PipeWire 0.3.40+** for desktop audio capture
+- **Video encoder**: VA-API (vah264enc or vaapih264enc), openh264 or x264; vp8enc for Chromecast mirroring without H.264
+- **Audio encoder**: fdkaacenc, faac or avenc_aac (AAC); opusenc for Chromecast mirroring
+- **libsecret** for the stored AirPlay protocol pairing identity
+- **Avahi** or **systemd 259+** for classic avahi or systemd-resolved (new in v259) based mDNS discovery
+- **AirPlay 2 receiver** (e.g. Apple TV) for AirPlay protocol mirroring
 
-As a first step, you should run with `G_MESSAGES_DEBUG=all` to get a better
-idea when the failure happens. Your TV/Display may also give an indication
-about the progress. Much of the information is also displayed in the UI, but
-might only be visible for a very short period of time.
+## Development
 
-### Discovery
+Building from Source.
 
-The first required step is successful discovery of the remote device.
-This step can already be problematic sometimes. Confirm the following, each
-ensuring that support exists:
+### Install Dependencies
 
- * Run `gnome-network-displays` with `G_MESSAGES_DEBUG=all`. This will print
-   a lot more information. Theoretically it may be that we see the device, but
-   think that it is not WiFi Display capable (e.g. because the `wpa_supplicant`
-   support is missing, see further below). Look out for the following messages:
-   * `NdNMDeviceRegistry: Got NMClient`:
-      The connection to NetworkManager works.
-   * `NdNMDeviceRegistry: Found a new device, creating provider`:
-      This means that we have a seemingly usable P2P device installed.
-   * `WFDP2PProvider: Ignoring peer "XX:XX:XX:XX:XX" (Y) as it has no WFDIEs set`:
-      This means there is a P2P device, but it does not seem to support WiFi
-      Display. It may also mean that `wpa_supplicant` is not complied with
-      the required support, see below.
-   * `WFDP2PProvider: Found a new sink with peer X on device Y`:
-      The device has been found, everything should be good.
+**Fedora:**
+```bash
+dnf builddep gnome-network-displays
+```
 
- * `nmcli device` shows your WiFi device and a corresponding `p2p-dev-X` device.
-   If you do not see your WiFi device, then NetworkManager is probably not
-   managing it for some reason. Both the main WiFi device and the P2P device
-   need to be managed by NetworkManager.
- * `iw dev` should show an `Unnamed/non-netdev interface` device with type
-   `P2P-device`.
+**Ubuntu/Debian:**
+```bash
+apt install gettext \
+  libgstrtspserver-1.0-dev libgstreamer-plugins-base1.0-dev \
+  libgtk-4-dev libnm-dev libpipewire-0.3-dev libprotobuf-c-dev libjson-glib-dev \
+  libsoup-3.0-dev libportal-gtk4-dev libadwaita-1-dev libsystemd-dev \
+  libsecret-1-dev libplist-dev nettle-dev libgmp-dev
+```
 
-   If this is not the case, then the device is likely unsupported.
-   One example of this are legacy `wext` drivers, which may support P2P
-   operation, but are not (and will not be) supported by this software.
- * NetworkManager only support P2P operation together with `wpa_supplicant`.
-   The use of `iwd` is currently not supported and you may have enabled it
-   in NetworkManager.
- * If NetworkManager does not even show a device, then, as root, run
+(`libplist-dev`, `nettle-dev` and `libgmp-dev` provide the property-list and
+crypto libraries the AirPlay protocol backend needs.)
 
+For Avahi-based discovery instead of systemd-resolved:
+```bash
+apt install libavahi-client-dev libavahi-gobject-dev
+```
+
+### Build
+
+```bash
+git clone https://gitlab.gnome.org/GNOME/gnome-network-displays.git
+cd gnome-network-displays
+meson setup build
+meson compile -C build
+meson install -C build
+```
+
+### Build Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `build_app` | `true` | Build the standalone `gnome-network-displays` application |
+| `build_daemon` | `true` | Build the daemon/client/stream components |
+| `systemd_resolved` | `false` | Use systemd-resolved instead of avahi for mDNS discovery (requires libsystemd ≥259) |
+| `firewalld_zone` | `true` | Install firewalld zone configuration |
+
+Example with custom options:
+```bash
+meson setup build -Dbuild_app=false -Dsystemd_resolved=true
+```
+
+## Configuration
+
+The daemon reads configuration from INI-style config files. Files are loaded in order, with later files overriding earlier ones:
+
+1. `/usr/share/gnome-network-displays/config.ini` – Distro defaults
+2. `/etc/gnome-network-displays/config.ini` – Admin settings
+3. `~/.config/gnome-network-displays/config.ini` – User settings
+
+### Example Config
+
+```ini
+[Protocols]
+# WiFi Display P2P (Miracast over Wi-Fi Direct)
+WfdP2pEnabled=true
+
+# WiFi Display MICE (Miracast over Infrastructure)
+WfdMiceEnabled=true
+
+# Chromecast (Google Cast)
+CcEnabled=true
+
+# AirPlay protocol (Apple AirPlay 2 receivers)
+ApEnabled=true
+```
+
+All protocols are enabled by default if no config file is present.
+
+## Project Structure
+
+```
+src/
+├── app/                    # Standalone application
+├── daemon/                 # Background daemon (sink discovery & session management)
+├── client/                 # Lightweight UI client
+├── stream/                 # Streaming helper process
+├── wfd/                    # Wi-Fi Display / Miracast protocol implementation
+├── cc/                     # Chromecast protocol implementation
+├── ap/                     # AirPlay protocol implementation
+├── daemon/nd-manager.c     # Core sink/provider manager
+├── nd-sink.c/h             # Sink interface
+├── nd-provider.c/h         # Provider interface
+├── nd-wfd-p2p-*            # Wi-Fi Display P2P provider/sink
+├── nd-wfd-mice-*           # MICE provider/sink (Avahi backend)
+├── nd-sd-wfd-mice-*        # MICE provider (systemd-resolved backend)
+├── nd-cc-*                 # Chromecast provider/sink (Avahi backend)
+├── nd-sd-cc-*              # Chromecast provider (systemd-resolved backend)
+├── nd-ap-*                 # AirPlay protocol provider/sink
+└── nd-dummy-*              # Dummy sinks for testing
+```
+
+## D-Bus Interfaces
+
+- `org.gnome.NetworkDisplays.Manager` – Daemon interface for sink discovery and session control
+- `org.gnome.NetworkDisplays.Stream` – Stream process interface
+- `org.gnome.NetworkDisplays.StreamManager` – Stream session management
+
+## Environment Variables
+
+### Testing & Debugging
+
+| Variable | Description |
+|----------|-------------|
+| `NETWORK_DISPLAYS_DUMMY` | Enable dummy sink for testing |
+| `G_MESSAGES_DEBUG=all` | Enable verbose debug logging |
+| `GST_DEBUG=*:5` | Enable GStreamer debug output |
+
+### Stream Binary
+
+Additional Environment Variables for the Stream binary:
+
+| Variable | Description |
+|----------|-------------|
+| `ND_STREAM_ID` | Short identifier for the stream app |
+| `ND_DISPLAY_NAME` | Display name (for logging) |
+| `ND_IP` | IP address of the network display |
+| `ND_P2PMAC` | P2P MAC address |
+| `ND_PROTOCOL` | Internal protocol number (see below) |
+
+**Protocol Values:**
+
+| Value | Protocol |
+|-------|----------|
+| `1` | Dummy Miracast (for testing) |
+| `2` | Dummy Chromecast (for testing) |
+| `3` | Wi-Fi Display (Miracast P2P) |
+| `4` | MICE (Miracast over Infrastructure) |
+| `5` | Chromecast |
+| `6` | AirPlay protocol |
+
+**Resolution Control:**
+
+You can override the default resolution using environment variables:
+
+| Variable | Description |
+|----------|-------------|
+| `ND_WIDTH` | Desired width in pixels (0 for auto) |
+| `ND_HEIGHT` | Desired height in pixels (0 for auto) |
+| `ND_FREQUENCY` | Desired refresh rate in Hz (e.g., 60.00) |
+
+## Testing
+
+### Dummy Sink Mode
+
+For testing without real hardware, run with the `NETWORK_DISPLAYS_DUMMY` environment variable:
+
+```bash
+NETWORK_DISPLAYS_DUMMY=1 gnome-network-displays
+```
+
+This creates dummy sinks that accept connections on localhost. For Miracast, connect with any RTSP client:
+```
+rtsp://localhost:7236/wfd1.0
+```
+
+### Manual Stream Testing
+
+You can manually start the stream process to test streaming to a specific display without using the daemon. This is useful for debugging or scripting.
+
+**URI Format:**
+```
+gnome-network-displays://sink?protocol=<N>&name=<display_name>&ip=<ip_address>
+```
+
+**Examples:**
+
+Stream to a MICE display at 192.168.1.100:
+```bash
+G_MESSAGES_DEBUG=all ND_STREAM_ID=a1b2c3d4 \
+/usr/libexec/network-displays-stream 'gnome-network-displays://sink?protocol=4&name=Living%20Room%20TV&ip=192.168.1.100'
+```
+
+Stream to a Chromecast display at 192.168.1.50:
+```bash
+G_MESSAGES_DEBUG=all ND_STREAM_ID=cc50abcd \
+/usr/libexec/network-displays-stream 'gnome-network-displays://sink?protocol=5&name=Office%20Chromecast&ip=192.168.1.50'
+```
+
+Example with custom resolution:
+```bash
+G_MESSAGES_DEBUG=all ND_STREAM_ID=tv100abc ND_WIDTH=1280 ND_HEIGHT=720 ND_FREQUENCY=60.00 \
+/usr/libexec/network-displays-stream 'gnome-network-displays://sink?protocol=4&name=TV&ip=192.168.1.100'
+```
+
+## Debugging
+
+To debug, run with `G_MESSAGES_DEBUG=all`.
+
+To run the daemon from a build tree, point it at the stream binary built next to it:
+```bash
+ND_STREAM_BINARY=$PWD/_build/src/network-displays-stream _build/src/network-displays-daemon
+```
+
+### Discovery Issues
+
+If devices aren't being discovered:
+
+#### mDNS
+
+If your computer cannot discover or resolve any mDNS records for displays, GNOME Network Dispays won't be able to show them either. If these commands show no output, the issue is with your network. 
+
+With avahi, check:
+```bash
+# Browse and resolve Miracast mDNS Records
+avahi-browse -rt _display._tcp
+
+# Browse and resolve Chromecast mDNS Records
+avahi-browse -rt _googlecast._tcp
+
+# Browse and resolve AirPlay protocol mDNS Records
+avahi-browse -rt _airplay._tcp
+```
+
+With resolved, check:
+```bash
+# NOTE: You need to pass the correct ifindex (check with `ip link`, often 2 for wifi)
+
+# Browse Miracast mDNS Records
+varlinkctl call --more unix:/run/systemd/resolve/io.systemd.Resolve   io.systemd.Resolve.BrowseServices   '{"domain":"local","type":"_display._tcp","ifindex":2,"flags":0}'
+
+# Resolve Miracast mDNS Record
+varlinkctl call /run/systemd/resolve/io.systemd.Resolve io.systemd.Resolve.ResolveService '{"name": "DISCOVERED_NAME", "type": "_display._tcp", "domain": "local"}'
+
+# Browse Chromecast
+varlinkctl call --more unix:/run/systemd/resolve/io.systemd.Resolve   io.systemd.Resolve.BrowseServices   '{"domain":"local","type":"_googlecast._tcp","ifindex":2,"flags":0}'
+
+# Resolve Chromcest
+varlinkctl call /run/systemd/resolve/io.systemd.Resolve io.systemd.Resolve.ResolveService '{"name": "DISCOVERED_NAME", "type": "_googlecast._tcp", "domain": "local"}'
+
+```
+
+#### WiFi P2P
+
+1. **Check NetworkManager:**
+   ```bash
+   nmcli device
    ```
-   gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path /fi/w1/wpa_supplicant1 --method org.freedesktop.DBus.Properties.Get fi.w1.wpa_supplicant1 Capabilities
+   Verify your WiFi device and a corresponding `p2p-dev-X` device are listed and managed.
+
+2. **Check P2P device support:**
+   ```bash
+   iw dev
+   ```
+   Look for an `Unnamed/non-netdev interface` with type `P2P-device`.
+
+3. **Verify wpa_supplicant P2P support:**
+   ```bash
+   sudo gdbus call --system --dest fi.w1.wpa_supplicant1 \
+     --object-path /fi/w1/wpa_supplicant1 \
+     --method org.freedesktop.DBus.Properties.Get \
+     fi.w1.wpa_supplicant1 Capabilities
+   ```
+   Ensure `p2p` is in the capabilities list. If not, wpa_supplicant was compiled without `CONFIG_P2P`.
+
+4. **Verify WiFi Display support:**
+   ```bash
+   sudo gdbus call --system --dest fi.w1.wpa_supplicant1 \
+     --object-path /fi/w1/wpa_supplicant1 \
+     --method org.freedesktop.DBus.Properties.Get \
+     fi.w1.wpa_supplicant1 WFDIEs
+   ```
+   If this returns an error, wpa_supplicant was compiled without `CONFIG_WIFI_DISPLAY`.
+
+5. **Force WFD Information Elements early:**
+   ```bash
+   sudo gdbus call --system --dest fi.w1.wpa_supplicant1 \
+     --object-path /fi/w1/wpa_supplicant1 \
+     --method org.freedesktop.DBus.Properties.Set \
+     fi.w1.wpa_supplicant1 WFDIEs \
+     "<@ay [0x00, 0x00, 0x06, 0x00, 0x10, 0x1c, 0x44, 0x00, 0x32]>"
    ```
 
-   This should output something like `(<['ap', 'ibss-rsn', 'p2p', 'pmf', 'mesh', 'ft', 'sha384']>,)`.
-   Make sure that `p2p` is listed here. If it is not, then `wpa_supplicant` was
-   compiled without P2P WiFi support (`CONFIG_P2P`).
+**P2P Group Establishment:**
 
- * If a device is shown, but it does not work, then, as root, run
-
-   ```
-   gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path /fi/w1/wpa_supplicant1 --method org.freedesktop.DBus.Properties.Get fi.w1.wpa_supplicant1 WFDIEs
-   ```
-
-   If this runs successfully, it'll return `(<@ay []>,)`. This answer will be
-   longer when we try to connect to a device, but only at that point.
-   If it shows an error, then your `wpa_supplicant` was compiled without
-   WiFi Display support (`CONFIG_WIFI_DISPLAY`).
-
-
-If everything looks good, but you still can't find the TV, then please try the
-following:
- * Search for it using another device at the same time.
- * Try running
-   ```
-   gdbus call --system --dest fi.w1.wpa_supplicant1 --object-path /fi/w1/wpa_supplicant1 --method org.freedesktop.DBus.Properties.Set fi.w1.wpa_supplicant1 WFDIEs "<@ay [0x00, 0x00, 0x06, 0x00, 0x90, 0x1c, 0x44, 0x00, 0xc8]>"
-   ```
-   Doing this will set the WFD Information Elements earlier in the process. It
-   should not make a difference. But if it does, then some bigger changes will
-   be needed.
- * If you can, try to get a capture of another device discovering it.
-   ```
-   iw phy phyX interface add mon0 type monitor
-   ip link set mon0 up
-   ```
-   Then connect to it using `wireshark`. You may need to disable your normal
-   WiFi connection and change the channel using `iw dev`. Explaining the details
-   is out of scope for this document.
-
-### Establishing a P2P Group
-
-When you click on the TV, the first step is to establish a WiFi P2P connection.
-Check whether you see the message:
-
+Look for these log messages with `G_MESSAGES_DEBUG=all`:
 ```
 Got state change notification from streaming sink to state ND_SINK_STATE_WAIT_P2P
 [...]
 Got state change notification from streaming sink to state ND_SINK_STATE_WAIT_SOCKET
 ```
+Both messages indicate successful P2P group creation.
 
-If you see both of these messages, then we have successfully created a P2P Group.
+**Network Configuration:**
 
-### Network configuration and socket connection
+- Check that firewalls aren't blocking DHCP or RTSP connections
 
-What happens next is that both side will configure their network. Then the TV
-will establish a connection to `gnome-network-displays`.
+**Packet Capture:**
 
-Things could go wrong here:
- * Usually, NetworkManager will set up the network to be shared using `dnsmasq`
- * A local firewall might block DHCP requests/responses or prevent the later connection
+Capture P2P traffic for debugging:
+```bash
+# As root, wait for P2P interface and capture:
+interface=""; while [ -z "$interface" ]; do 
+  interface=$(ls /sys/class/net/ | grep -- p2p-)
+  sleep 0.1
+done
+echo "Capturing on $interface"
+tcpdump -i "$interface" -w /tmp/p2p-connection-dump.pcap
+```
 
-At this point the IP link is there. You can do the following:
+Then analyze with Wireshark.
 
- * Look into the NetworkManager log whether you see something obviously wrong
-   (unlikely, as otherwise it should disconnect immediately).
- * The low level link is established (i.e. a P2P network device has been created).
-   This means, to debug further, we can montior this network device and see what
-   is happening. We should see a DHCP handshake to configure the network, and
-   then an attempt to establish an RTSP connection.
+### RTSP Stream Issues
 
-   The easiest way to do this is to have `wireshark` running. Then, right after
-   clicking on the TV, the P2P device will show up in the list. Quickly start a
-   capture on it.
+If streaming starts but fails or stops unexpectedly:
 
-   Alternatively, use a script like the following (as root):
+1. Run with `G_MESSAGES_DEBUG=all` and look for errors
+2. Capture the RTSP traffic with tcpdump/Wireshark
+3. Enable GStreamer debugging: `GST_DEBUG=*:5`
+4. Try connecting multiple times – some issues are intermittent
 
-   ```
-   interface=""; while [ -z "$interface" ]; do interface=$( ls /sys/class/net/ | grep -- p2p- ); sleep 0.1; done; echo $interface; tcpdump -i "$interface" -w /tmp/p2p-connection-dump.pcap
-   ```
+## Contributing
 
-   And then open the created dump file `/tmp/p2p-connection-dump.pcap` in Wireshark.
+Contributions are welcome! Please submit merge requests to the [GNOME GitLab](https://gitlab.gnome.org/GNOME/gnome-network-displays).
 
-### RTSP stream issues
+## License
 
-Not all devices are compliant, and the standard is a bit odd. If you have
-problems where the stream seems to start, but then does not work or stop after
-a while.
-
-Try the following:
- * Run with `G_MESSAGES_DEBUG=all` and check if you see something that is wrong.
-   Note that certain warnings are expected.
- * Try grabbing a `tcpdump`/`wireshark` capture (see above) and check whether
-   you see something weird in the RTSP stream.
- * It could also be an issue with the GStreamer pipeline not starting properly.
-   This can possibly be debugged using e.g. `GST_DEBUG=*:5`, but is generally
-   harder to pin point. Try it a few times, and check if the problem persists.
+GNOME Network Displays is licensed under the GPL-3.0-or-later license.

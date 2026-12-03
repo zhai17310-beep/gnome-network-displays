@@ -19,6 +19,7 @@
 
         Available properties:
 
+        * uuid         (s): Unique identifier for the sink
         * display-name (s): The name of the sink to display to the user
         * priority     (u): The priority of the sink, for de-duplication purposes
                             (a higher priority sink will be the preferred one)
@@ -36,24 +37,81 @@
 
         * protocol     (u): value representing the protocol used by the sink.
 
-        Possible values for protocol:
+        Possible values for protocol (NdSinkProtocol):
 
-        0: Unknown,
-        1: WiFi Display P2P,
-        2: WiFi Display MICE,
-        3: Chromecast,
+        0: Meta (internal),
+        1: Dummy WiFi Display P2P (internal),
+        2: Dummy Chromecast (internal),
+        3: WiFi Display P2P,
+        4: WiFi Display MICE,
+        5: Chromecast,
+        6: AirPlay protocol,
+
+        (-1 additionally means "automatic" where a protocol preference is
+        expected, e.g. SetDisplayProtocol and preferred-protocol.)
+
+        * protocols-available (ai): protocols the display was discovered (or
+                                    proven) reachable by. Only present for
+                                    multi-protocol displays.
+        * protocols-unproven  (ai): protocols forced via ForceDisplayProtocol
+                                    that have not carried a successful stream
+                                    yet. Omitted when empty.
+        * preferred-protocol  (i):  the pinned protocol, or -1 for automatic.
+        * identity           (as): stable identity tokens (the sink's match
+                                    strings), so a client can tell this display
+                                    from a different device that reused its name
+                                    or IP before inheriting saved settings.
+
+        * stream-unit-name (s): The systemd unit name of the active stream.
+                                Only present for sinks that are currently streaming.
+                                Used with StopStream to stop the stream.
+
+        Derived from state, so that a client can label and drive a display
+        without reimplementing the state machine above:
+
+        * state-name       (s): Human-readable label for state, translated in
+                                the daemon's locale. For display only — never
+                                match on it; match on state.
+        * protocol-name    (s): Human-readable label for protocol, translated
+                                in the daemon's locale. For display only.
+        * streaming        (b): The sink is streaming.
+        * connecting       (b): The sink is on its way to streaming (any of the
+                                wait-* or ensure-firewall states).
+        * awaiting-pin     (b): The stream is blocked on a pairing code; answer
+                                it with ProvidePin. Only present while true.
+        * ip               (s): The display's address, when one is known.
+
+        Present only when the sink reports what a failed stream was missing:
+
+        * missing-video-codecs (as)
+        * missing-audio-codecs (as)
+        * missing-muxer-codecs (as)
+        * missing-firewall-zone (s)
     -->
-    <property name="Displays" type="aa{sv}" access="read" />
+    <property name="Displays" type="aa{sv}" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+
 
     <!--
         StartStream:
         @short_description: Connect and start streaming to a sink
 
         @sink_uuid: UUID of the sink to connect with
+        @width: Desired width (0 for auto)
+        @height: Desired height (0 for auto)
+        @frequency: Desired refresh rate (0 for auto)
         @stream_unit_name: Name of the resulting transient service
+
+        Fails if the display is unknown, unreachable or already streaming, or
+        no stream could be started.
     -->
     <method name="StartStream">
       <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="width" type="u" direction="in" />
+      <arg name="height" type="u" direction="in" />
+      <arg name="frequency" type="d" direction="in" />
       <arg name="stream_unit_name" type="s" direction="out" />
     </method>
 
@@ -61,11 +119,222 @@
         StopStream:
         @short_description: Disconnect and start streaming to a sink
 
-        @uuid: UUID of the sink to disconnect with
+        @stream_unit_name: The systemd unit name of the stream to stop
     -->
     <method name="StopStream">
       <arg name="stream_unit_name" type="s" direction="in" />
     </method>
+
+    <!--
+        SetStreamResolution:
+        @short_description: Change the resolution of an active stream
+
+        @stream_unit_name: The systemd unit name of the stream
+        @width: The desired width in pixels
+        @height: The desired height in pixels
+        @frequency: The desired refresh rate in Hz
+        @success: Boolean indicating if the operation was successful
+    -->
+    <method name="SetStreamResolution">
+      <arg name="stream_unit_name" type="s" direction="in" />
+      <arg name="width" type="u" direction="in" />
+      <arg name="height" type="u" direction="in" />
+      <arg name="frequency" type="d" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
+        SetDisplayProtocol:
+        @short_description: Pin the streaming protocol for a display reachable by
+                            several, overriding the automatic (priority) choice.
+
+        @sink_uuid: UUID of the display
+        @protocol: An NdSinkProtocol value to prefer, or -1 for automatic
+        @success: Boolean indicating if the preference was applied
+    -->
+    <method name="SetDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
+        ForceDisplayProtocol:
+        @short_description: Force a protocol discovery has not confirmed onto an
+                            online display with a known address.
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value to force (4: WiFi Display MICE,
+                   5: Chromecast, 6: AirPlay protocol)
+        @success: Boolean indicating if a manual sink was injected (or already
+                  existed)
+
+        Injects a manual, unproven sink for @protocol at the display's known IP
+        and pins the preference to it. The protocol is listed in
+        protocols-unproven — not protocols-available — until a stream over it
+        reaches the streaming state, so clients must not record it as an
+        ability before then. If connecting fails, the daemon removes the manual
+        sink, resets the preference to automatic and emits
+        DisplayProtocolFailed.
+    -->
+    <method name="ForceDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
+        RestoreDisplayProtocol:
+        @short_description: Re-add a protocol a display was proven to support
+                            that discovery has not confirmed this time.
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value (4: WiFi Display MICE,
+                   5: Chromecast, 6: AirPlay protocol)
+        @success: Boolean indicating if a manual sink was injected (or already
+                  existed)
+
+        Like ForceDisplayProtocol, but the protocol counts as proven (it is
+        listed in protocols-available) and the preference is left alone, so
+        SetDisplayProtocol(-1) does not drop it.
+    -->
+    <method name="RestoreDisplayProtocol">
+      <arg name="sink_uuid" type="s" direction="in" />
+      <arg name="protocol" type="i" direction="in" />
+      <arg name="success" type="b" direction="out" />
+    </method>
+
+    <!--
+        ProvidePin:
+        @short_description: Supply the pairing code for a streaming display
+
+        @stream_unit_name: The systemd unit name of the stream awaiting a code
+        @pin: The code the user read off the receiver's screen
+
+        Relayed down to the stream subprocess to resume first-time AirPlay protocol
+        pairing after a PinRequired signal.
+    -->
+    <method name="ProvidePin">
+      <arg name="stream_unit_name" type="s" direction="in" />
+      <arg name="pin" type="s" direction="in" />
+    </method>
+
+    <!--
+        PinRequired:
+        @short_description: A streaming display is asking for its pairing code
+
+        @stream_unit_name: The systemd unit name of the stream awaiting a code
+
+        Emitted when a stream needs the user to read a first-time pairing code
+        off the receiver and return it via ProvidePin. Only fires on first-time
+        pairing; a display with a stored identity pairs silently.
+    -->
+    <signal name="PinRequired">
+      <arg name="stream_unit_name" type="s" />
+    </signal>
+
+    <!--
+        DisplayProtocolFailed:
+        @short_description: A forced, unproven protocol failed to stream
+
+        @sink_uuid: UUID of the display
+        @protocol: The NdSinkProtocol value that failed
+        @protocol_name: Human-readable protocol name
+
+        Emitted when a stream over a forced (manual, unproven) protocol ends in
+        an error. The daemon has already removed the manual sink and reset the
+        display's preference to automatic; clients should tell the user the
+        display likely does not support the protocol.
+    -->
+    <signal name="DisplayProtocolFailed">
+      <arg name="sink_uuid" type="s" />
+      <arg name="protocol" type="i" />
+      <arg name="protocol_name" type="s" />
+    </signal>
+
+    <!--
+        CcEnabled:
+        @short_description: Whether Chromecast (mDNS) discovery is enabled
+    -->
+    <property name="CcEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        ApEnabled:
+        @short_description: Whether AirPlay protocol (mDNS) discovery is enabled
+    -->
+    <property name="ApEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        WfdP2pEnabled:
+        @short_description: Whether Miracast Wi-Fi P2P (Wi-Fi Display) discovery is enabled
+    -->
+    <property name="WfdP2pEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        WfdMiceEnabled:
+        @short_description: Whether Miracast mDNS (MICE) discovery is enabled
+    -->
+    <property name="WfdMiceEnabled" type="b" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        ProtocolOrder:
+        @short_description: The global protocol priority order (NdSinkProtocol values, most preferred first)
+
+        The order protocols are tried for a display. An empty array means the
+        built-in priority. Setting it re-ranks every display's meta sink at once
+        and persists to the shared config; a per-display preferred-protocol
+        override still wins over it.
+    -->
+    <property name="ProtocolOrder" type="ai" access="readwrite">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        HasProviders:
+        @short_description: Whether any network adapters are available for discovery
+
+        This property is true when at least one network adapter (Wi-Fi, Ethernet, etc.)
+        is available and can be used to discover displays. When false, the UI should
+        show a "No Network Adapter Found" message.
+    -->
+    <property name="HasProviders" type="b" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
+
+    <!--
+        RequestDiscovery:
+        @short_description: Ask for discovery, or stop asking for it
+        @requested: whether this client wants displays to be discovered
+
+        Each client's request is kept separately and dropped when the client
+        leaves the bus. Discovery (Wi-Fi P2P scanning for Miracast devices)
+        runs while any client requests it, unless a stream holds the radio.
+    -->
+    <method name="RequestDiscovery">
+      <arg name="requested" type="b" direction="in" />
+    </method>
+
+    <!--
+        Discovering:
+        @short_description: Whether displays are being looked for
+
+        True while some client requests discovery and displays are being
+        looked for: Wi-Fi P2P is scanning, or a protocol that always browses
+        (Chromecast, AirPlay, Miracast over the network) is enabled. It is
+        false while only Wi-Fi P2P is enabled and a stream holds the radio.
+        The UI should show its searching indication while this is true.
+    -->
+    <property name="Discovering" type="b" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="true" />
+    </property>
 
   </interface>
 

@@ -20,6 +20,7 @@
 #include "nd-client-event.h"
 #include "nd-enum-types.h"
 #include "nd-uri-helpers.h"
+#include "nd-wfd-mice-proto.h"
 #include "nd-wfd-mice-sink.h"
 #include "wfd/wfd-client.h"
 #include "wfd/wfd-server.h"
@@ -34,6 +35,7 @@ struct _NdWFDMiceSink
 
   GtkStringList     *missing_video_codec;
   GtkStringList     *missing_audio_codec;
+  GtkStringList     *missing_muxer_codec;
   char              *missing_firewall_zone;
 
   gchar             *uuid;
@@ -48,6 +50,11 @@ struct _NdWFDMiceSink
   WfdServer         *server;
   WfdClient         *wfd_client;
   guint              server_source_id;
+
+  /* Resolution requested before the server exists (0 = automatic) */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
 };
 
 enum {
@@ -64,6 +71,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -107,6 +115,25 @@ static gchar msg_source_ready[] = {
   /* Source ID GnomeMICEDisplay (ascii) */
   0x47, 0x6E, 0x6F, 0x6D, 0x65, 0x4D, 0x49, 0x43, 0x45, 0x44, 0x69, 0x73, 0x70, 0x6C, 0x61, 0x79
 };
+
+static gchar msg_stop_projection_header[] = {
+  0x00, 0x00, /* Length of the message. Will be populated at runtime */
+  0x01, /* MICE Protocol Version */
+  0x02, /* Command STOP_PROJECTION */
+
+  0x00, /* Friendly Name TLV */
+  0x00, 0x00, /* Hostname length (number of bytes, UTF-16 encoded) */
+};
+
+static gchar msg_stop_projection_footer[] = {
+  0x03, /* Source ID TLV */
+  0x00, 0x10, /* Length (16 bytes) */
+  /* Source ID GnomeMICEDisplay (ascii) */
+  0x47, 0x6E, 0x6F, 0x6D, 0x65, 0x4D, 0x49, 0x43, 0x45, 0x44, 0x69, 0x73, 0x70, 0x6C, 0x61, 0x79
+};
+
+static uint STOP_PROJECTION_HOSTNAME_BUFFER_OFFSET = 7;
+static uint STOP_PROJECTION_HOSTNAME_LEN_OFFSET = 5;
 
 static void
 nd_wfd_mice_sink_get_property (GObject    *object,
@@ -182,6 +209,10 @@ nd_wfd_mice_sink_get_property (GObject    *object,
       g_value_set_object (value, sink->missing_video_codec);
       break;
 
+    case PROP_MISSING_MUXER_CODEC:
+      g_value_set_object (value, sink->missing_muxer_codec);
+      break;
+
     case PROP_MISSING_AUDIO_CODEC:
       g_value_set_object (value, sink->missing_audio_codec);
       break;
@@ -251,7 +282,13 @@ nd_wfd_mice_sink_finalize (GObject *object)
 
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
+  g_clear_object (&sink->missing_muxer_codec);
   g_clear_pointer (&sink->missing_firewall_zone, g_free);
+
+  g_clear_pointer (&sink->uuid, g_free);
+  g_clear_pointer (&sink->name, g_free);
+  g_clear_pointer (&sink->ip, g_free);
+  g_clear_pointer (&sink->p2p_mac, g_free);
 
   G_OBJECT_CLASS (nd_wfd_mice_sink_parent_class)->finalize (object);
 }
@@ -304,6 +341,7 @@ nd_wfd_mice_sink_class_init (NdWFDMiceSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 }
 
@@ -321,6 +359,7 @@ static gchar *
 nd_wfd_mice_sink_sink_to_uri (NdSink *sink)
 {
   NdWFDMiceSink *self = ND_WFD_MICE_SINK (sink);
+
   g_autoptr(GHashTable) params = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, g_free);
 
   /* protocol */
@@ -335,6 +374,32 @@ nd_wfd_mice_sink_sink_to_uri (NdSink *sink)
   return nd_uri_helpers_generate_uri (params);
 }
 
+static gboolean
+nd_wfd_mice_sink_set_resolution (NdSink *sink,
+                                 guint   width,
+                                 guint   height,
+                                 gdouble framerate)
+{
+  NdWFDMiceSink *self = ND_WFD_MICE_SINK (sink);
+
+  g_debug ("NdWFDMiceSink: Applying output resolution %ux%u@%.2f",
+           width, height, framerate);
+
+  if (self->server == NULL)
+    {
+      /* Streaming has not started yet: remember the request and apply
+       * it when the server is created. */
+      g_debug ("NdWFDMiceSink: No WfdServer yet; storing requested resolution");
+      self->requested_width = width;
+      self->requested_height = height;
+      self->requested_refresh_rate = framerate;
+      return TRUE;
+    }
+
+  /* The server resolves the active media, updates the pipeline and
+   * triggers encoder renegotiation. */
+  return wfd_server_set_resolution (self->server, width, height, framerate);
+}
 
 /******************************************************************
 * NdSink interface implementation
@@ -346,6 +411,7 @@ nd_wfd_mice_sink_sink_iface_init (NdSinkIface *iface)
   iface->start_stream = nd_wfd_mice_sink_sink_start_stream;
   iface->stop_stream = nd_wfd_mice_sink_sink_stop_stream;
   iface->to_uri = nd_wfd_mice_sink_sink_to_uri;
+  iface->set_resolution = nd_wfd_mice_sink_set_resolution;
 }
 
 static void
@@ -479,10 +545,18 @@ client_connected_cb (NdWFDMiceSink *sink, WfdClient *client, WfdServer *server)
 static GstElement *
 server_create_source_cb (NdWFDMiceSink *sink, WfdServer *server)
 {
-  GstElement *res;
+  GstElement *res = NULL;
+
+  g_debug ("NdWFDMiceSink: server_create_source_cb called");
 
   g_signal_emit_by_name (sink, "create-source", &res);
-  g_debug ("NdWFDMiceSink: Create source signal emitted");
+
+  if (!res)
+    g_warning ("NdWFDMiceSink: create-source signal returned NULL!");
+  else
+    g_debug ("NdWFDMiceSink: create-source returned element %s",
+             GST_ELEMENT_NAME (res));
+
   return res;
 }
 
@@ -510,9 +584,11 @@ nd_wfd_mice_sink_sink_start_stream (NdSink *sink)
   uint hostname_bytelen = 0;
   NdWFDMiceSink *self = ND_WFD_MICE_SINK (sink);
   gboolean have_wfd_codecs, send_ok;
-  GStrv missing_video = NULL, missing_audio = NULL;
+  g_auto(GStrv) missing_video = NULL;
+  g_auto(GStrv) missing_audio = NULL;
+  g_auto(GStrv) missing_muxer = NULL;
 
-  g_debug ("NdWFDMiceSink: Start Stream");
+  g_debug ("NdWFDMiceSink: start_stream, creating WfdServer");
 
   g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);
 
@@ -524,27 +600,42 @@ nd_wfd_mice_sink_sink_start_stream (NdSink *sink)
 
   g_assert (self->server == NULL);
   self->server = wfd_server_new ();
+  if (self->requested_width > 0 && self->requested_height > 0)
+    wfd_server_set_resolution (self->server,
+                               self->requested_width,
+                               self->requested_height,
+                               self->requested_refresh_rate);
 
   have_wfd_codecs = wfd_server_lookup_encoders (self->server,
                                                 &missing_video,
-                                                &missing_audio);
+                                                &missing_audio,
+                                                &missing_muxer);
 
   g_clear_object (&self->missing_video_codec);
   g_clear_object (&self->missing_audio_codec);
+  g_clear_object (&self->missing_muxer_codec);
 
   self->missing_video_codec = gtk_string_list_new ((const char *const *) missing_video);
   self->missing_audio_codec = gtk_string_list_new ((const char *const *) missing_audio);
+  self->missing_muxer_codec = gtk_string_list_new ((const char *const *) missing_muxer);
 
   g_object_notify (G_OBJECT (self), "missing-video-codec");
   g_object_notify (G_OBJECT (self), "missing-audio-codec");
+  g_object_notify (G_OBJECT (self), "missing-muxer-codec");
 
   if (!have_wfd_codecs)
     {
-      g_warning ("NdWFDMiceSink: Essential codecs are missing!");
+      g_autofree gchar *video_list = missing_video ? g_strjoinv (", ", missing_video) : NULL;
+      g_autofree gchar *audio_list = missing_audio ? g_strjoinv (", ", missing_audio) : NULL;
+
+      g_warning ("NdWFDMiceSink: Essential codecs are missing! Video: [%s] Audio: [%s]",
+                 video_list ? video_list : "none",
+                 audio_list ? audio_list : "none");
       goto error;
     }
 
   self->server_source_id = gst_rtsp_server_attach (GST_RTSP_SERVER (self->server), NULL);
+  g_debug ("NdWFDMiceSink: WfdServer created and attached, source_id=%u", self->server_source_id);
   if (self->server_source_id == 0)
     {
       g_warning ("NdWFDMiceSink: Couldn't attach RTSP server!");
@@ -642,6 +733,51 @@ error:
   return g_object_ref (sink);
 }
 
+static gchar *
+build_stop_projection_message (uint *out_len)
+{
+  g_autoptr(GError) error = NULL;
+  const gchar *hostname = NULL;
+  g_autofree gunichar2 *hostname_utf16 = NULL;
+  gchar hostname_truncated[3 + 4 * MICE_HOSTNAME_MAX_UTF8_LEN + 1] = { 0xEF, 0xBB, 0xBF };
+  glong hostname_items_written = 0;
+  gchar *rendered_msg = NULL;
+  uint rendered_msg_len = sizeof (msg_stop_projection_header) + sizeof (msg_stop_projection_footer);
+  uint hostname_bytelen = 0;
+
+  hostname = g_get_host_name ();
+  if (hostname == NULL)
+    hostname = "GNOME";
+
+  g_utf8_strncpy (hostname_truncated + 3, hostname, MICE_HOSTNAME_MAX_UTF8_LEN);
+  hostname_utf16 = g_utf8_to_utf16 (hostname_truncated, -1, NULL, &hostname_items_written, &error);
+
+  if (error != NULL || hostname_utf16 == NULL)
+    {
+      g_warning ("NdWFDMiceSink: Unable to convert device name to UTF-16 for Stop Projection: %s",
+                 error ? error->message : "unknown error");
+      return NULL;
+    }
+
+  hostname_bytelen = hostname_items_written * 2;
+  rendered_msg_len += hostname_bytelen;
+
+  rendered_msg = g_malloc (rendered_msg_len);
+
+  memcpy (rendered_msg, msg_stop_projection_header, STOP_PROJECTION_HOSTNAME_BUFFER_OFFSET);
+  memcpy (rendered_msg + STOP_PROJECTION_HOSTNAME_BUFFER_OFFSET, hostname_utf16, hostname_bytelen);
+  memcpy (rendered_msg + STOP_PROJECTION_HOSTNAME_BUFFER_OFFSET + hostname_bytelen,
+          msg_stop_projection_footer, sizeof (msg_stop_projection_footer));
+
+  rendered_msg[STOP_PROJECTION_HOSTNAME_LEN_OFFSET] = hostname_bytelen >> 8;
+  rendered_msg[STOP_PROJECTION_HOSTNAME_LEN_OFFSET + 1] = hostname_bytelen & 0xff;
+  rendered_msg[0] = rendered_msg_len >> 8;
+  rendered_msg[1] = rendered_msg_len & 0xff;
+
+  *out_len = rendered_msg_len;
+  return rendered_msg;
+}
+
 static void
 nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self)
 {
@@ -653,9 +789,36 @@ nd_wfd_mice_sink_sink_stop_stream_int (NdWFDMiceSink *self)
 
   self->cancellable = g_cancellable_new ();
 
-  /* Close the client connection */
+  /* Send Stop Projection message and close the client connection */
   if (self->signalling_client_conn != NULL)
     {
+      GOutputStream *ostream;
+
+      ostream = g_io_stream_get_output_stream (G_IO_STREAM (self->signalling_client_conn));
+      if (ostream != NULL)
+        {
+          uint msg_len = 0;
+          g_autofree gchar *stop_msg = build_stop_projection_message (&msg_len);
+
+          if (stop_msg != NULL)
+            {
+              g_output_stream_write (ostream,
+                                     stop_msg,
+                                     msg_len,
+                                     NULL,
+                                     &error);
+              if (error != NULL)
+                {
+                  g_warning ("NdWFDMiceSink: Error sending Stop Projection message: %s", error->message);
+                  g_clear_error (&error);
+                }
+              else
+                g_debug ("NdWFDMiceSink: Sent Stop Projection message (%u bytes)", msg_len);
+            }
+          else
+            g_warning ("NdWFDMiceSink: Failed to build Stop Projection message");
+        }
+
       close_ok = g_io_stream_close (G_IO_STREAM (self->signalling_client_conn), NULL, &error);
       if (error != NULL)
         g_warning ("NdWFDMiceSink: Error closing signalling client connection: %s", error->message);

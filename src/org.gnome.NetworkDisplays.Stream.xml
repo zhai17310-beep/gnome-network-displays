@@ -1,0 +1,84 @@
+<!DOCTYPE node PUBLIC
+'-//freedesktop//DTD D-BUS Object Introspection 1.0//EN'
+'http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd'>
+<node>
+  <interface name="org.gnome.NetworkDisplays.Stream">
+    <!--
+        SetResolution:
+        @short_description: Sets the resolution and refresh rate of the stream
+        @width: The desired width in pixels
+        @height: The desired height in pixels
+        @frequency: The desired refresh rate in Hz
+        @success: Boolean indicating if the operation was successful
+
+        This method attempts to change the resolution and refresh rate of the active
+        stream. The actual resolution may differ from the requested one due to
+        limitations of the sink device or the streaming protocol.
+
+        If the stream is not active or the requested parameters are not supported,
+        the method will return FALSE in the success parameter.
+    -->
+    <method name="SetResolution">
+      <arg name="width" type="u" direction="in"/>
+      <arg name="height" type="u" direction="in"/>
+      <arg name="frequency" type="d" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+
+    <!--
+        GetResolution:
+        @short_description: Retrieves the current resolution and refresh rate
+        @width: The current width in pixels
+        @height: The current height in pixels
+        @frequency: The current refresh rate in Hz
+
+        This method returns the current resolution and refresh rate of the active
+        stream. If no stream is active, it will return the last set values or
+        default values if none were set.
+    -->
+    <method name="GetResolution">
+      <arg name="width" type="u" direction="out"/>
+      <arg name="height" type="u" direction="out"/>
+      <arg name="frequency" type="d" direction="out"/>
+    </method>
+
+    <!--
+        ProvidePin:
+        @short_description: Supply the pairing code shown on the receiver
+        @pin: The code the user read off the receiver's screen
+
+        For first-time AirPlay protocol pairing the receiver displays a code; the stream
+        subprocess raises PinRequired and waits for this method to resume
+        pairing. It is a no-op for sinks or states that do not need a code.
+    -->
+    <method name="ProvidePin">
+      <arg name="pin" type="s" direction="in"/>
+    </method>
+
+    <!--
+        PinRequired:
+        @short_description: The receiver is showing a pairing code
+
+        Emitted when the sink needs the user to read a code off the receiver
+        and return it via ProvidePin. Only raised on first-time pairing (a
+        stored identity pairs silently). Carries no data: it is a request to
+        prompt, and the reply flows back through ProvidePin.
+    -->
+    <signal name="PinRequired"/>
+
+    <property name="uuid" type="s" access="read"/>
+    <property name="display_name" type="s" access="read"/>
+    <property name="priority" type="u" access="read"/>
+    <property name="state" type="u" access="read"/>
+    <property name="protocol" type="u" access="read"/>
+
+    <!-- Latched TRUE while the sink is waiting for a first-time pairing code
+         (set when PinRequired is emitted, cleared when ProvidePin arrives).
+         Lets a daemon that attaches after the one-shot PinRequired signal was
+         emitted still learn a code is pending and re-prompt. -->
+    <property name="awaiting_pin" type="b" access="read"/>
+
+    <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal"
+                value="true"/>
+  </interface>
+</node>

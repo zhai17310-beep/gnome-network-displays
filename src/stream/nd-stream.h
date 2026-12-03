@@ -29,4 +29,9 @@ G_DECLARE_FINAL_TYPE (NdStream, nd_stream, ND, STREAM, GApplication)
 
 NdStream * nd_stream_new ();
 
+/* TRUE if the sink hit ERROR during the run; main() then exits non-zero so
+ * systemd marks the transient unit "failed" and the daemon can tell a failed
+ * stream from a clean stop even if the D-Bus state never made it out. */
+gboolean nd_stream_had_error (NdStream *self);
+
 G_END_DECLS

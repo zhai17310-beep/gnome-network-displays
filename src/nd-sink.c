@@ -29,6 +29,11 @@ static void
 nd_sink_default_init (NdSinkIface *iface)
 {
   iface->start_stream = NULL;
+  iface->stop_stream = NULL;
+  iface->to_uri = NULL;
+  iface->set_resolution = NULL;
+  iface->set_volume = NULL;
+  iface->get_volume_caps = NULL;
 
   g_signal_new ("create-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
                 0,
@@ -41,6 +46,18 @@ nd_sink_default_init (NdSinkIface *iface)
                 g_signal_accumulator_first_wins, NULL,
                 NULL,
                 GST_TYPE_ELEMENT, 0);
+
+  /* The receiver's volume changed at the receiver (e.g. its remote). @level is
+   * the slider fraction 0..1. */
+  g_signal_new ("volume-changed", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                0, NULL, NULL, NULL,
+                G_TYPE_NONE, 2, G_TYPE_DOUBLE, G_TYPE_BOOLEAN);
+
+  /* What the receiver turns out to support, once we know (NdSinkVolumeCaps).
+   * Dropping back to NONE hands the gain back to PipeWire. */
+  g_signal_new ("volume-caps-changed", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                0, NULL, NULL, NULL,
+                G_TYPE_NONE, 1, G_TYPE_UINT);
 
   g_object_interface_install_property (iface,
                                        g_param_spec_string ("uuid",
@@ -103,6 +120,13 @@ nd_sink_default_init (NdSinkIface *iface)
                                                             G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
   g_object_interface_install_property (iface,
+                                       g_param_spec_object ("missing-muxer-codec",
+                                                            "Missing Muxer",
+                                                            "The container muxer element (e.g. mpegtsmux/webmmux) is required but not installed.",
+                                                            G_TYPE_LIST_MODEL,
+                                                            G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+  g_object_interface_install_property (iface,
                                        g_param_spec_string ("missing-firewall-zone",
                                                             "Missing Firewall Zone",
                                                             "Operation requires a specific firewall zone.",
@@ -155,4 +179,56 @@ nd_sink_to_uri (NdSink *sink)
   NdSinkIface *iface = ND_SINK_GET_IFACE (sink);
 
   return iface->to_uri (sink);
+}
+
+gboolean
+nd_sink_set_resolution (NdSink *sink,
+                        guint   width,
+                        guint   height,
+                        gdouble framerate)
+{
+  NdSinkIface *iface;
+
+  g_return_val_if_fail (ND_IS_SINK (sink), FALSE);
+
+  iface = ND_SINK_GET_IFACE (sink);
+  if (iface->set_resolution == NULL)
+    {
+      g_debug ("NdSink: set_resolution not implemented for this sink type");
+      return FALSE;
+    }
+
+  return iface->set_resolution (sink, width, height, framerate);
+}
+
+/* FALSE means "this receiver has no volume control" — not an error. The caller
+ * leaves the gain to PipeWire, which then attenuates the audio we encode. */
+gboolean
+nd_sink_set_volume (NdSink  *sink,
+                    gdouble  level,
+                    gboolean muted)
+{
+  NdSinkIface *iface;
+
+  g_return_val_if_fail (ND_IS_SINK (sink), FALSE);
+
+  iface = ND_SINK_GET_IFACE (sink);
+  if (iface->set_volume == NULL)
+    return FALSE;
+
+  return iface->set_volume (sink, CLAMP (level, 0.0, 1.0), muted);
+}
+
+NdSinkVolumeCaps
+nd_sink_get_volume_caps (NdSink *sink)
+{
+  NdSinkIface *iface;
+
+  g_return_val_if_fail (ND_IS_SINK (sink), ND_SINK_VOLUME_NONE);
+
+  iface = ND_SINK_GET_IFACE (sink);
+  if (iface->get_volume_caps == NULL)
+    return ND_SINK_VOLUME_NONE;
+
+  return iface->get_volume_caps (sink);
 }

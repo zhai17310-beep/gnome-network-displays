@@ -10,12 +10,29 @@ variables:
   FLATPAK_MODULE: "gnome-network-displays"
   TARBALL_ARTIFACT_PATH: ".flatpak-builder/build/${FLATPAK_MODULE}/_flatpak_build/meson-dist/${CI_PROJECT_NAME}-${CI_COMMIT_TAG}.tar.xz"
 
+check-format:
+  # Pinned: the formatter's output depends on the uncrustify version.
+  image: quay.io/fedora/fedora:45
+  timeout: 10 minutes
+  before_script:
+    - dnf -y install git uncrustify
+  script:
+    - ./scripts/uncrustify.sh
+    - git diff --exit-code || (echo "Code is not formatted. Please run './scripts/uncrustify.sh' and commit the changes." && exit 1)
+
 build-native:
   variables:
     MESON_BUILD_DIR: "_build"
   before_script:
     - dnf -y install git meson ninja-build
     - dnf -y builddep gnome-network-displays
+    # Build deps not yet in the distro spec, so install them explicitly:
+    #  - pipewire-devel: native PipeWire virtual audio sink (replaces the old
+    #    PulseAudio null-sink path)
+    #  - the AirPlay/Cast crypto + property-list stack (nettle, hogweed, GMP,
+    #    libplist) and libsecret (keyring-backed AirPlay pairing identity),
+    #    requested by pkg-config name so dnf resolves the -devel package
+    - dnf -y install pipewire-devel gmp-devel "pkgconfig(nettle)" "pkgconfig(hogweed)" "pkgconfig(libplist-2.0)" "pkgconfig(libsecret-1)"
   script:
     - meson setup "${MESON_BUILD_DIR}"
     # Fails if POTFILES.in lists a file that no longer exists.

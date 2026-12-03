@@ -35,13 +35,10 @@ CcHttpServer * cc_http_server_new (gchar * remote_address);
 
 gboolean cc_http_server_lookup_encoders (CcHttpServer *self,
                                          GStrv        *missing_video,
-                                         GStrv        *missing_audio);
-
-void cc_http_server_set_pipeline_state (CcHttpServer *self,
-                                        GstState      state);
+                                         GStrv        *missing_audio,
+                                         GStrv        *missing_muxer);
 
 gboolean cc_http_server_start_server (CcHttpServer *self,
                                       GError      **error);
-void cc_http_server_finalize (GObject *object);
 
 G_END_DECLS

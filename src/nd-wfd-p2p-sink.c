@@ -42,11 +42,17 @@ struct _NdWFDP2PSink
 
   GtkStringList      *missing_video_codec;
   GtkStringList      *missing_audio_codec;
+  GtkStringList      *missing_muxer_codec;
   char               *missing_firewall_zone;
 
   WfdServer          *server;
   WfdClient          *wfd_client;
   guint               server_source_id;
+
+  /* Resolution requested before the server exists (0 = automatic) */
+  guint   requested_width;
+  guint   requested_height;
+  gdouble requested_refresh_rate;
 };
 
 enum {
@@ -62,6 +68,7 @@ enum {
   PROP_PROTOCOL,
   PROP_MISSING_VIDEO_CODEC,
   PROP_MISSING_AUDIO_CODEC,
+  PROP_MISSING_MUXER_CODEC,
   PROP_MISSING_FIREWALL_ZONE,
 
   PROP_LAST = PROP_UUID,
@@ -164,7 +171,7 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
       }
 
     case PROP_PRIORITY:
-      g_value_set_int (value, 100);
+      g_value_set_int (value, 300);
       break;
 
     case PROP_STATE:
@@ -177,6 +184,10 @@ nd_wfd_p2p_sink_get_property (GObject    *object,
 
     case PROP_MISSING_VIDEO_CODEC:
       g_value_set_object (value, sink->missing_video_codec);
+      break;
+
+    case PROP_MISSING_MUXER_CODEC:
+      g_value_set_object (value, sink->missing_muxer_codec);
       break;
 
     case PROP_MISSING_AUDIO_CODEC:
@@ -255,7 +266,10 @@ nd_wfd_p2p_sink_finalize (GObject *object)
 
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
+  g_clear_object (&sink->missing_muxer_codec);
   g_clear_pointer (&sink->missing_firewall_zone, g_free);
+
+  g_clear_pointer (&sink->uuid, g_free);
 
   G_OBJECT_CLASS (nd_wfd_p2p_sink_parent_class)->finalize (object);
 }
@@ -297,6 +311,7 @@ nd_wfd_p2p_sink_class_init (NdWFDP2PSinkClass *klass)
   g_object_class_override_property (object_class, PROP_PROTOCOL, "protocol");
   g_object_class_override_property (object_class, PROP_MISSING_VIDEO_CODEC, "missing-video-codec");
   g_object_class_override_property (object_class, PROP_MISSING_AUDIO_CODEC, "missing-audio-codec");
+  g_object_class_override_property (object_class, PROP_MISSING_MUXER_CODEC, "missing-muxer-codec");
   g_object_class_override_property (object_class, PROP_MISSING_FIREWALL_ZONE, "missing-firewall-zone");
 }
 
@@ -312,6 +327,7 @@ static gchar *
 nd_wfd_p2p_sink_sink_to_uri (NdSink *sink)
 {
   NdWFDP2PSink *self = ND_WFD_P2P_SINK (sink);
+
   g_autoptr(GHashTable) params = g_hash_table_new_full (g_str_hash, g_str_equal, NULL, g_free);
 
   /* protocol */
@@ -328,6 +344,33 @@ nd_wfd_p2p_sink_sink_to_uri (NdSink *sink)
   return nd_uri_helpers_generate_uri (params);
 }
 
+static gboolean
+nd_wfd_p2p_sink_set_resolution (NdSink *sink,
+                                guint   width,
+                                guint   height,
+                                gdouble framerate)
+{
+  NdWFDP2PSink *self = ND_WFD_P2P_SINK (sink);
+
+  g_debug ("NdWFDP2PSink: Applying output resolution %ux%u@%.2f",
+           width, height, framerate);
+
+  if (self->server == NULL)
+    {
+      /* Streaming has not started yet: remember the request and apply
+       * it when the server is created. */
+      g_debug ("NdWFDP2PSink: No WfdServer yet; storing requested resolution");
+      self->requested_width = width;
+      self->requested_height = height;
+      self->requested_refresh_rate = framerate;
+      return TRUE;
+    }
+
+  /* The server resolves the active media, updates the pipeline and
+   * triggers encoder renegotiation. */
+  return wfd_server_set_resolution (self->server, width, height, framerate);
+}
+
 /******************************************************************
 * NdSink interface implementation
 ******************************************************************/
@@ -338,6 +381,7 @@ nd_wfd_p2p_sink_sink_iface_init (NdSinkIface *iface)
   iface->start_stream = nd_wfd_p2p_sink_sink_start_stream;
   iface->stop_stream = nd_wfd_p2p_sink_sink_stop_stream;
   iface->to_uri = nd_wfd_p2p_sink_sink_to_uri;
+  iface->set_resolution = nd_wfd_p2p_sink_set_resolution;
 }
 
 static void
@@ -434,7 +478,9 @@ p2p_connected (GObject      *source_object,
   g_autoptr(GError) error = NULL;
   NdWFDP2PSink *sink = ND_WFD_P2P_SINK (user_data);
   NMActiveConnection *ac = NULL;
-  GStrv missing_video = NULL, missing_audio = NULL;
+  g_auto(GStrv) missing_video = NULL;
+  g_auto(GStrv) missing_audio = NULL;
+  g_auto(GStrv) missing_muxer = NULL;
   gboolean have_wfd_codecs;
 
   g_debug ("NdWfdP2PSink: Got P2P connection");
@@ -457,19 +503,28 @@ p2p_connected (GObject      *source_object,
 
   g_assert (sink->server == NULL);
   sink->server = wfd_server_new ();
+  if (sink->requested_width > 0 && sink->requested_height > 0)
+    wfd_server_set_resolution (sink->server,
+                               sink->requested_width,
+                               sink->requested_height,
+                               sink->requested_refresh_rate);
 
   have_wfd_codecs = wfd_server_lookup_encoders (sink->server,
                                                 &missing_video,
-                                                &missing_audio);
+                                                &missing_audio,
+                                                &missing_muxer);
 
   g_clear_object (&sink->missing_video_codec);
   g_clear_object (&sink->missing_audio_codec);
+  g_clear_object (&sink->missing_muxer_codec);
 
   sink->missing_video_codec = gtk_string_list_new ((const char *const *) missing_video);
   sink->missing_audio_codec = gtk_string_list_new ((const char *const *) missing_audio);
+  sink->missing_muxer_codec = gtk_string_list_new ((const char *const *) missing_muxer);
 
   g_object_notify (G_OBJECT (sink), "missing-video-codec");
   g_object_notify (G_OBJECT (sink), "missing-audio-codec");
+  g_object_notify (G_OBJECT (sink), "missing-muxer-codec");
 
   if (!have_wfd_codecs)
     {
@@ -547,7 +602,8 @@ firewall_ready (GObject      *source_object,
       self = ND_WFD_P2P_SINK (user_data);
       nd_wfd_p2p_sink_sink_stop_stream_int (self);
       self->state = ND_SINK_STATE_ERROR;
-      self->missing_firewall_zone = ND_WFD_ZONE;
+      g_free (self->missing_firewall_zone);
+      self->missing_firewall_zone = g_strdup (ND_WFD_ZONE);
       g_object_notify (G_OBJECT (self), "state");
       g_object_notify (G_OBJECT (self), "missing-firewall-zone");
       return;
@@ -565,8 +621,11 @@ firewall_ready (GObject      *source_object,
 
   options = g_variant_builder_end (builder);
 
-  /* Static WFD IEs describing a source with the RTSP server on port 7236. */
-  wfd_ies = g_bytes_new_static ("\x00\x00\x06\x00\x90\x1c\x44\x00\xc8", 9);
+  /* Static WFD IEs describing a source with the RTSP server on port 7236:
+   * device-info 0x0010 (WFD source, session available, P2P preferred; TDLS
+   * preferred confuses some sinks), max throughput 50 Mbit/s. Keep in sync
+   * with the discovery-time IEs in nd-wfd-p2p-provider.c. */
+  wfd_ies = g_bytes_new_static ("\x00\x00\x06\x00\x10\x1c\x44\x00\x32", 9);
 
   connection = nm_simple_connection_new ();
 

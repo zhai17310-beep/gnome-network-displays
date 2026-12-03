@@ -8,27 +8,15 @@ static const gchar * params_m3_mandatory[] = {
   "wfd_video_formats",
 };
 
-static const gchar * params_m3_optional[] = {
-  "wfd_3d_video_formats",
-  "wfd_display_edid",
-  "wfd_coupled_sink",
-  "wfd_I2C",
-  "wfd_standby_resume_capability",
-  "wfd_connector_type",
-  "wfd_uibc_capability",
-  "wfd2_audio_codecs",
-  "wfd2_video_codecs",
-  "wfd2_aux_stream_formats",
-  "wfd2_buffer_length",
-  "wfd2_audio_playback_status",
-  "wfd2_video_playback_status",
-  "wfd2_cta_datablock_collection",
-};
-
 static const gchar *params_m3_query_extra[] = {
   "wfd_display_edid",
   "wfd_idr_request_capability",
   "microsoft_cursor",
+  "microsoft_latency_management_capability",
+  "microsoft_rtcp_capability",
+  "microsoft_max_bitrate",
+  "microsoft_audio_mute",
+  "microsoft_video_formats",
 };
 
 /**
@@ -86,12 +74,27 @@ wfd_params_copy (WfdParams *self)
 
   copy->primary_rtp_port = self->primary_rtp_port;
   copy->secondary_rtp_port = self->secondary_rtp_port;
-  copy->rtcp_port_invalid = self->rtcp_port_invalid;
+  copy->secondary_rtp_port_invalid = self->secondary_rtp_port_invalid;
   if (self->edid)
     {
       copy->edid = g_byte_array_new ();
       g_byte_array_append (copy->edid, self->edid->data, self->edid->len);
     }
+
+  copy->idr_request_capability = self->idr_request_capability;
+  copy->ms_cursor_capability = self->ms_cursor_capability;
+  copy->ms_cursor_width = self->ms_cursor_width;
+  copy->ms_cursor_height = self->ms_cursor_height;
+  copy->ms_cursor_port = self->ms_cursor_port;
+
+  /* MS-WFDPE extensions */
+  copy->ms_latency_management_capability = self->ms_latency_management_capability;
+  copy->ms_latency_mode = self->ms_latency_mode;
+  copy->ms_rtcp_capability = self->ms_rtcp_capability;
+  copy->ms_max_bitrate = self->ms_max_bitrate;
+  copy->ms_audio_mute_capability = self->ms_audio_mute_capability;
+  copy->ms_audio_muted = self->ms_audio_muted;
+  copy->ms_video_formats = self->ms_video_formats;
 
   /* Remove the default codec and all of the ones from the original. */
   g_ptr_array_remove (copy->video_codecs, 0);
@@ -226,25 +229,22 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
 
           self->primary_rtp_port = g_ascii_strtoll (split_value[1], NULL, 10);
           self->secondary_rtp_port = g_ascii_strtoll (split_value[2], NULL, 10);
-          
+
           if (self->secondary_rtp_port == 0)
             {
-              g_warning ("WfdParams: Missing RTCP port (secondary_rtp_port=0, primary_rtp_port=%u). "
-                        "Auto-correcting to primary_rtp_port + 1.",
-                        self->primary_rtp_port);
-              self->rtcp_port_invalid = TRUE;
-              self->secondary_rtp_port = self->primary_rtp_port + 1;
+              g_debug ("WfdParams: secondary_rtp_port=0 (no secondary sink).");
+              self->secondary_rtp_port_invalid = FALSE;
             }
           else if (self->secondary_rtp_port == self->primary_rtp_port)
             {
-              g_warning ("WfdParams: Invalid RTCP port (secondary_rtp_port=%u equals primary_rtp_port=%u). "
-                        "Auto-correcting to primary_rtp_port + 1.",
-                        self->secondary_rtp_port, self->primary_rtp_port);
-              self->rtcp_port_invalid = TRUE;
+              g_warning ("WfdParams: Invalid secondary RTP port (secondary_rtp_port=%u equals primary_rtp_port=%u). "
+                         "Auto-correcting to primary_rtp_port + 1.",
+                         self->secondary_rtp_port, self->primary_rtp_port);
+              self->secondary_rtp_port_invalid = TRUE;
               self->secondary_rtp_port = self->primary_rtp_port + 1;
             }
-          
-          g_debug ("WfdParams: RTP ports - primary=%u, secondary (RTCP)=%u", 
+
+          g_debug ("WfdParams: RTP ports - primary=%u, secondary=%u",
                    self->primary_rtp_port, self->secondary_rtp_port);
         }
       else if (g_str_equal (option, "wfd_video_formats"))
@@ -260,35 +260,48 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
           g_ptr_array_unref (self->video_codecs);
           self->video_codecs = g_ptr_array_new_with_free_func ((GDestroyNotify) wfd_video_codec_unref);
 
-          if (g_str_equal (value, "none"))
-            continue;
-
-          split_value = g_strsplit (value, " ", 3);
-
-          if (g_strv_length (split_value) != 3)
+          if (!g_str_equal (value, "none"))
             {
-              g_warning ("WfdParams: wfd_video_formats is invalid: %s", value);
-              continue;
+              split_value = g_strsplit (value, " ", 3);
+
+              if (g_strv_length (split_value) != 3)
+                g_warning ("WfdParams: wfd_video_formats is invalid: %s", value);
+              else
+                {
+                  native = g_ascii_strtoll (split_value[0], NULL, 16);
+                  /* split_value[1] is the perfered display mode (WFD 1.0 specific), we just ignore it */
+
+                  codec_descriptors = g_strsplit (split_value[2], ",", 0);
+                  for (codec_descriptor = codec_descriptors; *codec_descriptor; codec_descriptor++)
+                    {
+                      g_autoptr(WfdVideoCodec) codec = NULL;
+
+                      g_strstrip (*codec_descriptor);
+                      codec = wfd_video_codec_new_from_desc (native, *codec_descriptor);
+                      if (codec)
+                        {
+                          /* Apply any previously parsed ms_video_formats */
+                          codec->ms_sup = self->ms_video_formats;
+                          g_debug ("Add codec to params:");
+                          wfd_video_codec_dump (codec);
+                          g_ptr_array_add (self->video_codecs, g_steal_pointer (&codec));
+                        }
+                      else
+                        g_warning ("WfdParams: Could not parse codec descriptor: %s", *codec_descriptor);
+                    }
+                }
             }
 
-          native = g_ascii_strtoll (split_value[0], NULL, 16);
-          /* split_value[1] is the perfered display mode (WFD 1.0 specific), we just ignore it */
-
-          codec_descriptors = g_strsplit (split_value[2], ",", 0);
-          for (codec_descriptor = codec_descriptors; *codec_descriptor; codec_descriptor++)
+          /* Every WFD sink must support the baseline CEA modes; keep the
+           * constructor's guarantee that video_codecs is never empty so
+           * codec selection cannot run on an empty list when the sink
+           * sent "none" or only unparseable descriptors. */
+          if (self->video_codecs->len == 0)
             {
-              g_autoptr(WfdVideoCodec) codec = NULL;
-
-              g_strstrip (*codec_descriptor);
-              codec = wfd_video_codec_new_from_desc (native, *codec_descriptor);
-              if (codec)
-                {
-                  g_debug ("Add codec to params:");
-                  wfd_video_codec_dump (codec);
-                  g_ptr_array_add (self->video_codecs, g_steal_pointer (&codec));
-                }
-              else
-                g_warning ("WfdParams: Could not parse codec descriptor: %s", *codec_descriptor);
+              g_warning ("WfdParams: sink provided no usable video format, "
+                         "falling back to the mandatory baseline codec");
+              g_ptr_array_add (self->video_codecs,
+                               wfd_video_codec_new_from_desc (7 << 3, "01 01 00000081 00000000 00000000 00 0000 0000 00 none none"));
             }
         }
       else if (g_str_equal (option, "wfd_audio_codecs"))
@@ -388,6 +401,94 @@ wfd_params_from_sink (WfdParams *self, const guint8 *body, gsize body_size)
             self->ms_cursor_capability = TRUE;
           else
             g_warning ("WfdParams: microsoft_cursor extension has odd values: \"%s\"", value);
+        }
+      /* MS-WFDPE: Latency management (section 2.4) */
+      else if (g_str_equal (option, "microsoft_latency_management_capability"))
+        {
+          if (g_str_equal (value, "supported"))
+            {
+              self->ms_latency_management_capability = TRUE;
+              self->ms_latency_mode = WFD_LATENCY_MODE_NORMAL;
+            }
+          else if (g_str_equal (value, "low"))
+            {
+              self->ms_latency_management_capability = TRUE;
+              self->ms_latency_mode = WFD_LATENCY_MODE_LOW;
+            }
+          else if (g_str_equal (value, "normal"))
+            {
+              self->ms_latency_management_capability = TRUE;
+              self->ms_latency_mode = WFD_LATENCY_MODE_NORMAL;
+            }
+          else if (g_str_equal (value, "high"))
+            {
+              self->ms_latency_management_capability = TRUE;
+              self->ms_latency_mode = WFD_LATENCY_MODE_HIGH;
+            }
+          else
+            {
+              self->ms_latency_management_capability = FALSE;
+              self->ms_latency_mode = WFD_LATENCY_MODE_UNKNOWN;
+            }
+          g_debug ("WfdParams: microsoft_latency_management_capability = %s (mode=%d)",
+                   self->ms_latency_management_capability ? "supported" : "not supported",
+                   self->ms_latency_mode);
+        }
+      /* MS-WFDPE: RTCP support (section 2.8) */
+      else if (g_str_equal (option, "microsoft_rtcp_capability"))
+        {
+          self->ms_rtcp_capability = g_str_equal (value, "supported");
+          g_debug ("WfdParams: microsoft_rtcp_capability = %s",
+                   self->ms_rtcp_capability ? "supported" : "not supported");
+        }
+      /* MS-WFDPE: Maximum supported bitrate (section 2.10) */
+      else if (g_str_equal (option, "microsoft_max_bitrate"))
+        {
+          guint64 v = 0;
+
+          /* Out of range or garbage: as if absent. */
+          if (!g_ascii_string_to_unsigned (value, 10, 0, G_MAXUINT32, &v, NULL))
+            v = 0;
+          self->ms_max_bitrate = (guint32) v;
+          g_debug ("WfdParams: microsoft_max_bitrate = %u bps", self->ms_max_bitrate);
+        }
+      /* MS-WFDPE: Source audio mute (section 2.12) */
+      else if (g_str_equal (option, "microsoft_audio_mute"))
+        {
+          if (g_str_equal (value, "supported"))
+            {
+              self->ms_audio_mute_capability = TRUE;
+              self->ms_audio_muted = FALSE;
+            }
+          else if (g_str_equal (value, "0"))
+            {
+              self->ms_audio_mute_capability = TRUE;
+              self->ms_audio_muted = FALSE;
+            }
+          else if (g_str_equal (value, "1"))
+            {
+              self->ms_audio_mute_capability = TRUE;
+              self->ms_audio_muted = TRUE;
+            }
+          else
+            self->ms_audio_mute_capability = FALSE;
+          g_debug ("WfdParams: microsoft_audio_mute = %s (muted=%d)",
+                   self->ms_audio_mute_capability ? "supported" : "not supported",
+                   self->ms_audio_muted);
+        }
+      /* MS-WFDPE: Extended video formats (section 2.7.1.2) */
+      else if (g_str_equal (option, "microsoft_video_formats"))
+        {
+          self->ms_video_formats = g_ascii_strtoull (value, NULL, 16);
+          g_debug ("WfdParams: microsoft_video_formats = 0x%" G_GINT64_MODIFIER "x",
+                   self->ms_video_formats);
+
+          /* Apply ms_video_formats to all existing video codecs */
+          for (guint i = 0; i < self->video_codecs->len; i++)
+            {
+              WfdVideoCodec *codec = g_ptr_array_index (self->video_codecs, i);
+              codec->ms_sup = self->ms_video_formats;
+            }
         }
       else
         g_debug ("WfdParams: Not handling option %s", option);
