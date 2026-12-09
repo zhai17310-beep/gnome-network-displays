@@ -497,9 +497,64 @@ wfd_media_factory_have_aac_encoder (void)
          wfd_gst_element_present (ELEMENT_AAC_FAAC);
 }
 
+/* mpegtsmux derives the PCR from the video DTS minus a fixed 125 ms and
+ * sends each buffer once the video DTS has caught up with it. The video
+ * encoder's latency varies by 200 ms and more, so packets often reach
+ * the sink less than 125 ms before they are due; video copes, but audio
+ * stutters. Presenting everything a bit later than it is decoded
+ * (PTS = DTS + delay, on both streams so lip sync is kept) gives the
+ * sink that much more buffer. It adds the same amount to the lag. */
+#define WFD_DEFAULT_PRESENTATION_DELAY_MS 200
+
+static GstPadProbeReturn
+presentation_delay_probe_cb (GstPad          *pad,
+                             GstPadProbeInfo *info,
+                             gpointer         user_data)
+{
+  GstClockTime delay = GPOINTER_TO_SIZE (user_data) * GST_MSECOND;
+  GstBuffer *buffer = gst_pad_probe_info_get_buffer (info);
+
+  if (!GST_BUFFER_PTS_IS_VALID (buffer))
+    return GST_PAD_PROBE_OK;
+
+  buffer = gst_buffer_make_writable (buffer);
+  if (!GST_BUFFER_DTS_IS_VALID (buffer))
+    GST_BUFFER_DTS (buffer) = GST_BUFFER_PTS (buffer);
+  GST_BUFFER_PTS (buffer) += delay;
+  GST_PAD_PROBE_INFO_DATA (info) = buffer;
+
+  return GST_PAD_PROBE_OK;
+}
+
+static guint
+wfd_media_factory_get_presentation_delay_ms (void)
+{
+  const gchar *env = g_getenv ("NETWORK_DISPLAYS_WFD_DELAY_MS");
+  guint64 delay;
+
+  if (env == NULL || !g_ascii_string_to_unsigned (env, 10, 0, 2000, &delay, NULL))
+    return WFD_DEFAULT_PRESENTATION_DELAY_MS;
+
+  return delay;
+}
+
+static void
+wfd_media_factory_add_presentation_delay (GstElement *element, guint delay_ms)
+{
+  g_autoptr(GstPad) pad = NULL;
+
+  if (delay_ms == 0)
+    return;
+
+  pad = gst_element_get_static_pad (element, "src");
+  gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER,
+                     presentation_delay_probe_cb, GSIZE_TO_POINTER (delay_ms), NULL);
+}
+
 GstElement *
 wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl *url)
 {
+  guint delay_ms = wfd_media_factory_get_presentation_delay_ms ();
   g_autoptr(GstBin) bin = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
   g_autoptr(GstStructure) prog_map = NULL;
@@ -565,6 +620,11 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   audio_pipeline = wfd_media_factory_create_audio_element (self);
   if (audio_pipeline != NULL)
     success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
+
+  g_debug ("WfdMediaFactory: Presentation delay %u ms", delay_ms);
+  wfd_media_factory_add_presentation_delay (queue_mpegmux_video, delay_ms);
+  if (audio_pipeline != NULL)
+    wfd_media_factory_add_presentation_delay (GST_ELEMENT (audio_pipeline), delay_ms);
 
   GST_DEBUG_BIN_TO_DOT_FILE (bin,
                              GST_DEBUG_GRAPH_SHOW_MEDIA_TYPE,
