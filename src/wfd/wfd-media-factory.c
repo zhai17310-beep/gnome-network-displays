@@ -1,6 +1,7 @@
 #include "gnome-network-displays-config.h"
 #include "wfd-media-factory.h"
 #include "wfd-media.h"
+#include "wfd-lpcm-pay.h"
 
 static const gchar * wfd_gst_elements[ELEMENT_NONE + 1] = {
   [ELEMENT_OPENH264] = "openh264enc",
@@ -40,6 +41,8 @@ enum {
 };
 
 static guint signals[NR_SIGNALS];
+
+static gboolean wfd_gst_element_present (WfdGstElement element);
 
 static void
 encoding_perf_handoff_cb (GstElement *elem, GstBuffer *buf, gpointer user_data)
@@ -345,18 +348,16 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   g_autoptr(GstElement) audio_source = NULL;
   gboolean success = TRUE;
 
-  if (wfd_media_factory_profiles[self->factory_profile].audio_encoder == ELEMENT_AUDIO_NONE)
-    return NULL;
-
+  /* Even without an AAC encoder we can still send LPCM, so the audio
+   * branch is always built. The encoder (or LPCM framing) is added in
+   * wfd_configure_media_element() once the sink picked a codec. */
   g_signal_emit (self, signals[SIGNAL_CREATE_AUDIO_SOURCE], 0, &audio_source);
 
   if (!audio_source)
     return NULL;
 
-  g_autoptr(GstCaps) caps = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
 
-  GstElement *audioencoder;
   GstElement *audioresample;
   GstElement *audioconvert;
   GstElement *queue_mpegmux_audio;
@@ -365,6 +366,8 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   /* The audio pipeline is disabled by default, we hook it up and
    * enable it during configuration. */
   gst_element_set_locked_state (GST_ELEMENT (audio_pipeline), TRUE);
+  g_object_set_data (G_OBJECT (audio_pipeline), "wfd-aac-encoder-impl",
+                     GINT_TO_POINTER (wfd_media_factory_profiles[self->factory_profile].audio_encoder));
 
   success &= gst_bin_add (audio_pipeline, audio_source);
 
@@ -374,42 +377,19 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   audioconvert = gst_element_factory_make ("audioconvert", "wfd-audio-convert");
   success &= gst_bin_add (audio_pipeline, audioconvert);
 
-  switch (wfd_media_factory_profiles[self->factory_profile].audio_encoder)
-    {
-    case ELEMENT_AAC_FDK:
-      audioencoder = gst_element_factory_make ("fdkaacenc", "wfd-audio-aac-enc");
-      break;
-
-    case ELEMENT_AAC_FAAC:
-      audioencoder = gst_element_factory_make ("faac", "wfd-audio-aac-enc");
-      break;
-
-    case ELEMENT_AAC_AVENC:
-      audioencoder = gst_element_factory_make ("avenc_aac", "wfd-audio-aac-enc");
-      break;
-
-    default:
-      g_assert_not_reached ();
-    }
-  success &= gst_bin_add (audio_pipeline, audioencoder);
-
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
+  /* mpegtsmux holds audio back until the video for the same time arrives,
+   * and the video encoder can be well over a second behind. If this queue
+   * fills up, the audio source can't record fast enough and drops samples,
+   * which is audible. 3 seconds of LPCM is only ~576 kB. */
   g_object_set (queue_mpegmux_audio,
                 "max-size-buffers", (guint) 100000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", 3 * GST_SECOND,
                 "leaky", 0,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
 
-  caps = gst_caps_new_simple ("audio/mpeg",
-                              "channels", G_TYPE_INT, 2,
-                              "rate", G_TYPE_INT, 48000,
-                              NULL);
-
   success &= gst_element_link_many (audio_source, audioresample, audioconvert, NULL);
-  success &= gst_element_link (audioconvert, audioencoder);
-  success &= gst_element_link_filtered (audioencoder, queue_mpegmux_audio, caps);
-  g_clear_pointer (&caps, gst_caps_unref);
 
   gst_element_add_pad (GST_ELEMENT (audio_pipeline),
                        gst_ghost_pad_new ("src",
@@ -427,11 +407,157 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   return (GstBin *) g_steal_pointer (&audio_pipeline);
 }
 
+/* Adds the codec specific part between wfd-audio-convert and the queue. */
+static gboolean
+wfd_media_factory_setup_audio_codec (GstBin        *audio_pipeline,
+                                     GstElement    *mpegmux,
+                                     WfdAudioCodec *codec)
+{
+  g_autoptr(GstElement) audioconvert = NULL;
+  g_autoptr(GstElement) queue = NULL;
+  g_autoptr(GstCaps) caps = NULL;
+  GstElement *encoder = NULL;
+  gboolean success = TRUE;
+
+  /* Only configure once */
+  if (g_object_get_data (G_OBJECT (audio_pipeline), "wfd-audio-codec-configured"))
+    return TRUE;
+
+  audioconvert = gst_bin_get_by_name (audio_pipeline, "wfd-audio-convert");
+  queue = gst_bin_get_by_name (audio_pipeline, "wfd-mpegmux-audio-queue");
+
+  switch (codec->type)
+    {
+    case WFD_AUDIO_AAC:
+      switch (GPOINTER_TO_INT (g_object_get_data (G_OBJECT (audio_pipeline), "wfd-aac-encoder-impl")))
+        {
+        case ELEMENT_AAC_FDK:
+          encoder = gst_element_factory_make ("fdkaacenc", "wfd-audio-aac-enc");
+          break;
+
+        case ELEMENT_AAC_FAAC:
+          encoder = gst_element_factory_make ("faac", "wfd-audio-aac-enc");
+          break;
+
+        case ELEMENT_AAC_AVENC:
+          encoder = gst_element_factory_make ("avenc_aac", "wfd-audio-aac-enc");
+          break;
+
+        default:
+          g_warning ("WfdMediaFactory: AAC was selected, but there is no AAC encoder");
+          return FALSE;
+        }
+      caps = gst_caps_new_simple ("audio/mpeg",
+                                  "channels", G_TYPE_INT, 2,
+                                  "rate", G_TYPE_INT, 48000,
+                                  NULL);
+      break;
+
+    case WFD_AUDIO_LPCM:
+      g_message ("WfdMediaFactory: Sending LPCM audio (48 kHz, 16 bit, stereo)");
+      encoder = wfd_lpcm_pay_new ("wfd-audio-lpcm-pay");
+      caps = gst_caps_new_simple ("audio/x-raw",
+                                  "format", G_TYPE_STRING, "S16BE",
+                                  "channels", G_TYPE_INT, 2,
+                                  "rate", G_TYPE_INT, 48000,
+                                  "layout", G_TYPE_STRING, "interleaved",
+                                  NULL);
+      wfd_lpcm_pay_install_pmt_fixup (mpegmux);
+      break;
+
+    default:
+      g_warning ("WfdMediaFactory: Unsupported audio codec selected");
+      return FALSE;
+    }
+
+  success &= gst_bin_add (audio_pipeline, encoder);
+
+  if (codec->type == WFD_AUDIO_LPCM)
+    {
+      success &= gst_element_link_filtered (audioconvert, encoder, caps);
+      success &= gst_element_link (encoder, queue);
+    }
+  else
+    {
+      success &= gst_element_link (audioconvert, encoder);
+      success &= gst_element_link_filtered (encoder, queue, caps);
+    }
+
+  if (success)
+    g_object_set_data (G_OBJECT (audio_pipeline), "wfd-audio-codec-configured", GINT_TO_POINTER (1));
+
+  return success;
+}
+
+gboolean
+wfd_media_factory_have_aac_encoder (void)
+{
+  return wfd_gst_element_present (ELEMENT_AAC_FDK) ||
+         wfd_gst_element_present (ELEMENT_AAC_AVENC) ||
+         wfd_gst_element_present (ELEMENT_AAC_FAAC);
+}
+
+/* mpegtsmux derives the PCR from the video DTS minus a fixed 125 ms and
+ * sends each buffer once the video DTS has caught up with it. The video
+ * encoder's latency varies by 200 ms and more, so packets often reach
+ * the sink less than 125 ms before they are due; video copes, but audio
+ * stutters. Presenting everything a bit later than it is decoded
+ * (PTS = DTS + delay, on both streams so lip sync is kept) gives the
+ * sink that much more buffer. It adds the same amount to the lag. */
+#define WFD_DEFAULT_PRESENTATION_DELAY_MS 200
+
+static GstPadProbeReturn
+presentation_delay_probe_cb (GstPad          *pad,
+                             GstPadProbeInfo *info,
+                             gpointer         user_data)
+{
+  GstClockTime delay = GPOINTER_TO_SIZE (user_data) * GST_MSECOND;
+  GstBuffer *buffer = gst_pad_probe_info_get_buffer (info);
+
+  if (!GST_BUFFER_PTS_IS_VALID (buffer))
+    return GST_PAD_PROBE_OK;
+
+  buffer = gst_buffer_make_writable (buffer);
+  if (!GST_BUFFER_DTS_IS_VALID (buffer))
+    GST_BUFFER_DTS (buffer) = GST_BUFFER_PTS (buffer);
+  GST_BUFFER_PTS (buffer) += delay;
+  GST_PAD_PROBE_INFO_DATA (info) = buffer;
+
+  return GST_PAD_PROBE_OK;
+}
+
+static guint
+wfd_media_factory_get_presentation_delay_ms (void)
+{
+  const gchar *env = g_getenv ("NETWORK_DISPLAYS_WFD_DELAY_MS");
+  guint64 delay;
+
+  if (env == NULL || !g_ascii_string_to_unsigned (env, 10, 0, 2000, &delay, NULL))
+    return WFD_DEFAULT_PRESENTATION_DELAY_MS;
+
+  return delay;
+}
+
+static void
+wfd_media_factory_add_presentation_delay (GstElement *element, guint delay_ms)
+{
+  g_autoptr(GstPad) pad = NULL;
+
+  if (delay_ms == 0)
+    return;
+
+  pad = gst_element_get_static_pad (element, "src");
+  gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER,
+                     presentation_delay_probe_cb, GSIZE_TO_POINTER (delay_ms), NULL);
+}
+
 GstElement *
 wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl *url)
 {
+  guint delay_ms = wfd_media_factory_get_presentation_delay_ms ();
   g_autoptr(GstBin) bin = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
+  g_autoptr(GstStructure) prog_map = NULL;
   WfdMediaFactory *self = WFD_MEDIA_FACTORY (factory);
 
   GstElement *queue_mpegmux_video;
@@ -452,8 +578,15 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
    */
   mpegmux = gst_element_factory_make ("mpegtsmux", "wfd-mpegtsmux");
   success &= gst_bin_add (bin, mpegmux);
+  /* mpegtsmux carries the PCR on whichever stream gets caps first. When
+   * that is audio, some sinks (e.g. Roku TVs) play the sound but never
+   * show the video, so always put the PCR on the video stream. */
+  prog_map = gst_structure_new ("prog-map",
+                                "PCR_1", G_TYPE_STRING, "sink_4113",
+                                NULL);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
+                "prog-map", prog_map,
                 NULL);
 
 
@@ -487,6 +620,11 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   audio_pipeline = wfd_media_factory_create_audio_element (self);
   if (audio_pipeline != NULL)
     success &= gst_bin_add (bin, GST_ELEMENT (g_object_ref (audio_pipeline)));
+
+  g_debug ("WfdMediaFactory: Presentation delay %u ms", delay_ms);
+  wfd_media_factory_add_presentation_delay (queue_mpegmux_video, delay_ms);
+  if (audio_pipeline != NULL)
+    wfd_media_factory_add_presentation_delay (GST_ELEMENT (audio_pipeline), delay_ms);
 
   GST_DEBUG_BIN_TO_DOT_FILE (bin,
                              GST_DEBUG_GRAPH_SHOW_MEDIA_TYPE,
@@ -686,12 +824,11 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
     {
       gst_element_unlink (audio_pipeline, mpegmux);
 
-      if (params->selected_audio_codec)
+      if (params->selected_audio_codec &&
+          wfd_media_factory_setup_audio_codec (GST_BIN (audio_pipeline), mpegmux,
+                                               params->selected_audio_codec))
         {
-          /* We currently only handle AAC with 2 channels and 48kHz */
-          g_assert (params->selected_audio_codec->type == WFD_AUDIO_AAC);
-          g_assert (params->selected_audio_codec->modes == 0x1);
-
+          /* AAC is 2 channels at 48kHz (mode 0x1), LPCM 2 channels at 48kHz (mode 0x2) */
           gst_element_set_locked_state (GST_ELEMENT (audio_pipeline), FALSE);
 
           /* Hook up the audio channel */

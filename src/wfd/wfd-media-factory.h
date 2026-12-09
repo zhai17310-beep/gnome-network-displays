@@ -91,6 +91,7 @@ GstElement * wfd_media_factory_create_element (GstRTSPMediaFactory *factory,
 GstElement * wfd_media_factory_create_video_element (WfdMediaFactory *self,
                                                      GstBin          *bin);
 GstBin * wfd_media_factory_create_audio_element (WfdMediaFactory *self);
+gboolean wfd_media_factory_have_aac_encoder (void);
 WfdMediaQuirks wfd_configure_media_element (GstBin    *bin,
                                             WfdParams *params);
 void wfd_media_factory_finalize (GObject *object);

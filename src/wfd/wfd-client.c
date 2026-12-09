@@ -112,6 +112,65 @@ compare_resolutions (gconstpointer a, gconstpointer b)
   return a_weight - b_weight;
 }
 
+/* Picks the audio codec to send. Both choices are hardcoded to 48kHz
+ * stereo in the media factory: AAC (mode 0x1) or LPCM (mode 0x2).
+ *
+ * AAC is preferred when an encoder is installed. Some receivers only
+ * play LPCM over Wi-Fi Display, so NETWORK_DISPLAYS_WFD_AUDIO=lpcm
+ * prefers LPCM when the sink offers it ("aac" forces AAC, "none"
+ * disables audio). Without an AAC encoder LPCM is used automatically.
+ */
+static void
+wfd_client_select_audio_codec (WfdClient *self)
+{
+  const gchar *preference = g_getenv ("NETWORK_DISPLAYS_WFD_AUDIO");
+  gboolean sink_has_aac = FALSE;
+  gboolean sink_has_lpcm = FALSE;
+  gboolean can_aac;
+  gint i;
+
+  g_clear_pointer (&self->params->selected_audio_codec, wfd_audio_codec_unref);
+
+  for (i = 0; i < self->params->audio_codecs->len; i++)
+    {
+      WfdAudioCodec *codec = g_ptr_array_index (self->params->audio_codecs, i);
+
+      if (codec->type == WFD_AUDIO_AAC && codec->modes & 0x1)
+        sink_has_aac = TRUE;
+      else if (codec->type == WFD_AUDIO_LPCM && codec->modes & 0x2)
+        sink_has_lpcm = TRUE;
+    }
+
+  can_aac = sink_has_aac && wfd_media_factory_have_aac_encoder ();
+
+  if (g_strcmp0 (preference, "none") == 0)
+    return;
+
+  self->params->selected_audio_codec = wfd_audio_codec_new ();
+
+  if (sink_has_lpcm && (g_strcmp0 (preference, "lpcm") == 0 || !can_aac) &&
+      g_strcmp0 (preference, "aac") != 0)
+    {
+      self->params->selected_audio_codec->type = WFD_AUDIO_LPCM;
+      self->params->selected_audio_codec->modes = G_GUINT64_CONSTANT (0x00000002);
+    }
+  else if (can_aac)
+    {
+      self->params->selected_audio_codec->type = WFD_AUDIO_AAC;
+      self->params->selected_audio_codec->modes = G_GUINT64_CONSTANT (0x00000001);
+    }
+  else
+    {
+      g_clear_pointer (&self->params->selected_audio_codec, wfd_audio_codec_unref);
+      g_message ("WfdClient: No usable audio codec (sink AAC: %d, LPCM: %d, AAC encoder: %d)",
+                 sink_has_aac, sink_has_lpcm, wfd_media_factory_have_aac_encoder ());
+      return;
+    }
+
+  g_message ("WfdClient: Selected audio codec %s",
+             self->params->selected_audio_codec->type == WFD_AUDIO_LPCM ? "LPCM" : "AAC");
+}
+
 void
 wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags profile)
 {
@@ -169,19 +228,7 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
 #endif
   g_debug ("selected resolution %i, %i @%i", self->params->selected_resolution->width, self->params->selected_resolution->height, self->params->selected_resolution->refresh_rate);
 
-  /* We currently only support AAC with two channels  */
-  for (i = 0; i < self->params->audio_codecs->len; i++)
-    {
-      WfdAudioCodec *codec = g_ptr_array_index (self->params->audio_codecs, i);
-
-      /* Accept AAC with 48KHz and 2 channels; this is currently hardcoded in the media factory */
-      if (codec->type == WFD_AUDIO_AAC && codec->modes & 0x1)
-        {
-          self->params->selected_audio_codec = wfd_audio_codec_new ();
-          self->params->selected_audio_codec->type = WFD_AUDIO_AAC;
-          self->params->selected_audio_codec->modes = G_GUINT64_CONSTANT (0x00000001);
-        }
-    }
+  wfd_client_select_audio_codec (self);
 }
 
 gboolean
