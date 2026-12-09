@@ -432,6 +432,7 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
 {
   g_autoptr(GstBin) bin = NULL;
   g_autoptr(GstBin) audio_pipeline = NULL;
+  g_autoptr(GstStructure) prog_map = NULL;
   WfdMediaFactory *self = WFD_MEDIA_FACTORY (factory);
 
   GstElement *queue_mpegmux_video;
@@ -452,8 +453,15 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
    */
   mpegmux = gst_element_factory_make ("mpegtsmux", "wfd-mpegtsmux");
   success &= gst_bin_add (bin, mpegmux);
+  /* mpegtsmux carries the PCR on whichever stream gets caps first. When
+   * that is audio, some sinks (e.g. Roku TVs) play the sound but never
+   * show the video, so always put the PCR on the video stream. */
+  prog_map = gst_structure_new ("prog-map",
+                                "PCR_1", G_TYPE_STRING, "sink_4113",
+                                NULL);
   g_object_set (mpegmux,
                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
+                "prog-map", prog_map,
                 NULL);
 
 
