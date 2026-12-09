@@ -378,9 +378,13 @@ wfd_media_factory_create_audio_element (WfdMediaFactory *self)
   success &= gst_bin_add (audio_pipeline, audioconvert);
 
   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
+  /* mpegtsmux holds audio back until the video for the same time arrives,
+   * and the video encoder can be well over a second behind. If this queue
+   * fills up, the audio source can't record fast enough and drops samples,
+   * which is audible. 3 seconds of LPCM is only ~576 kB. */
   g_object_set (queue_mpegmux_audio,
                 "max-size-buffers", (guint) 100000,
-                "max-size-time", 500 * GST_MSECOND,
+                "max-size-time", 3 * GST_SECOND,
                 "leaky", 0,
                 NULL);
   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
