@@ -38,3 +38,12 @@ qos_segment_test = executable(
   build_by_default: false,
 )
 test('wfd-qos-segment', qos_segment_test)
+
+media_factory_test = executable(
+  'test-wfd-media-factory',
+  '../../tests/test-wfd-media-factory.c',
+  dependencies: wfd_server_deps,
+  link_with: wfd_server,
+  build_by_default: false,
+)
+test('wfd-media-factory', media_factory_test)

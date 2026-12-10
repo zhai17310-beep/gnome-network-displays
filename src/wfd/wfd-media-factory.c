@@ -139,9 +139,14 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
   gboolean success = TRUE;
 
-  /* Test input, will be replaced by real source */
+  /* The request may go unanswered,
+   * as when streaming stops while a client is setting up the media. */
   g_signal_emit (self, signals[SIGNAL_CREATE_SOURCE], 0, &source);
-  g_assert (source);
+  if (source == NULL)
+    {
+      g_warning ("WfdMediaFactory: No video source, not creating the media");
+      return NULL;
+    }
   success &= gst_bin_add (bin, source);
 
   scale = gst_element_factory_make ("videoscale", "wfd-scale");
@@ -443,6 +448,8 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   bin = GST_BIN (gst_bin_new ("nd-wfd-pipeline"));
 
   queue_mpegmux_video = wfd_media_factory_create_video_element (self, bin);
+  if (queue_mpegmux_video == NULL)
+    return NULL;
 
   /* TODO: With gstreamer 1.17 we should be able to set things up so
    *       that audio frames are still send even if there are no new
@@ -718,6 +725,8 @@ wfd_media_factory_construct (GstRTSPMediaFactory *factory, const GstRTSPUrl *url
   GstRTSPStream *stream;
 
   res = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->construct (factory, url);
+  if (res == NULL)
+    return NULL;
 
   stream = gst_rtsp_media_get_stream (res, 0);
   gst_rtsp_stream_set_control (stream, "streamid=0");
