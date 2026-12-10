@@ -21,26 +21,37 @@
 #include "gnome-network-displays-config.h"
 #include "nd-sink.h"
 #include "nd-enum-types.h"
+#include "nd-signal-relay.h"
 
 typedef NdSinkIface NdSinkInterface;
 G_DEFINE_INTERFACE (NdSink, nd_sink, G_TYPE_OBJECT);
+
+enum {
+  SIGNAL_CREATE_SOURCE,
+  SIGNAL_CREATE_AUDIO_SOURCE,
+  NR_SOURCE_SIGNALS
+};
+
+static guint source_signals[NR_SOURCE_SIGNALS];
 
 static void
 nd_sink_default_init (NdSinkIface *iface)
 {
   iface->start_stream = NULL;
 
-  g_signal_new ("create-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
-                0,
-                g_signal_accumulator_first_wins, NULL,
-                NULL,
-                GST_TYPE_ELEMENT, 0);
+  source_signals[SIGNAL_CREATE_SOURCE] =
+    g_signal_new ("create-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                  0,
+                  g_signal_accumulator_first_wins, NULL,
+                  NULL,
+                  GST_TYPE_ELEMENT, 0);
 
-  g_signal_new ("create-audio-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
-                0,
-                g_signal_accumulator_first_wins, NULL,
-                NULL,
-                GST_TYPE_ELEMENT, 0);
+  source_signals[SIGNAL_CREATE_AUDIO_SOURCE] =
+    g_signal_new ("create-audio-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                  0,
+                  g_signal_accumulator_first_wins, NULL,
+                  NULL,
+                  GST_TYPE_ELEMENT, 0);
 
   g_object_interface_install_property (iface,
                                        g_param_spec_string ("uuid",
@@ -155,4 +166,24 @@ nd_sink_to_uri (NdSink *sink)
   NdSinkIface *iface = ND_SINK_GET_IFACE (sink);
 
   return iface->to_uri (sink);
+}
+
+/**
+ * nd_sink_relay_source_signals
+ * @sink: the #NdSink
+ * @emitter: the object that asks for the sources, such as the sink's server
+ *
+ * Re-emit every source signal of @emitter on @sink,
+ * on whichever thread @emitter emits it;
+ * @emitter must declare each of them with the same signature.
+ * Disconnect with g_signal_handlers_disconnect_by_data (emitter, sink).
+ */
+void
+nd_sink_relay_source_signals (NdSink  *sink,
+                              GObject *emitter)
+{
+  guint i;
+
+  for (i = 0; i < NR_SOURCE_SIGNALS; i++)
+    nd_signal_relay_connect (emitter, g_signal_name (source_signals[i]), G_OBJECT (sink));
 }

@@ -476,27 +476,6 @@ client_connected_cb (NdWFDMiceSink *sink, WfdClient *client, WfdServer *server)
   watch_client (sink, client);
 }
 
-static GstElement *
-server_create_source_cb (NdWFDMiceSink *sink, WfdServer *server)
-{
-  GstElement *res;
-
-  g_signal_emit_by_name (sink, "create-source", &res);
-  g_debug ("NdWFDMiceSink: Create source signal emitted");
-  return res;
-}
-
-static GstElement *
-server_create_audio_source_cb (NdWFDMiceSink *sink, WfdServer *server)
-{
-  GstElement *res;
-
-  g_signal_emit_by_name (sink, "create-audio-source", &res);
-  g_debug ("NdWFDMiceSink: Create audio source signal emitted");
-
-  return res;
-}
-
 static NdSink *
 nd_wfd_mice_sink_sink_start_stream (NdSink *sink)
 {
@@ -557,17 +536,8 @@ nd_wfd_mice_sink_sink_start_stream (NdSink *sink)
                            self,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (self->server,
-                           "create-source",
-                           (GCallback) server_create_source_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->server,
-                           "create-audio-source",
-                           (GCallback) server_create_audio_source_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
+  /* The server asks for sources on its RTSP client threads. */
+  nd_sink_relay_source_signals (ND_SINK (self), G_OBJECT (self->server));
 
   self->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (self), "state");

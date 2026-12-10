@@ -76,6 +76,8 @@ GType nd_sink_get_type (void) G_GNUC_CONST;
 NdSink *nd_sink_start_stream (NdSink *sink);
 void    nd_sink_stop_stream (NdSink *sink);
 gchar  *nd_sink_to_uri (NdSink *sink);
+void    nd_sink_relay_source_signals (NdSink  *sink,
+                                      GObject *emitter);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (NdSink, g_object_unref)
 
