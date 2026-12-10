@@ -92,6 +92,12 @@ test_emitter_class_init (TestEmitterClass *klass)
                 g_signal_accumulator_first_wins, NULL,
                 NULL,
                 GST_TYPE_ELEMENT, 0);
+
+  g_signal_new ("configure-source", TEST_TYPE_EMITTER, G_SIGNAL_RUN_LAST,
+                0,
+                NULL, NULL,
+                NULL,
+                G_TYPE_NONE, 1, GST_TYPE_CAPS);
 }
 
 static void
@@ -106,23 +112,35 @@ answer_with_element (NdSink *sink, gpointer user_data)
 }
 
 static void
+record_caps (NdSink *sink, GstCaps *caps, GstCaps **recorded)
+{
+  gst_caps_replace (recorded, caps);
+}
+
+static void
 relay_source_signals_relays_every_source_signal (void)
 {
   g_autoptr(TestDummySink) sink = g_object_new (TEST_TYPE_DUMMY_SINK, NULL);
   g_autoptr(TestEmitter) emitter = g_object_new (TEST_TYPE_EMITTER, NULL);
   g_autoptr(GstElement) video = NULL;
   g_autoptr(GstElement) audio = NULL;
+  g_autoptr(GstCaps) caps = gst_caps_new_empty_simple ("video/x-raw");
+  g_autoptr(GstCaps) recorded = NULL;
 
   g_signal_connect (sink, "create-source", G_CALLBACK (answer_with_element), NULL);
   g_signal_connect (sink, "create-audio-source", G_CALLBACK (answer_with_element), NULL);
+  g_signal_connect (sink, "configure-source", G_CALLBACK (record_caps), &recorded);
 
   nd_sink_relay_source_signals (ND_SINK (sink), G_OBJECT (emitter));
 
   g_signal_emit_by_name (emitter, "create-source", &video);
   g_signal_emit_by_name (emitter, "create-audio-source", &audio);
+  g_signal_emit_by_name (emitter, "configure-source", caps);
 
   g_assert_true (GST_IS_ELEMENT (video));
   g_assert_true (GST_IS_ELEMENT (audio));
+  g_assert_nonnull (recorded);
+  g_assert_true (gst_caps_is_equal (recorded, caps));
 }
 
 static void
@@ -136,7 +154,7 @@ relay_source_signals_disconnects_by_sink (void)
   nd_sink_relay_source_signals (ND_SINK (sink), G_OBJECT (emitter));
 
   /* As a sink does when it stops streaming. */
-  g_assert_cmpuint (g_signal_handlers_disconnect_by_data (emitter, sink), ==, 2);
+  g_assert_cmpuint (g_signal_handlers_disconnect_by_data (emitter, sink), ==, 3);
 
   g_signal_emit_by_name (emitter, "create-source", &video);
   g_assert_null (video);

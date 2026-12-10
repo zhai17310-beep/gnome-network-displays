@@ -535,7 +535,6 @@ WfdMediaQuirks
 wfd_configure_media_element (GstBin *bin, WfdParams *params)
 {
   g_autoptr(GstCaps) caps = NULL;
-  g_autoptr(GstElement) srcfilter = NULL;
   g_autoptr(GstElement) sinkfilter = NULL;
   g_autoptr(GstElement) codecfilter = NULL;
   g_autoptr(GstElement) encoder = NULL;
@@ -574,21 +573,6 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
    * Note that VAAPI H264 appears to run into an assertion error in version 1.14.4 */
   if (params->idr_request_capability && !(quirks & WFD_QUIRK_NO_IDR))
     gop_size = 10 * resolution->refresh_rate;
-
-  srcfilter = gst_bin_get_by_name (bin, "srcfilter");
-  if (srcfilter != NULL)
-    {
-      caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
-                                  "width", G_TYPE_INT, resolution->width,
-                                  "height", G_TYPE_INT, resolution->height,
-                                  NULL);
-
-      g_object_set (srcfilter,
-                    "caps", caps,
-                    NULL);
-      g_clear_pointer (&caps, gst_caps_unref);
-    }
 
   caps = new_sinkfilter_caps (resolution);
 

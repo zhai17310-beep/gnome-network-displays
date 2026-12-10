@@ -16,6 +16,7 @@ G_DEFINE_TYPE (WfdServer, wfd_server, GST_TYPE_RTSP_SERVER)
 enum {
   SIGNAL_CREATE_SOURCE,
   SIGNAL_CREATE_AUDIO_SOURCE,
+  SIGNAL_CONFIGURE_SOURCE,
   NR_SIGNALS
 };
 
@@ -46,6 +47,12 @@ wfd_server_finalize (GObject *object)
   G_OBJECT_CLASS (wfd_server_parent_class)->finalize (object);
 }
 
+static void
+client_configure_source_cb (WfdServer *self, GstCaps *caps, WfdClient *client)
+{
+  g_signal_emit (self, signals[SIGNAL_CONFIGURE_SOURCE], 0, caps);
+}
+
 static GstRTSPClient *
 wfd_server_create_client (GstRTSPServer *server)
 {
@@ -68,6 +75,12 @@ wfd_server_create_client (GstRTSPServer *server)
   gst_rtsp_client_set_auth (rtsp_client, auth);
   thread_pool = gst_rtsp_server_get_thread_pool (server);
   gst_rtsp_client_set_thread_pool (rtsp_client, thread_pool);
+
+  g_signal_connect_object (client,
+                           "configure-source",
+                           (GCallback) client_configure_source_cb,
+                           server,
+                           G_CONNECT_SWAPPED);
 
   return GST_RTSP_CLIENT (g_steal_pointer (&client));
 }
@@ -140,6 +153,14 @@ wfd_server_class_init (WfdServerClass *klass)
                   g_signal_accumulator_first_wins, NULL,
                   NULL,
                   GST_TYPE_ELEMENT, 0);
+
+  /* Forwards WfdClient::configure-source, on the client's thread. */
+  signals[SIGNAL_CONFIGURE_SOURCE] =
+    g_signal_new ("configure-source", WFD_TYPE_SERVER, G_SIGNAL_RUN_LAST,
+                  0,
+                  NULL, NULL,
+                  NULL,
+                  G_TYPE_NONE, 1, GST_TYPE_CAPS);
 }
 
 gboolean

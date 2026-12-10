@@ -29,6 +29,7 @@ G_DEFINE_INTERFACE (NdSink, nd_sink, G_TYPE_OBJECT);
 enum {
   SIGNAL_CREATE_SOURCE,
   SIGNAL_CREATE_AUDIO_SOURCE,
+  SIGNAL_CONFIGURE_SOURCE,
   NR_SOURCE_SIGNALS
 };
 
@@ -52,6 +53,15 @@ nd_sink_default_init (NdSinkIface *iface)
                   g_signal_accumulator_first_wins, NULL,
                   NULL,
                   GST_TYPE_ELEMENT, 0);
+
+  /* Carries the size and framerate selected for the sink;
+   * emitted before the session it configures asks for a source. */
+  source_signals[SIGNAL_CONFIGURE_SOURCE] =
+    g_signal_new ("configure-source", ND_TYPE_SINK, G_SIGNAL_RUN_LAST,
+                  0,
+                  NULL, NULL,
+                  NULL,
+                  G_TYPE_NONE, 1, GST_TYPE_CAPS);
 
   g_object_interface_install_property (iface,
                                        g_param_spec_string ("uuid",
