@@ -117,9 +117,20 @@ free_qos_data (QOSData *qos_data)
   g_free (qos_data);
 }
 
+static GstCaps *
+new_sinkfilter_caps (const WfdResolution *resolution)
+{
+  return gst_caps_new_simple ("video/x-raw",
+                              "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
+                              "width", G_TYPE_INT, resolution->width,
+                              "height", G_TYPE_INT, resolution->height,
+                              NULL);
+}
+
 GstElement *
 wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 {
+  g_autoptr(WfdResolution) default_resolution = wfd_resolution_new_default ();
   g_autoptr(GstCaps) caps = NULL;
   g_autoptr(GstPad) encoding_perf_sink = NULL;
   g_autoptr(GstElement) source = NULL;
@@ -155,11 +166,9 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
   success &= gst_bin_add (bin, scale);
 
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30, 1,
-                              "width", G_TYPE_INT, 1920,
-                              "height", G_TYPE_INT, 1080,
-                              NULL);
+  /* wfd_configure_media_element() replaces it
+   * with the resolution selected for the sink. */
+  caps = new_sinkfilter_caps (default_resolution);
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -581,11 +590,7 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
       g_clear_pointer (&caps, gst_caps_unref);
     }
 
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
-                              "width", G_TYPE_INT, resolution->width,
-                              "height", G_TYPE_INT, resolution->height,
-                              NULL);
+  caps = new_sinkfilter_caps (resolution);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
   g_object_set (sinkfilter,
