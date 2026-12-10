@@ -3,6 +3,10 @@
 
 G_DEFINE_TYPE (CcMediaFactory, cc_media_factory, G_TYPE_OBJECT)
 
+#define INITIAL_VIDEO_WIDTH 1920
+#define INITIAL_VIDEO_HEIGHT 1080
+#define INITIAL_VIDEO_FRAMERATE 30
+
 static const gchar * cc_gst_elements[ELEMENT_NONE + 1] = {
   [ELEMENT_VP8] = "vp8enc",
   [ELEMENT_X264] = "x264enc",
@@ -79,9 +83,9 @@ cc_media_factory_create_video_element (CcMediaFactory *self)
    * available from the source in gst bus events
    */
   caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30, 1,
-                              "width", G_TYPE_INT, 1920,
-                              "height", G_TYPE_INT, 1080,
+                              "framerate", GST_TYPE_FRACTION, INITIAL_VIDEO_FRAMERATE, 1,
+                              "width", G_TYPE_INT, INITIAL_VIDEO_WIDTH,
+                              "height", G_TYPE_INT, INITIAL_VIDEO_HEIGHT,
                               NULL);
   sinkfilter = gst_element_factory_make ("capsfilter", "cc-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);

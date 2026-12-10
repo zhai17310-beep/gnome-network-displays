@@ -22,29 +22,30 @@
 #include <glib/gi18n.h>
 #include <glib-unix.h>
 #include <libportal-gtk4/portal-gtk4.h>
-#include <gst/base/base.h>
 #include <gst/gst.h>
 
 #include "gnome-network-displays-config.h"
 #include "nd-stream.h"
 #include "nd-pulseaudio.h"
+#include "nd-screen-capture.h"
 #include "nd-sink.h"
+#include "nd-sink-sources.h"
 
 struct _NdStream
 {
-  GApplication           parent_instance;
+  GApplication   parent_instance;
 
-  GSource               *sigterm_source;
-  GSource               *sigint_source;
+  GSource       *sigterm_source;
+  GSource       *sigint_source;
 
-  XdpPortal             *portal;
-  XdpSession            *session;
-  NdPulseaudio          *pulse;
-  NdScreenCastSourceType screencast_type;
+  XdpPortal     *portal;
+  XdpSession    *session;
+  NdPulseaudio  *pulse;
+  NdSinkSources *sources;
 
-  GCancellable          *cancellable;
+  GCancellable  *cancellable;
 
-  NdSink                *sink;
+  NdSink        *sink;
 };
 
 enum {
@@ -100,68 +101,6 @@ nd_stream_set_property (GObject      *object,
     }
 }
 
-static GstElement *
-nd_stream_get_source (NdStream *self)
-{
-  g_autoptr(GVariant) stream_properties = NULL;
-  g_autoptr(GError) error = NULL;
-  GstElement *src = NULL;
-  GVariant *streams = NULL;
-  GVariantIter iter;
-  gchar *uuid = NULL;
-  guint32 node_id;
-  guint32 screencast_type;
-
-  g_debug ("NdStream: Getting a source");
-
-  if (!self->session)
-    g_error ("NdStream: XDP session not found!");
-
-  streams = xdp_session_get_streams (self->session);
-  if (streams == NULL)
-    g_error ("NdStream: XDP session streams not found!");
-
-  g_variant_iter_init (&iter, streams);
-  g_variant_iter_loop (&iter, "(u@a{sv})", &node_id, &stream_properties);
-  g_variant_lookup (stream_properties, "source_type", "u", &screencast_type);
-
-  g_debug ("NdStream: Got a stream with node ID: %d", node_id);
-  g_debug ("NdStream: Got a stream of type: %d", screencast_type);
-
-  switch (screencast_type)
-    {
-    case ND_SCREEN_CAST_SOURCE_TYPE_MONITOR:
-    case ND_SCREEN_CAST_SOURCE_TYPE_WINDOW:
-    case ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL:
-      self->screencast_type = screencast_type;
-      break;
-
-    default:
-      g_assert_not_reached ();
-    }
-
-  g_assert (ND_IS_SINK (self->sink));
-
-  g_object_get (self->sink, "uuid", &uuid, NULL);
-
-  g_autofree gchar *element_name = g_strdup_printf ("portal-pipewire-source-%.8s", uuid);
-  src = gst_element_factory_make ("pipewiresrc", element_name);
-  if (src == NULL)
-    g_error ("GStreamer element \"pipewiresrc\" could not be created!");
-
-  g_autofree gchar *path_str = g_strdup_printf ("%u", node_id);
-  g_object_set (src,
-                "fd", xdp_session_open_pipewire_remote (self->session),
-                "path", path_str,
-                "do-timestamp", TRUE,
-                NULL);
-  g_free (uuid);
-
-  gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
-
-  return g_steal_pointer (&src);
-}
-
 void
 session_closed_cb (NdStream * self, NdSink * sink)
 {
@@ -173,92 +112,15 @@ session_closed_cb (NdStream * self, NdSink * sink)
   g_clear_object (&self->session);
 }
 
-static GstElement *
-sink_create_source_cb (NdStream * self, NdSink * sink)
-{
-  g_autoptr(GstCaps) caps = NULL;
-  GstBin *bin;
-  GstElement *src, *filter, *dst, *res;
-
-  g_debug ("NdStream: Sink create source cb");
-
-  bin = GST_BIN (gst_bin_new ("screencast source bin"));
-  src = nd_stream_get_source (self);
-
-  if (!src)
-    g_error ("NdStream: Error creating video source element, likely a missing dependency!");
-
-  gst_bin_add (bin, src);
-
-  dst = gst_element_factory_make ("intervideosink", "inter video sink");
-  if (!dst)
-    g_error ("NdStream: Error creating intervideosink, missing dependency!");
-  g_object_set (dst,
-                "channel", "nd-inter-video",
-                "max-lateness", (gint64) - 1,
-                "sync", FALSE,
-                NULL);
-  gst_bin_add (bin, dst);
-
-  if (self->screencast_type == ND_SCREEN_CAST_SOURCE_TYPE_VIRTUAL)
-    {
-      /* Initial caps for virtual display */
-      caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, 30, 1,
-                                  "width", G_TYPE_INT, 1920,
-                                  "height", G_TYPE_INT, 1080,
-                                  NULL);
-      filter = gst_element_factory_make ("capsfilter", "srcfilter");
-      gst_bin_add (bin, filter);
-      g_object_set (filter,
-                    "caps", caps,
-                    NULL);
-      g_clear_pointer (&caps, gst_caps_unref);
-
-      gst_element_link_many (src, filter, dst, NULL);
-    }
-  else
-    gst_element_link_many (src, dst, NULL);
-
-  res = gst_element_factory_make ("intervideosrc", "screencastsrc");
-  g_object_set (res,
-                "do-timestamp", FALSE,
-                "timeout", (guint64) G_MAXUINT64,
-                "channel", "nd-inter-video",
-                NULL);
-
-  gst_bin_add (bin, res);
-
-  gst_element_add_pad (GST_ELEMENT (bin),
-                       gst_ghost_pad_new ("src",
-                                          gst_element_get_static_pad (res,
-                                                                      "src")));
-
-  g_object_ref_sink (bin);
-  return GST_ELEMENT (bin);
-}
-
-static GstElement *
-sink_create_audio_source_cb (NdStream * self, NdSink * sink)
-{
-  GstElement *res;
-
-  g_debug ("NdStream: Sink create audio source cb");
-
-  if (!self->pulse)
-    return NULL;
-
-  res = nd_pulseaudio_get_source (self->pulse);
-
-  return g_object_ref_sink (res);
-}
-
 static void
 nd_stream_cleanup (GApplication *app)
 {
   NdStream *self = ND_STREAM (app);
 
   g_debug ("NdStream: Cleanup");
+
+  /* Stops the capture before the session it captures closes. */
+  g_clear_object (&self->sources);
 
   g_clear_object (&self->portal);
   if (self->session)
@@ -385,6 +247,59 @@ sink_notify_state_cb (NdStream *self, GParamSpec *pspec, NdSink *sink)
 }
 
 static void
+capture_created_cb (GObject      *source_object,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+  g_autoptr(NdScreenCapture) capture = NULL;
+  g_autoptr(GError) error = NULL;
+  NdStream *self;
+
+  capture = nd_screen_capture_new_for_session_finish (result, &error);
+
+  /* Cancelled by the cleanup at shutdown: nothing is left to stream to. */
+  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    return;
+
+  self = ND_STREAM (user_data);
+
+  if (capture && XDP_SESSION (source_object) != self->session)
+    {
+      g_clear_object (&capture);
+      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CLOSED,
+                           "The screencast session was closed");
+    }
+
+  if (!capture)
+    {
+      g_warning ("NdStream: Could not capture the screen: %s\nNdStream: Quitting...", error->message);
+      g_application_quit (G_APPLICATION (self));
+      return;
+    }
+
+  /* change pointer from meta_sink to current_sink */
+  self->sink = nd_sink_start_stream (self->sink);
+
+  if (!self->sink)
+    {
+      g_warning ("NdStream: Could not start streaming! Quitting...");
+      g_application_quit (G_APPLICATION (self));
+      return;
+    }
+
+  nd_sink_sources_feed (self->sources, self->sink, capture);
+
+  g_signal_connect_object (self->sink,
+                           "notify::state",
+                           (GCallback) sink_notify_state_cb,
+                           self,
+                           G_CONNECT_SWAPPED);
+
+  /* We might have moved into the error state in the meantime. */
+  sink_notify_state_cb (self, NULL, self->sink);
+}
+
+static void
 nd_screencast_started_cb (GObject      *source_object,
                           GAsyncResult *result,
                           gpointer      user_data)
@@ -420,36 +335,10 @@ nd_screencast_started_cb (GObject      *source_object,
                            self,
                            G_CONNECT_SWAPPED);
 
-  /* change pointer from meta_sink to current_sink */
-  self->sink = nd_sink_start_stream (self->sink);
-
-  if (!self->sink)
-    {
-      g_warning ("NdStream: Could not start streaming! Quitting...");
-      g_application_quit (G_APPLICATION (self));
-      return;
-    }
-
-  g_signal_connect_object (self->sink,
-                           "create-source",
-                           (GCallback) sink_create_source_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->sink,
-                           "create-audio-source",
-                           (GCallback) sink_create_audio_source_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (self->sink,
-                           "notify::state",
-                           (GCallback) sink_notify_state_cb,
-                           self,
-                           G_CONNECT_SWAPPED);
-
-  /* We might have moved into the error state in the meantime. */
-  sink_notify_state_cb (self, NULL, self->sink);
+  nd_screen_capture_new_for_session_async (self->session,
+                                           self->cancellable,
+                                           capture_created_cb,
+                                           self);
 }
 
 static void
@@ -473,6 +362,7 @@ nd_pulseaudio_init_async_cb (GObject      *source_object,
 
   self = ND_STREAM (user_data);
   self->pulse = ND_PULSEAUDIO (source_object);
+  nd_sink_sources_set_pulse (self->sources, self->pulse);
 }
 
 static void
@@ -484,6 +374,7 @@ nd_screencast_init_cb (GObject      *source_object,
   XdpPortal *portal = XDP_PORTAL (source_object);
   NdStream *self = ND_STREAM (user_data);
   NdSink *sink = ND_SINK (self->sink);
+  NdPulseaudio *pulse;
   gchar *name = NULL;
   gchar *uuid = NULL;
 
@@ -505,8 +396,9 @@ nd_screencast_init_cb (GObject      *source_object,
   g_object_get (sink, "display-name", &name, NULL);
   g_object_get (sink, "uuid", &uuid, NULL);
 
-  self->pulse = nd_pulseaudio_new (name, uuid);
-  g_async_initable_init_async (G_ASYNC_INITABLE (self->pulse),
+  /* Becomes self->pulse once it is initialized. */
+  pulse = nd_pulseaudio_new (name, uuid);
+  g_async_initable_init_async (G_ASYNC_INITABLE (pulse),
                                G_PRIORITY_LOW,
                                self->cancellable,
                                nd_pulseaudio_init_async_cb,
@@ -519,6 +411,7 @@ nd_stream_init (NdStream *self)
 {
   g_autoptr(GError) error = NULL;
   self->cancellable = g_cancellable_new ();
+  self->sources = nd_sink_sources_new ();
 
   g_debug ("GNOME Network Displays Stream v%s started", PACKAGE_VERSION);
 

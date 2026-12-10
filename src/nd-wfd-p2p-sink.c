@@ -406,26 +406,6 @@ client_connected_cb (NdWFDP2PSink *sink, WfdClient *client, WfdServer *server)
   watch_client (sink, client);
 }
 
-static GstElement *
-server_create_source_cb (NdWFDP2PSink *sink, WfdServer *server)
-{
-  GstElement *res;
-
-  g_signal_emit_by_name (sink, "create-source", &res);
-
-  return res;
-}
-
-static GstElement *
-server_create_audio_source_cb (NdWFDP2PSink *sink, WfdServer *server)
-{
-  GstElement *res;
-
-  g_signal_emit_by_name (sink, "create-audio-source", &res);
-
-  return res;
-}
-
 static void
 p2p_connected (GObject      *source_object,
                GAsyncResult *res,
@@ -501,17 +481,8 @@ p2p_connected (GObject      *source_object,
                            sink,
                            G_CONNECT_SWAPPED);
 
-  g_signal_connect_object (sink->server,
-                           "create-source",
-                           (GCallback) server_create_source_cb,
-                           sink,
-                           G_CONNECT_SWAPPED);
-
-  g_signal_connect_object (sink->server,
-                           "create-audio-source",
-                           (GCallback) server_create_audio_source_cb,
-                           sink,
-                           G_CONNECT_SWAPPED);
+  /* The server asks for sources on its RTSP client threads. */
+  nd_sink_relay_source_signals (ND_SINK (sink), G_OBJECT (sink->server));
 
   sink->state = ND_SINK_STATE_WAIT_SOCKET;
   g_object_notify (G_OBJECT (sink), "state");

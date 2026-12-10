@@ -20,6 +20,27 @@ wfd_resolution_new (void)
 }
 
 /**
+ * wfd_resolution_new_default:
+ *
+ * Creates the resolution that is streamed
+ * until one of the sink's own is selected.
+ *
+ * Returns: (transfer full): A newly created #WfdResolution
+ */
+WfdResolution *
+wfd_resolution_new_default (void)
+{
+  WfdResolution *self = wfd_resolution_new ();
+
+  self->width = 1920;
+  self->height = 1080;
+  self->refresh_rate = 30;
+  self->interlaced = FALSE;
+
+  return self;
+}
+
+/**
  * wfd_resolution_copy:
  * @self: a #WfdResolution
  *

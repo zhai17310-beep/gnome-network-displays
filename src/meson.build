@@ -6,6 +6,7 @@ gnome_nd_common_sources = [
   'nd-firewalld.c',
   'nd-sink.c',
   'nd-client-event.c',
+  'nd-signal-relay.c',
   'nd-provider.c',
   'nd-meta-sink.c',
   'nd-meta-provider.c',
@@ -18,6 +19,8 @@ gnome_nd_common_sources = [
   'nd-dummy-wfd-sink.c',
   'nd-dummy-cc-sink.c',
   'nd-pulseaudio.c',
+  'nd-screen-capture.c',
+  'nd-sink-sources.c',
   'nd-uri-helpers.c',
 ]
 
@@ -80,8 +83,16 @@ client_event_test = executable('test-client-event',
 )
 test('client-event', client_event_test)
 
+signal_relay_test = executable('test-signal-relay',
+  '../tests/test-signal-relay.c', 'nd-signal-relay.c',
+  include_directories: include_directories('.'),
+  dependencies: dependency('gobject-2.0'),
+  build_by_default: false,
+)
+test('signal-relay', signal_relay_test)
+
 mice_client_event_test = executable('test-mice-client-event',
-  '../tests/test-mice-client-event.c', 'nd-sink.c', 'nd-client-event.c',
+  '../tests/test-mice-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-signal-relay.c',
   enum_sources,
   include_directories: include_directories('.'),
   dependencies: gnome_nd_common_deps,
@@ -91,7 +102,7 @@ mice_client_event_test = executable('test-mice-client-event',
 test('mice-client-event', mice_client_event_test)
 
 p2p_client_event_test = executable('test-p2p-client-event',
-  '../tests/test-p2p-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-firewalld.c',
+  '../tests/test-p2p-client-event.c', 'nd-sink.c', 'nd-client-event.c', 'nd-signal-relay.c', 'nd-firewalld.c',
   enum_sources,
   include_directories: include_directories('.'),
   dependencies: gnome_nd_common_deps,
@@ -99,6 +110,36 @@ p2p_client_event_test = executable('test-p2p-client-event',
   build_by_default: false,
 )
 test('p2p-client-event', p2p_client_event_test)
+
+screen_capture_test = executable('test-screen-capture',
+  '../tests/test-screen-capture.c', 'nd-screen-capture.c',
+  include_directories: include_directories('.'),
+  # dlsym() reaches the GStreamer functions that the test's link seams replace.
+  dependencies: gnome_nd_common_deps + [
+    dependency('gstreamer-base-1.0'),
+    meson.get_compiler('c').find_library('dl', required: false),
+  ],
+  build_by_default: false,
+)
+test('screen-capture', screen_capture_test)
+
+sink_test = executable('test-sink',
+  '../tests/test-sink.c', 'nd-sink.c', 'nd-signal-relay.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  build_by_default: false,
+)
+test('sink', sink_test)
+
+sink_sources_test = executable('test-sink-sources',
+  '../tests/test-sink-sources.c', 'nd-sink-sources.c', 'nd-screen-capture.c', 'nd-pulseaudio.c', 'nd-sink.c', 'nd-signal-relay.c',
+  enum_sources,
+  include_directories: include_directories('.'),
+  dependencies: gnome_nd_common_deps,
+  build_by_default: false,
+)
+test('sink-sources', sink_sources_test)
 
 # Daemon sources and dependencies
 gnome_nd_daemon_sources = [

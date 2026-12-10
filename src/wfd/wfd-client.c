@@ -38,6 +38,13 @@ struct _WfdClient
 
 G_DEFINE_TYPE (WfdClient, wfd_client, GST_TYPE_RTSP_CLIENT)
 
+enum {
+  SIGNAL_CONFIGURE_SOURCE,
+  NR_SIGNALS
+};
+
+static guint signals[NR_SIGNALS];
+
 static const gchar * supported_rtsp_features[] = {
   "org.wfa.wfd1.0",
   "OPTIONS",
@@ -158,11 +165,7 @@ wfd_client_select_codec_and_resolution (WfdClient *self, WfdH264ProfileFlags pro
 #endif
   /* Create a standard full HD resolution if everything fails. */
   g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
-  self->params->selected_resolution = wfd_resolution_new ();
-  self->params->selected_resolution->width = 1920;
-  self->params->selected_resolution->height = 1080;
-  self->params->selected_resolution->refresh_rate = 30;
-  self->params->selected_resolution->interlaced = FALSE;
+  self->params->selected_resolution = wfd_resolution_new_default ();
 #if 0
 }
 }
@@ -281,6 +284,20 @@ wfd_client_idle_set_params (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+static void
+emit_configure_source (WfdClient *self)
+{
+  g_autoptr(GstCaps) caps = NULL;
+  WfdResolution *resolution = self->params->selected_resolution;
+
+  caps = gst_caps_new_simple ("video/x-raw",
+                              "max-framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
+                              "width", G_TYPE_INT, resolution->width,
+                              "height", G_TYPE_INT, resolution->height,
+                              NULL);
+  g_signal_emit (self, signals[SIGNAL_CONFIGURE_SOURCE], 0, caps);
+}
+
 GstRTSPFilterResult
 wfd_client_touch_session_filter_func (GstRTSPClient  *client,
                                       GstRTSPSession *sess,
@@ -321,6 +338,10 @@ wfd_client_handle_response (GstRTSPClient * client, GstRTSPContext *ctx)
 
       /* XXX: Pick the better profile if we have an encoder that supports it! */
       wfd_client_select_codec_and_resolution (self, WFD_H264_PROFILE_BASE);
+
+      /* Lets the source start in this format
+       * instead of changing it while streaming. */
+      emit_configure_source (self);
 
       g_idle_add (wfd_client_idle_set_params, g_object_ref (self));
       break;
@@ -611,6 +632,21 @@ wfd_client_class_init (WfdClientClass *klass)
   client_class->params_set = wfd_client_params_set;
   client_class->pre_options_request = wfd_client_pre_options_request;
   client_class->send_message = wfd_client_send_message;
+
+  /**
+   * WfdClient::configure-source:
+   * @self: the client
+   * @caps: the size and framerate selected for the sink
+   *
+   * Emitted on the client's thread once the format for the sink is selected,
+   * before the sink asks for the media with SETUP.
+   */
+  signals[SIGNAL_CONFIGURE_SOURCE] =
+    g_signal_new ("configure-source", WFD_TYPE_CLIENT, G_SIGNAL_RUN_LAST,
+                  0,
+                  NULL, NULL,
+                  NULL,
+                  G_TYPE_NONE, 1, GST_TYPE_CAPS);
 }
 
 static void

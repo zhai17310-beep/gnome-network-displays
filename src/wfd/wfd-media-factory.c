@@ -117,9 +117,20 @@ free_qos_data (QOSData *qos_data)
   g_free (qos_data);
 }
 
+static GstCaps *
+new_sinkfilter_caps (const WfdResolution *resolution)
+{
+  return gst_caps_new_simple ("video/x-raw",
+                              "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
+                              "width", G_TYPE_INT, resolution->width,
+                              "height", G_TYPE_INT, resolution->height,
+                              NULL);
+}
+
 GstElement *
 wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 {
+  g_autoptr(WfdResolution) default_resolution = wfd_resolution_new_default ();
   g_autoptr(GstCaps) caps = NULL;
   g_autoptr(GstPad) encoding_perf_sink = NULL;
   g_autoptr(GstElement) source = NULL;
@@ -139,9 +150,14 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
 
   gboolean success = TRUE;
 
-  /* Test input, will be replaced by real source */
+  /* The request may go unanswered,
+   * as when streaming stops while a client is setting up the media. */
   g_signal_emit (self, signals[SIGNAL_CREATE_SOURCE], 0, &source);
-  g_assert (source);
+  if (source == NULL)
+    {
+      g_warning ("WfdMediaFactory: No video source, not creating the media");
+      return NULL;
+    }
   success &= gst_bin_add (bin, source);
 
   scale = gst_element_factory_make ("videoscale", "wfd-scale");
@@ -150,11 +166,9 @@ wfd_media_factory_create_video_element (WfdMediaFactory *self, GstBin *bin)
                 NULL);
   success &= gst_bin_add (bin, scale);
 
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, 30, 1,
-                              "width", G_TYPE_INT, 1920,
-                              "height", G_TYPE_INT, 1080,
-                              NULL);
+  /* wfd_configure_media_element() replaces it
+   * with the resolution selected for the sink. */
+  caps = new_sinkfilter_caps (default_resolution);
   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
   success &= gst_bin_add (bin, sinkfilter);
   g_object_set (sinkfilter,
@@ -443,6 +457,8 @@ wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl
   bin = GST_BIN (gst_bin_new ("nd-wfd-pipeline"));
 
   queue_mpegmux_video = wfd_media_factory_create_video_element (self, bin);
+  if (queue_mpegmux_video == NULL)
+    return NULL;
 
   /* TODO: With gstreamer 1.17 we should be able to set things up so
    *       that audio frames are still send even if there are no new
@@ -519,7 +535,6 @@ WfdMediaQuirks
 wfd_configure_media_element (GstBin *bin, WfdParams *params)
 {
   g_autoptr(GstCaps) caps = NULL;
-  g_autoptr(GstElement) srcfilter = NULL;
   g_autoptr(GstElement) sinkfilter = NULL;
   g_autoptr(GstElement) codecfilter = NULL;
   g_autoptr(GstElement) encoder = NULL;
@@ -559,26 +574,7 @@ wfd_configure_media_element (GstBin *bin, WfdParams *params)
   if (params->idr_request_capability && !(quirks & WFD_QUIRK_NO_IDR))
     gop_size = 10 * resolution->refresh_rate;
 
-  srcfilter = gst_bin_get_by_name (bin, "srcfilter");
-  if (srcfilter != NULL)
-    {
-      caps = gst_caps_new_simple ("video/x-raw",
-                                  "max-framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
-                                  "width", G_TYPE_INT, resolution->width,
-                                  "height", G_TYPE_INT, resolution->height,
-                                  NULL);
-
-      g_object_set (srcfilter,
-                    "caps", caps,
-                    NULL);
-      g_clear_pointer (&caps, gst_caps_unref);
-    }
-
-  caps = gst_caps_new_simple ("video/x-raw",
-                              "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
-                              "width", G_TYPE_INT, resolution->width,
-                              "height", G_TYPE_INT, resolution->height,
-                              NULL);
+  caps = new_sinkfilter_caps (resolution);
 
   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
   g_object_set (sinkfilter,
@@ -718,6 +714,8 @@ wfd_media_factory_construct (GstRTSPMediaFactory *factory, const GstRTSPUrl *url
   GstRTSPStream *stream;
 
   res = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->construct (factory, url);
+  if (res == NULL)
+    return NULL;
 
   stream = gst_rtsp_media_get_stream (res, 0);
   gst_rtsp_stream_set_control (stream, "streamid=0");

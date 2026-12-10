@@ -61,7 +61,7 @@ wfd_params_new (void)
 
   /* Set a default resolution (for testing purposes) */
   self->selected_codec = wfd_video_codec_ref (basic_codec);
-  self->selected_resolution = wfd_resolution_copy (basic_codec->native);
+  self->selected_resolution = wfd_resolution_new_default ();
 
   return self;
 }
