@@ -335,6 +335,11 @@ nd_screencast_started_cb (GObject      *source_object,
         }
 
       g_warning ("Failed to start screencast session: %s", error->message);
+
+      /* A session that did not start has no stream to capture.
+       * Closing it emits "closed", which drops it,
+       * so that the next activation asks the portal for a new one. */
+      xdp_session_close (session);
       return;
     }
   g_debug ("Created screencast session");
