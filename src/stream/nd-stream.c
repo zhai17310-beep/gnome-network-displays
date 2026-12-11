@@ -179,6 +179,8 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
   g_autoptr(GstCaps) caps = NULL;
   GstBin *bin;
   GstElement *src, *filter, *dst, *res;
+  GstElement *glupload, *glfilter, *glconvert, *gldownload, *sysconvert, *sysfilter;
+  gboolean use_gl = FALSE;
 
   g_debug ("NdStream: Sink create source cb");
 
@@ -190,6 +192,47 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
 
   gst_bin_add (bin, src);
 
+  glupload = gst_element_factory_make ("glupload", "screencast-glupload");
+  glfilter = gst_element_factory_make ("capsfilter", "screencast-glupload-filter");
+  glconvert = gst_element_factory_make ("glcolorconvert", "screencast-glcolorconvert");
+  gldownload = gst_element_factory_make ("gldownload", "screencast-gldownload");
+  sysconvert = gst_element_factory_make ("videoconvert", "screencast-sysmem-convert");
+  sysfilter = gst_element_factory_make ("capsfilter", "screencast-sysmem-filter");
+  if (glupload && glfilter && glconvert && gldownload && sysconvert && sysfilter &&
+      !g_getenv ("NETWORK_DISPLAYS_NO_GL"))
+    {
+      g_autoptr(GstCaps) glcaps = NULL;
+      g_autoptr(GstCaps) syscaps = NULL;
+
+      glcaps = gst_caps_from_string ("video/x-raw(memory:GLMemory), format=(string)RGBA");
+      g_object_set (glfilter, "caps", glcaps, NULL);
+
+      syscaps = gst_caps_new_simple ("video/x-raw",
+                                     "format", G_TYPE_STRING, "I420",
+                                     NULL);
+      g_object_set (sysfilter, "caps", syscaps, NULL);
+      g_object_set (sysconvert, "n-threads", (guint) 0, "qos", FALSE, NULL);
+
+      g_object_set (glupload, "qos", FALSE, NULL);
+      g_object_set (glconvert, "qos", FALSE, NULL);
+      g_object_set (gldownload, "qos", FALSE, NULL);
+
+      gst_bin_add_many (bin, glupload, glfilter, glconvert, gldownload,
+                        sysconvert, sysfilter, NULL);
+      use_gl = TRUE;
+    }
+  else
+    {
+      g_warning ("GL elements (glupload/glcolorconvert/gldownload) unavailable, "
+                 "DMA-BUF-only screencasts will not work");
+      g_clear_object (&glupload);
+      g_clear_object (&glfilter);
+      g_clear_object (&glconvert);
+      g_clear_object (&gldownload);
+      g_clear_object (&sysconvert);
+      g_clear_object (&sysfilter);
+    }
+
   dst = gst_element_factory_make ("intervideosink", "inter video sink");
   if (!dst)
     g_error ("NdStream: Error creating intervideosink, missing dependency!");
@@ -197,6 +240,7 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
                 "channel", "nd-inter-video",
                 "max-lateness", (gint64) - 1,
                 "sync", FALSE,
+                "qos", FALSE,
                 NULL);
   gst_bin_add (bin, dst);
 
@@ -215,8 +259,15 @@ sink_create_source_cb (NdStream * self, NdSink * sink)
                     NULL);
       g_clear_pointer (&caps, gst_caps_unref);
 
-      gst_element_link_many (src, filter, dst, NULL);
+      if (use_gl)
+        gst_element_link_many (src, glupload, glfilter, glconvert, gldownload,
+                               sysconvert, sysfilter, filter, dst, NULL);
+      else
+        gst_element_link_many (src, filter, dst, NULL);
     }
+  else if (use_gl)
+    gst_element_link_many (src, glupload, glfilter, glconvert, gldownload,
+                           sysconvert, sysfilter, dst, NULL);
   else
     gst_element_link_many (src, dst, NULL);
 
